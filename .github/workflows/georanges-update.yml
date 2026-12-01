@@ -19,9 +19,13 @@ name: georanges-update
 # one (minAddresses, the guard that matters now that entries are
 # coalesced and a few huge bogus blocks could hold the line count up),
 # and it fails outright rather than quietly shipping the registry layer
-# alone if the ASN source is unreachable. Day-to-day churn here is RIR
-# reassignments plus ordinary BGP movement, a small fraction of ~10.5k
-# merged entries every run.
+# alone if the ASN source is unreachable. Of the five RIR files only RIPE
+# NCC's is required: the others are read from RIPE NCC's mirror first, and
+# one nobody answers for is skipped with a warning (and refused only if the
+# list then shrank by over 1%) -- AFRINIC's own host used to fail 4 of 6
+# daily runs on a TLS handshake timeout for a file with no RU row in it.
+# Day-to-day churn here is RIR reassignments plus ordinary BGP movement, a
+# small fraction of ~10.5k merged entries every run.
 
 on:
   schedule:

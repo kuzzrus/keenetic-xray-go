@@ -72,6 +72,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math/bits"
@@ -79,23 +80,62 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// sources are every RIR's delegated-statistics file. All five, not just
-// RIPE NCC: although Russian resources live overwhelmingly in the RIPE
-// region, historical transfers leave a handful of RU-attributed rows in
-// the other registries' files, and skipping them would quietly drop
-// those ranges from the veto.
-var sources = []string{
-	"https://ftp.ripe.net/ripe/stats/delegated-ripencc-latest",
-	"https://ftp.apnic.net/stats/apnic/delegated-apnic-latest",
-	"https://ftp.arin.net/pub/stats/arin/delegated-arin-extended-latest",
-	"https://ftp.afrinic.net/pub/stats/afrinic/delegated-afrinic-latest",
-	"https://ftp.lacnic.net/pub/stats/lacnic/delegated-lacnic-latest",
+// registry is one RIR's delegated-statistics file and where to get it.
+type registry struct {
+	name string
+	// urls are tried in order; the first one that answers wins.
+	urls []string
+	// required: the run fails without this file. Only RIPE NCC's is.
+	required bool
+}
+
+// ripeMirror is where RIPE NCC mirrors the other registries' files.
+const ripeMirror = "https://ftp.ripe.net/pub/stats/"
+
+// registries are every RIR's delegated-statistics file. All five are read,
+// not just RIPE NCC's: although Russian resources live overwhelmingly in the
+// RIPE region, a historical transfer could leave RU-attributed rows in
+// another registry's file, and skipping them would quietly drop those ranges
+// from the veto.
+//
+// But only RIPE NCC's file is required, and the others are read from RIPE
+// NCC's mirror first, their own host second. Checked 2026-12-01, APNIC, ARIN,
+// AFRINIC and LACNIC hold no RU row at all, while AFRINIC's own host stalls on
+// the TLS handshake from GitHub's runners: on 4 of the 6 daily runs of 25-30
+// November it took the whole refresh down after RIPE's 11.5k ranges had
+// already been fetched. One reliable host (the one the required file needs
+// anyway) costs nothing in freshness that matters -- the mirror lags a few
+// days at worst, for files with nothing in them -- and a registry that
+// nobody answers for is skipped with a warning instead of failing the run
+// (see checkDegraded for what keeps that from hiding a real loss).
+var registries = []registry{
+	{"RIPE NCC", []string{
+		"https://ftp.ripe.net/ripe/stats/delegated-ripencc-latest",
+		ripeMirror + "ripencc/delegated-ripencc-latest",
+	}, true},
+	{"APNIC", []string{
+		ripeMirror + "apnic/delegated-apnic-latest",
+		"https://ftp.apnic.net/stats/apnic/delegated-apnic-latest",
+	}, false},
+	{"ARIN", []string{
+		ripeMirror + "arin/delegated-arin-extended-latest",
+		"https://ftp.arin.net/pub/stats/arin/delegated-arin-extended-latest",
+	}, false},
+	{"AFRINIC", []string{
+		ripeMirror + "afrinic/delegated-afrinic-latest",
+		"https://ftp.afrinic.net/pub/stats/afrinic/delegated-afrinic-latest",
+	}, false},
+	{"LACNIC", []string{
+		ripeMirror + "lacnic/delegated-lacnic-latest",
+		"https://ftp.lacnic.net/pub/stats/lacnic/delegated-lacnic-latest",
+	}, false},
 }
 
 // iptoasnSource is the prefix-to-origin-ASN map backing the second
@@ -135,28 +175,65 @@ func main() {
 	}
 }
 
-func run() error {
-	var all []*net.IPNet
-	ruASNs := map[uint64]bool{}
-	for _, url := range sources {
-		raw, err := fetch(url)
+// harvest is what the registries' files add up to.
+type harvest struct {
+	nets    []*net.IPNet
+	ruASNs  map[uint64]bool
+	skipped []string // optional registries no URL answered for (or whose file was unusable)
+}
+
+// harvestRegistries reads every registry through get, which returns the body
+// of the first URL that answers together with that URL. A required registry
+// that cannot be read fails the run; an optional one is skipped and reported.
+func harvestRegistries(regs []registry, get func(urls []string) ([]byte, string, error)) (harvest, error) {
+	h := harvest{ruASNs: map[uint64]bool{}}
+	for _, r := range regs {
+		nets, asns, url, err := readRegistry(r, get)
 		if err != nil {
-			return fmt.Errorf("%s: %w", url, err)
-		}
-		nets, err := parseDelegated(bytes.NewReader(raw), countryCode)
-		if err != nil {
-			return fmt.Errorf("%s: %w", url, err)
-		}
-		asns, err := parseDelegatedASNs(bytes.NewReader(raw), countryCode)
-		if err != nil {
-			return fmt.Errorf("%s: %w", url, err)
+			if r.required {
+				return harvest{}, fmt.Errorf("%s: %w", r.name, err)
+			}
+			h.skipped = append(h.skipped, r.name)
+			fmt.Fprintf(os.Stderr, "%s: skipped: %v\n", r.name, err)
+			continue
 		}
 		for asn := range asns {
-			ruASNs[asn] = true
+			h.ruASNs[asn] = true
 		}
 		fmt.Fprintf(os.Stderr, "%s: %d ranges, %d ASNs\n", url, len(nets), len(asns))
-		all = append(all, nets...)
+		h.nets = append(h.nets, nets...)
 	}
+	return h, nil
+}
+
+// delegatedHeader matches the version line every delegated-stats file opens with
+// ("2|ripencc|...", "2.3|arin|..."), so an HTML error page served with a 200 is
+// not mistaken for a registry that simply has no RU rows.
+var delegatedHeader = regexp.MustCompile(`(?m)^2(\.[0-9]+)?\|[a-z]+\|`)
+
+func readRegistry(r registry, get func(urls []string) ([]byte, string, error)) (nets []*net.IPNet, asns map[uint64]bool, url string, err error) {
+	raw, url, err := get(r.urls)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	if !delegatedHeader.Match(raw) {
+		return nil, nil, "", fmt.Errorf("%s: not a delegated-stats file (an error page served as 200?)", url)
+	}
+	if nets, err = parseDelegated(bytes.NewReader(raw), countryCode); err != nil {
+		return nil, nil, "", fmt.Errorf("%s: %w", url, err)
+	}
+	if asns, err = parseDelegatedASNs(bytes.NewReader(raw), countryCode); err != nil {
+		return nil, nil, "", fmt.Errorf("%s: %w", url, err)
+	}
+	return nets, asns, url, nil
+}
+
+func run() error {
+	h, err := harvestRegistries(registries, fetchFirst)
+	if err != nil {
+		return err
+	}
+	all, ruASNs := h.nets, h.ruASNs
 	registryOnly := coalesce(all)
 
 	// The ASN layer is additive and strictly second, but its absence has
@@ -164,7 +241,7 @@ func run() error {
 	// exactly the failure mode the guards below exist to prevent.
 	if len(ruASNs) == 0 {
 		return fmt.Errorf("no %s ASNs across %d delegated-stats files -- refusing to skip the ASN layer silently",
-			countryCode, len(sources))
+			countryCode, len(registries))
 	}
 	raw, err := fetchGzip(iptoasnSource)
 	if err != nil {
@@ -191,6 +268,11 @@ func run() error {
 			total, minAddresses)
 	}
 
+	// A run that had to skip a registry is only trusted if it lost nothing.
+	if err := guardDegraded(h, nets, outPath); err != nil {
+		return err
+	}
+
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 		return err
 	}
@@ -199,20 +281,128 @@ func run() error {
 	}
 	fmt.Fprintf(os.Stderr, "wrote %s: %d ranges / %d addresses (registry layer alone: %d / %d)\n",
 		outPath, count, total, len(registryOnly), totalAddresses(registryOnly))
+	reportSkipped(h.skipped)
 	return nil
 }
 
+// maxShrinkWhenDegraded is how much smaller than the committed list a run that
+// skipped a registry may come out. Day-to-day churn is a fraction of a percent;
+// losing the ranges a skipped registry held would not be, if it held any.
+const maxShrinkWhenDegraded = 0.01
+
+// checkDegraded refuses a run that skipped a registry and whose list is more
+// than maxShrinkWhenDegraded smaller (in addresses) than the one committed: the
+// skipped file may have held ranges the old list had. No committed list (the
+// first run) means nothing to compare with.
+func checkDegraded(prev, next []*net.IPNet, skipped []string) error {
+	before, after := totalAddresses(prev), totalAddresses(next)
+	if float64(after) >= float64(before)*(1-maxShrinkWhenDegraded) { // also true for before == 0
+		return nil
+	}
+	return fmt.Errorf("%s skipped and the list shrank from %d to %d addresses (more than %.0f%%) -- not writing it, "+
+		"the skipped file may have held ranges the committed list has", strings.Join(skipped, ", "), before, after, maxShrinkWhenDegraded*100)
+}
+
+// guardDegraded applies checkDegraded to the list committed at path -- when, and
+// only when, a registry was skipped: an ordinary run may shrink the list as far
+// as the registries and BGP say.
+func guardDegraded(h harvest, next []*net.IPNet, path string) error {
+	if len(h.skipped) == 0 {
+		return nil
+	}
+	return checkDegraded(readCommitted(path), next, h.skipped)
+}
+
+// readCommitted parses the list as it is on disk now; nil when there is none.
+func readCommitted(path string) []*net.IPNet {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var nets []*net.IPNet
+	for _, ln := range strings.Split(string(raw), "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" || strings.HasPrefix(ln, "#") {
+			continue
+		}
+		if _, n, err := net.ParseCIDR(ln); err == nil {
+			nets = append(nets, n)
+		}
+	}
+	return nets
+}
+
+// reportSkipped makes a skipped registry visible on the run page -- a warning
+// annotation and a line in the job summary -- without failing the run.
+func reportSkipped(skipped []string) {
+	if len(skipped) == 0 {
+		return
+	}
+	msg := "registries skipped (no source answered): " + strings.Join(skipped, ", ")
+	fmt.Printf("::warning title=georanges-gen::%s\n", msg)
+	if gs := os.Getenv("GITHUB_STEP_SUMMARY"); gs != "" {
+		if f, err := os.OpenFile(gs, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644); err == nil {
+			fmt.Fprintf(f, "### georanges\n\n%s\n", msg)
+			f.Close()
+		}
+	}
+}
+
+// fetchAttempts is how many times one URL is tried. A registry's FTP host
+// that stalls once is usually fine a few seconds later; fetchBackoff is the
+// wait before the second and third attempt (a var so tests need not wait).
+const fetchAttempts = 3
+
+var fetchBackoff = []time.Duration{2 * time.Second, 6 * time.Second}
+
+// fetchFirst returns the body of the first URL that answers, and which it was.
+func fetchFirst(urls []string) ([]byte, string, error) {
+	if len(urls) == 0 {
+		return nil, "", errors.New("no URL to fetch")
+	}
+	var errs []error
+	for _, u := range urls {
+		raw, err := fetch(u)
+		if err == nil {
+			return raw, u, nil
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", u, err))
+	}
+	return nil, "", errors.Join(errs...)
+}
+
+// fetch GETs url, retrying a transport error, a 5xx or a 429 (not a 404: that
+// will not change).
 func fetch(url string) ([]byte, error) {
+	var err error
+	for attempt := 0; attempt < fetchAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(fetchBackoff[min(attempt-1, len(fetchBackoff)-1)])
+		}
+		var raw []byte
+		var retry bool
+		raw, retry, err = fetchOnce(url)
+		if err == nil || !retry {
+			return raw, err
+		}
+		fmt.Fprintf(os.Stderr, "%s: attempt %d/%d: %v\n", url, attempt+1, fetchAttempts, err)
+	}
+	return nil, err
+}
+
+// fetchOnce makes one request; retry says whether making it again could help.
+func fetchOnce(url string) (body []byte, retry bool, err error) {
 	hc := &http.Client{Timeout: 5 * time.Minute} // these files run to tens of MB
 	resp, err := hc.Get(url)
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	body, err = io.ReadAll(resp.Body)
+	return body, err != nil, err // a body cut short is worth another try
 }
 
 // fetchGzip is fetch plus gunzip. Kept separate rather than sniffing

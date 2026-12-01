@@ -80,6 +80,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -205,10 +206,18 @@ func harvestRegistries(regs []registry, get func(urls []string) ([]byte, string,
 	return h, nil
 }
 
+// delegatedHeader matches the version line every delegated-stats file opens with
+// ("2|ripencc|...", "2.3|arin|..."), so an HTML error page served with a 200 is
+// not mistaken for a registry that simply has no RU rows.
+var delegatedHeader = regexp.MustCompile(`(?m)^2(\.[0-9]+)?\|[a-z]+\|`)
+
 func readRegistry(r registry, get func(urls []string) ([]byte, string, error)) (nets []*net.IPNet, asns map[uint64]bool, url string, err error) {
 	raw, url, err := get(r.urls)
 	if err != nil {
 		return nil, nil, "", err
+	}
+	if !delegatedHeader.Match(raw) {
+		return nil, nil, "", fmt.Errorf("%s: not a delegated-stats file (an error page served as 200?)", url)
 	}
 	if nets, err = parseDelegated(bytes.NewReader(raw), countryCode); err != nil {
 		return nil, nil, "", fmt.Errorf("%s: %w", url, err)
@@ -348,6 +357,9 @@ var fetchBackoff = []time.Duration{2 * time.Second, 6 * time.Second}
 
 // fetchFirst returns the body of the first URL that answers, and which it was.
 func fetchFirst(urls []string) ([]byte, string, error) {
+	if len(urls) == 0 {
+		return nil, "", errors.New("no URL to fetch")
+	}
 	var errs []error
 	for _, u := range urls {
 		raw, err := fetch(u)

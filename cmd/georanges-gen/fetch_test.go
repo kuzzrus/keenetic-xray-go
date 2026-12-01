@@ -131,7 +131,7 @@ func TestHarvest_ReadsEveryRegistryAndPoolsTheirASNs(t *testing.T) {
 	}
 	h, err := harvestRegistries(regs, fakeGet(map[string]string{
 		"a": ruDelegated,
-		"b": "x|RU|ipv4|7.7.0.0|256|2012|allocated\nx|RU|asn|65000|1|2012|allocated\n",
+		"b": "2|x|1|2|19700101|20261130|+0000\nx|RU|ipv4|7.7.0.0|256|2012|allocated\nx|RU|asn|65000|1|2012|allocated\n",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -149,7 +149,7 @@ func TestHarvest_AnOptionalRegistryNobodyAnswersForIsSkipped(t *testing.T) {
 		{"AFRINIC", []string{"afrinic"}, false},
 		{"LACNIC", []string{"lacnic"}, false},
 	}
-	h, err := harvestRegistries(regs, fakeGet(map[string]string{"ripe": ruDelegated, "lacnic": ""}))
+	h, err := harvestRegistries(regs, fakeGet(map[string]string{"ripe": ruDelegated, "lacnic": "2|lacnic|1|0|19700101|20261130|-0300\n"}))
 	if err != nil {
 		t.Fatalf("an optional registry being down must not fail the run: %v", err)
 	}
@@ -297,5 +297,27 @@ func TestGuardDegraded(t *testing.T) {
 	// Registry skipped, nothing lost: fine.
 	if err := guardDegraded(harvest{skipped: []string{"AFRINIC"}}, cidrs(t, "10.0.0.0/16"), path); err != nil {
 		t.Errorf("a degraded run that lost nothing: %v", err)
+	}
+}
+
+// An error page served with a 200 is not a registry with nothing in it: it is
+// skipped like any unusable file, so the shrink guard sees it.
+func TestHarvest_AnOptionalFileThatIsNotDelegatedStatsIsSkipped(t *testing.T) {
+	regs := []registry{
+		{"RIPE", []string{"ripe"}, true},
+		{"ARIN", []string{"arin"}, false},
+	}
+	h, err := harvestRegistries(regs, fakeGet(map[string]string{"ripe": ruDelegated, "arin": "<html>503 Service Unavailable</html>"}))
+	if err != nil || len(h.skipped) != 1 || h.skipped[0] != "ARIN" {
+		t.Fatalf("harvest = skipped %v, err %v", h.skipped, err)
+	}
+	if _, err := harvestRegistries(regs[:1], fakeGet(map[string]string{"ripe": "<html>oops</html>"})); err == nil {
+		t.Error("a required registry served as an error page must fail the run")
+	}
+}
+
+func TestFetchFirst_NoURLIsAnError(t *testing.T) {
+	if _, _, err := fetchFirst(nil); err == nil {
+		t.Error("an empty URL list answered without an error")
 	}
 }

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-11-24",
+  "generated": "2026-12-01",
   "categories": [
     "Мессенджеры",
     "Видео",
@@ -81,11 +81,11 @@
       "category": "Работа и инструменты",
       "kind": "domains",
       "count": 250,
-      "rev": "7c95efbdf329",
+      "rev": "2a09f78ee7d7",
       "sources": [
         "Geo-Aggregator: apple"
       ],
-      "source_count": 1345
+      "source_count": 1335
     },
     {
       "name": "apple-music",

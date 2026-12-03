@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-01",
+  "generated": "2026-12-03",
   "categories": [
     "Мессенджеры",
     "Видео",
@@ -395,7 +395,7 @@
       "category": "Соцсети",
       "kind": "cidr",
       "count": 26,
-      "rev": "a38e5be30ee8",
+      "rev": "98b59e5d3998",
       "sources": [
         "lord-alfred/ipranges: facebook"
       ]
@@ -588,7 +588,7 @@
       "category": "Соцсети",
       "kind": "cidr",
       "count": 26,
-      "rev": "a38e5be30ee8",
+      "rev": "98b59e5d3998",
       "sources": [
         "lord-alfred/ipranges: facebook"
       ]
@@ -684,7 +684,7 @@
       "category": "Мессенджеры",
       "kind": "cidr",
       "count": 26,
-      "rev": "a38e5be30ee8",
+      "rev": "98b59e5d3998",
       "sources": [
         "lord-alfred/ipranges: facebook"
       ]
@@ -1130,7 +1130,7 @@
       "category": "Соцсети",
       "kind": "cidr",
       "count": 26,
-      "rev": "a38e5be30ee8",
+      "rev": "98b59e5d3998",
       "sources": [
         "lord-alfred/ipranges: facebook"
       ]
@@ -1262,7 +1262,7 @@
       "category": "Мессенджеры",
       "kind": "cidr",
       "count": 26,
-      "rev": "a38e5be30ee8",
+      "rev": "98b59e5d3998",
       "sources": [
         "lord-alfred/ipranges: facebook"
       ]

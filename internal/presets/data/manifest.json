@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-03",
+  "generated": "2026-12-05",
   "categories": [
     "Мессенджеры",
     "Видео",
@@ -189,8 +189,8 @@
       "title": "Bybit",
       "category": "Финансы и крипта",
       "kind": "domains",
-      "count": 16,
-      "rev": "f9d643599b78",
+      "count": 22,
+      "rev": "ec2295229134",
       "sources": [
         "Geo-Aggregator: bybit"
       ]
@@ -792,8 +792,8 @@
       "title": "OpenAI / ChatGPT",
       "category": "Искусственный интеллект",
       "kind": "domains",
-      "count": 25,
-      "rev": "5e887ab11dcf",
+      "count": 29,
+      "rev": "18658ab3509d",
       "sources": [
         "Geo-Aggregator: openai"
       ]

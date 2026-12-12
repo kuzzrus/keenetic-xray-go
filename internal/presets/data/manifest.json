@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-05",
+  "generated": "2026-12-12",
   "categories": [
     "Мессенджеры",
     "Видео",
@@ -479,8 +479,8 @@
       "title": "Google Gemini",
       "category": "Искусственный интеллект",
       "kind": "domains",
-      "count": 50,
-      "rev": "5d873f0fa04e",
+      "count": 57,
+      "rev": "3accab31280d",
       "sources": [
         "Geo-Aggregator: google-gemini"
       ]

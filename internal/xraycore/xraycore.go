@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -161,6 +162,11 @@ type Options struct {
 	// stays, and nothing falls back to full behind the caller's back.
 	Flavor string
 
+	// StageDir is where a download is staged when the flash around Dest
+	// cannot hold the new core next to the old one: "" -> os.TempDir(), which
+	// on a router is a RAM-backed tmpfs.
+	StageDir string
+
 	// Force re-installs even when a runnable binary is already at Dest --
 	// the "upgrade the core to Tag" path, as opposed to the default
 	// "make sure something runs". Still safe: installVendored downloads
@@ -173,6 +179,8 @@ type Options struct {
 	smoke   func(bin string) error           // "<bin> version" must exit 0
 	opkg    func(ctx context.Context) error  // install xray-core through opkg
 	version func(bin string) (string, error) // "<bin> version" first line; nil -> Version
+	free    func(path string) (int64, error) // free bytes on the filesystem of path; nil -> diskspace.FreeBytes
+	inUse   func(path string) bool           // whether a process runs the executable at path; nil -> executableInUse
 }
 
 // Ensure guarantees a runnable xray binary at opts.Dest and reports where
@@ -227,8 +235,10 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 		// opkg only has the full core (~30 MB unpacked): asking for lite and
 		// quietly getting that is the opposite of what lite is for. And a core
 		// that runs is never traded for opkg's on a failed upgrade: a flavor or
-		// tag switch that cannot be fetched leaves it alone.
-		if opts.Prefer == "vendored" || opts.Flavor == FlavorLite || running {
+		// tag switch that cannot be fetched leaves it alone. A router that is
+		// short of flash has no room for opkg's core either.
+		var tight *FlashTightError
+		if opts.Prefer == "vendored" || opts.Flavor == FlavorLite || running || errors.As(err, &tight) {
 			return "", err
 		}
 		fmt.Fprintf(os.Stderr, "keenetic-xray: vendored xray-core unavailable (%v); trying opkg\n", err)
@@ -375,18 +385,35 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 	// download attempt, so a not-yet-existing destination directory made
 	// the very first write fail before MkdirAll ever got a chance to
 	// create it.
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+	dir := filepath.Dir(dest)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmpFile, err := os.CreateTemp(filepath.Dir(dest), filepath.Base(dest)+".*.tmp")
+
+	// Open the download before deciding where to put it: its size decides
+	// whether the flash around dest can hold the new core NEXT TO the old one,
+	// which the rename-over below needs. When it cannot (a router with ~22 MB
+	// of flash), the download is staged in RAM instead -- see installTight.
+	resp, err := openAsset(ctx, hc, assetURL)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	need := assetSize(resp.ContentLength)
+	if free, ferr := freeBytes(opts, dir); ferr == nil && free < need+flashHeadroom {
+		return installTight(opts, dest, resp, assetURL, name, base, wantSum, need, free, smoke)
+	}
+
+	tmpFile, err := os.CreateTemp(dir, filepath.Base(dest)+".*.tmp")
 	if err != nil {
 		return err
 	}
 	tmp := tmpFile.Name()
-	_ = tmpFile.Close()  // downloadVerified reopens it -- CreateTemp only reserves the unique name
+	_ = tmpFile.Close()  // saveVerified reopens it -- CreateTemp only reserves the unique name
 	defer os.Remove(tmp) // no-op once the rename below succeeds; covers every early return below in one place
 
-	if err := downloadVerified(ctx, hc, assetURL, tmp, wantSum); err != nil {
+	if err := saveVerified(resp, assetURL, tmp, wantSum); err != nil {
 		return err
 	}
 	if err := os.Chmod(tmp, 0o755); err != nil {
@@ -395,23 +422,34 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 	if err := smoke(tmp); err != nil {
 		return fmt.Errorf("%s downloaded and verified but does not run (packed binary may be incompatible with this router): %w", name, err)
 	}
-	// Both flavors share the asset name, so a wrong release (a fork's BaseURL,
-	// a mis-upload) would install the other build under this flavor's name and
-	// be re-fetched on every run. A banner that cannot be read is not held
-	// against it, as everywhere else here.
-	if opts.Flavor != "" {
-		vf := opts.version
-		if vf == nil {
-			vf = Version
-		}
-		if line, verr := vf(tmp); verr == nil {
-			if got := FlavorOf(line); got != "" && got != opts.Flavor {
-				return fmt.Errorf("%s from %s is the %s build, not the %s one asked for", name, base, got, opts.Flavor)
-			}
-		}
+	if err := checkFlavor(opts, name, base, tmp); err != nil {
+		return err
 	}
 	if err := os.Rename(tmp, dest); err != nil {
 		return err
+	}
+	return nil
+}
+
+// checkFlavor refuses a download that is the other flavor than asked for. Both
+// flavors share the asset name, so a wrong release (a fork's BaseURL, a
+// mis-upload) would install the other build under this flavor's name and be
+// re-fetched on every run. A banner that cannot be read is not held against
+// it, as everywhere else here.
+func checkFlavor(opts Options, name, base, path string) error {
+	if opts.Flavor == "" {
+		return nil
+	}
+	vf := opts.version
+	if vf == nil {
+		vf = Version
+	}
+	line, err := vf(path)
+	if err != nil {
+		return nil
+	}
+	if got := FlavorOf(line); got != "" && got != opts.Flavor {
+		return fmt.Errorf("%s from %s is the %s build, not the %s one asked for", name, base, got, opts.Flavor)
 	}
 	return nil
 }
@@ -435,20 +473,26 @@ func fetchExpectedSum(ctx context.Context, hc *http.Client, url, want string) (s
 	return "", fmt.Errorf("no checksum for %q in %s", want, url)
 }
 
-func downloadVerified(ctx context.Context, hc *http.Client, url, dest, wantSum string) error {
+// openAsset starts the GET of a release asset. The caller owns resp.Body.
+func openAsset(ctx context.Context, hc *http.Client, url string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return fmt.Errorf("downloading %s: %w", url, err)
+		return nil, fmt.Errorf("downloading %s: %w", url, err)
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("downloading %s: status %s", url, resp.Status)
+		resp.Body.Close()
+		return nil, fmt.Errorf("downloading %s: status %s", url, resp.Status)
 	}
+	return resp, nil
+}
 
+// saveVerified writes an opened asset to dest, bounded by maxAssetBytes, and
+// checks its sha256.
+func saveVerified(resp *http.Response, url, dest, wantSum string) error {
 	f, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err

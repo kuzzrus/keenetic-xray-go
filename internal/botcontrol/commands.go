@@ -90,6 +90,10 @@ type RouterHandler struct {
 	// need a real binary to smoke-test. nil -> xraycore.Ensure.
 	ensureCoreFn func(context.Context, xraycore.Options) (string, error)
 
+	// swapCoreFn runs the detached stop/replace/start shell of a tight-flash
+	// core swap, injectable so tests don't spawn it. nil -> `sh -c`.
+	swapCoreFn func(script string) error
+
 	// scanFn and scanTunnel are routes_scan's two outside dependencies,
 	// injectable so tests need neither the network nor a running tunnel.
 	// nil -> depscan.Scan and netfetch.TunnelTransport.
@@ -1792,6 +1796,10 @@ func (h *RouterHandler) updateCore(ctx context.Context, args []string) (string, 
 		Force: !sawFlavor || sawTag, Prefer: "vendored",
 	})
 	if err != nil {
+		var tight *xraycore.FlashTightError
+		if errors.As(err, &tight) {
+			return h.tightCoreSwap(tight, want, wantFlavor, sawTag)
+		}
 		return "", err // config untouched -- don't record a switch that didn't happen
 	}
 

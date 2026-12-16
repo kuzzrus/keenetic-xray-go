@@ -414,3 +414,8 @@ func TestInstallTight_AFirstInstallWithNoRoomInRAMDoesNotFallBackToOpkg(t *testi
 		t.Fatalf("err = %v, want a FlashTightError with RAMFull", err)
 	}
 }
+
+func TestSyncDir_IsBestEffort(t *testing.T) {
+	syncDir(t.TempDir())                        // an existing directory
+	syncDir(filepath.Join(t.TempDir(), "nope")) // a missing one must not panic or fail
+}

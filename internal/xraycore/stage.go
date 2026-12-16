@@ -168,6 +168,10 @@ func installTight(opts Options, dest string, resp *http.Response, assetURL, name
 		if err := os.Remove(dest); err != nil {
 			return err // nothing lost yet
 		}
+		// UBIFS hands a deleted file's space back only once the journal is
+		// committed; without this the write below can fail with "no space"
+		// although the space is, on paper, free.
+		syncDir(dir)
 	}
 	err = putFile(staged, dest, wantSum, smoke)
 	if err == nil {
@@ -228,7 +232,20 @@ func putFile(src, dest, wantSum string, smoke func(string) error) error {
 			return fmt.Errorf("the core written to %s does not run: %w", filepath.Dir(dest), err)
 		}
 	}
-	return os.Rename(tmp, dest)
+	if err := os.Rename(tmp, dest); err != nil {
+		return err
+	}
+	syncDir(filepath.Dir(dest)) // the new name has to survive a power cut too
+	return nil
+}
+
+// syncDir flushes a directory's entries, best effort: it is a durability and
+// space-reclamation nicety, and not every platform can fsync a directory.
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 }
 
 func copyFile(src, dst string) error {

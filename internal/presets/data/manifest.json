@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-14",
+  "generated": "2026-12-16",
   "categories": [
     "Мессенджеры",
     "Видео",
@@ -1333,8 +1333,8 @@
       "title": "YouTube",
       "category": "Видео",
       "kind": "domains",
-      "count": 172,
-      "rev": "5337faf3be12",
+      "count": 173,
+      "rev": "2de1ef3113cf",
       "sources": [
         "Geo-Aggregator: youtube"
       ]

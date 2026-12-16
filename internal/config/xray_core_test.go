@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -99,6 +100,10 @@ func coreCheckConfigs(t *testing.T) []coreCheckConfig {
 // cut that breaks something we emit -- or an upstream change that does -- fails
 // there instead of on a router. KEENETIC_XRAY_CORE_RUNNER (e.g.
 // "qemu-mipsel-static") prefixes the command for a foreign architecture.
+// KEENETIC_XRAY_CORE_SKIP lists shapes (comma-separated names of the subtests
+// below) that a core is KNOWN to fail on this architecture for a reason that is
+// not ours; they are reported as skipped, loudly, not hidden. A name that is not
+// a shape is an error, so a typo or a renamed shape cannot skip nothing quietly.
 func TestGeneratedConfigsPassCoreTest(t *testing.T) {
 	bin := os.Getenv("KEENETIC_XRAY_CORE_BIN")
 	if bin == "" {
@@ -106,8 +111,21 @@ func TestGeneratedConfigsPassCoreTest(t *testing.T) {
 	}
 	runner := strings.Fields(os.Getenv("KEENETIC_XRAY_CORE_RUNNER"))
 
-	for _, c := range coreCheckConfigs(t) {
+	configs := coreCheckConfigs(t)
+	names := make([]string, len(configs))
+	for i, c := range configs {
+		names[i] = c.name
+	}
+	skip, err := parseCoreSkip(os.Getenv("KEENETIC_XRAY_CORE_SKIP"), names)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, c := range configs {
 		t.Run(c.name, func(t *testing.T) {
+			if skip[c.name] {
+				t.Skipf("%s is in KEENETIC_XRAY_CORE_SKIP: a known failure of this core on this architecture, not a result", c.name)
+			}
 			data, err := GenerateXrayConfig(c.opts)
 			if err != nil {
 				t.Fatalf("GenerateXrayConfig: %v", err)
@@ -128,6 +146,41 @@ func TestGeneratedConfigsPassCoreTest(t *testing.T) {
 				t.Fatalf("xray run -test rejected the config (%v):\n%s\n--- config:\n%s", err, out, data)
 			}
 		})
+	}
+}
+
+// parseCoreSkip reads the KEENETIC_XRAY_CORE_SKIP list and checks every name
+// against the shapes that exist.
+func parseCoreSkip(list string, shapes []string) (map[string]bool, error) {
+	known := map[string]bool{}
+	for _, s := range shapes {
+		known[s] = true
+	}
+	skip := map[string]bool{}
+	for _, n := range strings.Split(list, ",") {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			continue
+		}
+		if !known[n] {
+			return nil, fmt.Errorf("KEENETIC_XRAY_CORE_SKIP names %q, which is not one of the shapes %v", n, shapes)
+		}
+		skip[n] = true
+	}
+	return skip, nil
+}
+
+func TestParseCoreSkip(t *testing.T) {
+	shapes := []string{"a", "b", "c"}
+	got, err := parseCoreSkip(" a , c,,", shapes)
+	if err != nil || len(got) != 2 || !got["a"] || !got["c"] || got["b"] {
+		t.Errorf("parseCoreSkip = %v, %v, want {a, c}", got, err)
+	}
+	if got, err := parseCoreSkip("", shapes); err != nil || len(got) != 0 {
+		t.Errorf("an empty list = %v, %v, want nothing skipped", got, err)
+	}
+	if _, err := parseCoreSkip("a,typo", shapes); err == nil || !strings.Contains(err.Error(), "typo") {
+		t.Errorf("err = %v, want the unknown name reported", err)
 	}
 }
 

@@ -318,6 +318,10 @@ func coreScreenText(id, pre string) string {
 	if pre != "" {
 		s += "\n" + pre + " — пререлиз upstream: новее, но менее обкатан."
 	}
+	s += "\n\n🪶 Облегчённое — то же ядро без всего, чем мы не пользуемся: примерно на пятую часть " +
+		"меньше по флеш-памяти и оперативке. Нужно роутерам, где их мало. VLESS (tcp, ws, gRPC, XHTTP, " +
+		"REALITY, TLS), AmneziaWG, WG и TUN остаются. Есть не для каждой версии (см. 📊 Статус после " +
+		"переключения); если сборки нет, ядро не тронется."
 	return s
 }
 
@@ -330,6 +334,10 @@ func coreScreenKB(id, pre string) inlineKeyboard {
 	}
 	rows = append(rows,
 		[]inlineButton{{Text: "✅ Стабильное " + xraycore.DefaultTag, CallbackData: "corestable:" + id}},
+		[]inlineButton{
+			{Text: "🪶 Облегчённое", CallbackData: "corelite:" + id},
+			{Text: "🧱 Полное", CallbackData: "corefull:" + id},
+		},
 		[]inlineButton{{Text: "⬅️ Назад", CallbackData: "router:" + id}},
 	)
 	return inlineKeyboard{InlineKeyboard: rows}
@@ -606,6 +614,10 @@ func (b *TelegramBot) handleCallback(ctx context.Context, cb tgCallbackQuery) {
 		b.enqueueCardArgs(ctx, cb, id, ActionUpdateCore, []string{tag})
 	case strings.HasPrefix(data, "corestable:"):
 		b.enqueueCardArgs(ctx, cb, strings.TrimPrefix(data, "corestable:"), ActionUpdateCore, []string{"stable"})
+	case strings.HasPrefix(data, "corelite:"):
+		b.enqueueCardArgs(ctx, cb, strings.TrimPrefix(data, "corelite:"), ActionUpdateCore, []string{"lite"})
+	case strings.HasPrefix(data, "corefull:"):
+		b.enqueueCardArgs(ctx, cb, strings.TrimPrefix(data, "corefull:"), ActionUpdateCore, []string{"full"})
 	case strings.HasPrefix(data, "dn") && b.handleDNSCallback(ctx, cb, data):
 		// the 🧭 DNS flow (dnsm/dnp/dna/dntest/dnoff/dncust)
 	case strings.HasPrefix(data, "adn") && b.handleAddonsCallback(ctx, cb, data):

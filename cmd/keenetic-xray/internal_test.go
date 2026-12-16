@@ -230,3 +230,101 @@ func TestCmdEnsureXrayCore_TagPersistsBeforeDownload(t *testing.T) {
 		t.Errorf("error = %q, want it to name an example tag (like vX.Y.Z)", err)
 	}
 }
+
+func TestCmdEnsureXrayCore_FlavorIsValidatedPersistedAndCleared(t *testing.T) {
+	dir := t.TempDir()
+	configFile := filepath.Join(dir, "etc", "keenetic-xray", "config.json")
+	t.Setenv("KEENETIC_XRAY_CONFIG", configFile)
+	t.Setenv("KEENETIC_XRAY_BINARY", filepath.Join(dir, "xray"))
+	t.Setenv("KEENETIC_XRAY_CORE", "vendored")
+	t.Setenv("KEENETIC_XRAY_CORE_BASE_URL", "http://127.0.0.1:0") // the fetch fails at once; only the bookkeeping is under test
+
+	flavor := func() string {
+		t.Helper()
+		cfg, err := config.Load(configFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.XrayCoreFlavor
+	}
+
+	// recorded even though the fetch that follows cannot succeed, like --tag
+	_ = run([]string{"internal", "ensure-xray-core", "--flavor=lite"})
+	if got := flavor(); got != "lite" {
+		t.Fatalf("XrayCoreFlavor = %q, want lite persisted", got)
+	}
+
+	// "auto" clears the preference again
+	_ = run([]string{"internal", "ensure-xray-core", "--flavor=auto"})
+	if got := flavor(); got != "" {
+		t.Errorf("XrayCoreFlavor = %q, want cleared by --flavor=auto", got)
+	}
+
+	// junk is rejected and nothing is written
+	_ = run([]string{"internal", "ensure-xray-core", "--flavor=lite"})
+	err := run([]string{"internal", "ensure-xray-core", "--flavor=mini"})
+	if err == nil || !strings.Contains(err.Error(), "--flavor") {
+		t.Errorf("--flavor=mini: err = %v, want one naming the flag", err)
+	}
+	if got := flavor(); got != "lite" {
+		t.Errorf("XrayCoreFlavor = %q, want the rejected value to leave lite alone", got)
+	}
+}
+
+func TestCmdEnsureXrayCore_FlavorFromTheInstallEnvironment(t *testing.T) {
+	dir := t.TempDir()
+	configFile := filepath.Join(dir, "etc", "keenetic-xray", "config.json")
+	t.Setenv("KEENETIC_XRAY_CONFIG", configFile)
+	t.Setenv("KEENETIC_XRAY_BINARY", filepath.Join(dir, "xray"))
+	t.Setenv("KEENETIC_XRAY_CORE", "vendored")
+	t.Setenv("KEENETIC_XRAY_CORE_BASE_URL", "http://127.0.0.1:0")
+	t.Setenv("KEENETIC_XRAY_CORE_FLAVOR", "lite") // what install.sh --lite exports
+
+	_ = run([]string{"internal", "ensure-xray-core"})
+	if cfg, err := config.Load(configFile); err != nil || cfg.XrayCoreFlavor != "lite" {
+		t.Errorf("XrayCoreFlavor = %q (err %v), want lite from the environment", cfg.XrayCoreFlavor, err)
+	}
+}
+
+func TestCmdEnsureXrayCore_LiteCannotBeCombinedWithEntware(t *testing.T) {
+	dir := t.TempDir()
+	configFile := filepath.Join(dir, "etc", "keenetic-xray", "config.json")
+	t.Setenv("KEENETIC_XRAY_CONFIG", configFile)
+	t.Setenv("KEENETIC_XRAY_BINARY", filepath.Join(dir, "xray"))
+	t.Setenv("KEENETIC_XRAY_CORE_BASE_URL", "http://127.0.0.1:0")
+
+	err := run([]string{"internal", "ensure-xray-core", "--prefer=entware", "--flavor=lite"})
+	if err == nil || !strings.Contains(err.Error(), "entware") {
+		t.Fatalf("err = %v, want the lite/entware conflict named", err)
+	}
+	if _, statErr := os.Stat(configFile); statErr == nil {
+		if cfg, _ := config.Load(configFile); cfg.XrayCoreFlavor != "" {
+			t.Errorf("XrayCoreFlavor = %q: a refused combination must not be recorded", cfg.XrayCoreFlavor)
+		}
+	}
+}
+
+func TestCmdEnsureXrayCore_ABadTagLeavesTheFlavorUnrecorded(t *testing.T) {
+	dir := t.TempDir()
+	configFile := filepath.Join(dir, "etc", "keenetic-xray", "config.json")
+	t.Setenv("KEENETIC_XRAY_CONFIG", configFile)
+	t.Setenv("KEENETIC_XRAY_BINARY", filepath.Join(dir, "xray"))
+	t.Setenv("KEENETIC_XRAY_CORE", "vendored")
+	t.Setenv("KEENETIC_XRAY_CORE_BASE_URL", "http://127.0.0.1:0")
+
+	if err := run([]string{"internal", "ensure-xray-core", "--tag=nightly", "--flavor=lite"}); err == nil {
+		t.Fatal("expected an error for --tag=nightly")
+	}
+	if _, statErr := os.Stat(configFile); statErr == nil {
+		if cfg, _ := config.Load(configFile); cfg.XrayCoreFlavor != "" {
+			t.Errorf("XrayCoreFlavor = %q: nothing may be saved when another argument is bad", cfg.XrayCoreFlavor)
+		}
+	}
+
+	// both valid: both recorded by the one save
+	_ = run([]string{"internal", "ensure-xray-core", "--tag=v26.9.8", "--flavor=lite"})
+	cfg, err := config.Load(configFile)
+	if err != nil || cfg.XrayCoreTag != "v26.9.8" || cfg.XrayCoreFlavor != "lite" {
+		t.Errorf("config = tag %q flavor %q (err %v), want v26.9.8 and lite", cfg.XrayCoreTag, cfg.XrayCoreFlavor, err)
+	}
+}

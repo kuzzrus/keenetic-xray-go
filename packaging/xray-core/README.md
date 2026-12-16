@@ -68,6 +68,56 @@ and uploads to a release tagged `xray-core/<tag>`:
 | `xray-<tag>-linux-<arch>.sha256` | checksums for both |
 | `xray-<tag>-linux-<arch>.provenance.txt` | tag, commit, build flags, Go version, UPX version, sizes, both sha256s |
 
+## The lite flavor
+
+For a router with little flash or RAM there is a second build of the same
+tag: the upstream source plus our AmneziaWG patch, **cut down to what
+keenetic-xray uses**. Measured on `v26.11.9` (CGO off, stripped):
+mipsle 34.7 → 27.7 MB, arm64 30.1 → 23.9 MB unpacked (−20 %); the UPX
+sizes follow (~10.7 → ~8.6 MB and ~7.3 → ~5.9 MB). An unpacked UPX binary
+sits in RAM whole, so the saving is RAM as much as flash.
+
+What stays is exactly what `internal/config/xray.go` can emit: inbounds
+socks, http, dokodemo-door, wireguard, tun; outbounds vless (tcp, ws,
+grpc, xhttp over none, tls, reality; Vision), wireguard (AmneziaWG),
+socks, freedom, blackhole. What goes: VMess, Trojan, Shadowsocks,
+Hysteria, Masque, mKCP, HTTPUpgrade, XDrive, finalmask, xray's own DNS,
+routing, API, stats, metrics, observatory, geodata and FakeDNS, the
+`x25519`/`uuid`/`api`/… commands and TOML/YAML configs. Our code only ever
+runs `xray version`, `xray run -c` and `xray run -test -c`, so nothing it
+does is affected. The full list, with the reason for every cut, is the
+table in `cmd/xray-slim/plan.go`.
+
+It is **opt-in**; the full core stays the default. A router takes it with
+`install.sh --lite`, `keenetic-xray internal ensure-xray-core --flavor=lite`
+or the bot's `🧩 Ядро xray` → `🪶 Облегчённое` (`--flavor=auto|full` and
+`🧱 Полное` go back); the choice is stored as `config.xray_core_flavor`
+and survives self-updates. `xray version` of a lite core prints
+`lite-<upstream commit>` where a full one prints the bare commit, which is
+how the agent tells them apart (`xraycore.FlavorOf`).
+
+### Building it
+
+The `Xray-core lite build` workflow (`workflow_dispatch`, input: the tag;
+AmneziaWG-confirmed tags only, since a lite core always carries the patch)
+runs `build-lite.sh prepare` (our patch, then `cmd/xray-slim`, then
+goimports) and `build-lite.sh build` per arch, **refuses to publish unless
+every config our generator emits passes `xray run -test` on the result**
+(`TestGeneratedConfigsPassCoreTest`, native on amd64 and again under QEMU
+for arm64 and mipsle), packs it like the regular core and uploads to a
+release tagged **`xray-core-lite/<tag>`** — a series of its own, so the
+`xray-core/<tag>` releases and the tag listing built from them are
+untouched. Same four assets per arch as above.
+
+The plan is written against one upstream layout (`planTag` in
+`cmd/xray-slim/plan.go`, kept equal to `version` by a test). When the pin
+moves to a new tag: the `Xray-core lite check` workflow (it runs on the
+pull requests that touch this directory) cuts the new tag and reports
+every needle that no longer matches; adapt the table, bump `planTag`, run
+the publish workflow for the tag. It is the same chore as re-deriving the
+AmneziaWG patch, and it fails loudly rather than shipping a core nobody
+tested.
+
 ## Trust
 
 The binary is third-party (XTLS/Xray-core, MPL-2.0); this repo only

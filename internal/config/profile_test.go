@@ -560,6 +560,53 @@ func TestConfigValidate_XrayCoreTag(t *testing.T) {
 	}
 }
 
+func TestValidXrayCoreFlavor(t *testing.T) {
+	for _, ok := range []string{"", "full", "lite"} {
+		if !ValidXrayCoreFlavor(ok) {
+			t.Errorf("ValidXrayCoreFlavor(%q) = false, want true", ok)
+		}
+	}
+	for _, bad := range []string{"Lite", "FULL", "auto", "mini", " lite", "lite "} {
+		if ValidXrayCoreFlavor(bad) {
+			t.Errorf("ValidXrayCoreFlavor(%q) = true, want false", bad)
+		}
+	}
+}
+
+func TestConfigValidate_XrayCoreFlavor(t *testing.T) {
+	c := Default()
+	for _, ok := range []string{"", "full", "lite"} {
+		c.XrayCoreFlavor = ok
+		if err := c.Validate(); err != nil {
+			t.Errorf("xray_core_flavor %q: unexpected error %v", ok, err)
+		}
+	}
+	c.XrayCoreFlavor = "mini"
+	err := c.Validate()
+	if err == nil || !strings.Contains(err.Error(), "xray_core_flavor") {
+		t.Errorf("xray_core_flavor \"mini\": err = %v, want one naming the field", err)
+	}
+}
+
+func TestXrayCoreFlavor_PersistsAndStaysOutOfTheFileWhenUnset(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	c := Default()
+	if err := c.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := os.ReadFile(path); strings.Contains(string(raw), "xray_core_flavor") {
+		t.Errorf("an unset flavor must not appear in config.json (omitempty):\n%s", raw)
+	}
+	c.XrayCoreFlavor = "lite"
+	if err := c.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(path)
+	if err != nil || got.XrayCoreFlavor != "lite" {
+		t.Errorf("Load = (%q, %v), want the lite flavor back", got.XrayCoreFlavor, err)
+	}
+}
+
 func TestConfigValidate_XHTTPMode(t *testing.T) {
 	c := Default()
 	for _, ok := range []string{"", "auto", "packet-up", "stream-up", "stream-one"} {

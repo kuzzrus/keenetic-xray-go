@@ -2005,3 +2005,163 @@ func TestSelfUpdateFetch_Ladder(t *testing.T) {
 		t.Errorf("without a SOCKS port: fetch %q, env %q", fetch, env)
 	}
 }
+
+// ---- core flavor (lite / full) ---------------------------------------------
+
+func updateCoreHandler(t *testing.T, src string) (h *RouterHandler, got *xraycore.Options, cfgPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	cfgPath = filepath.Join(dir, "c.json")
+	got = &xraycore.Options{}
+	h = &RouterHandler{
+		Config:     config.Default(),
+		ConfigPath: cfgPath,
+		XrayBinary: filepath.Join(dir, "xray"),
+		ensureCoreFn: func(_ context.Context, o xraycore.Options) (string, error) {
+			*got = o
+			return src, nil
+		},
+	}
+	return h, got, cfgPath
+}
+
+func TestRouterHandler_UpdateCore_AFlavorWordSwitchesWithoutForcing(t *testing.T) {
+	h, got, cfgPath := updateCoreHandler(t, "vendored")
+	out, err := h.Handle(context.Background(), Command{Action: ActionUpdateCore, Args: []string{"lite"}})
+	if err != nil {
+		t.Fatalf("update_core lite: %v", err)
+	}
+	if got.Flavor != xraycore.FlavorLite || got.Force || got.Prefer != "vendored" || got.Tag != "" {
+		t.Errorf("Ensure opts = %+v, want Flavor=lite Force=false Prefer=vendored Tag=\"\"", *got)
+	}
+	if !strings.Contains(out, "облегчённое") {
+		t.Errorf("out = %q, want the flavor named", out)
+	}
+	if saved, _ := config.Load(cfgPath); saved.XrayCoreFlavor != "lite" {
+		t.Errorf("saved XrayCoreFlavor = %q, want lite", saved.XrayCoreFlavor)
+	}
+}
+
+func TestRouterHandler_UpdateCore_ATagAlwaysForcesEvenWithAFlavor(t *testing.T) {
+	h, got, cfgPath := updateCoreHandler(t, "vendored")
+	if _, err := h.Handle(context.Background(), Command{Action: ActionUpdateCore, Args: []string{"v26.9.8", "lite"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got.Tag != "v26.9.8" || got.Flavor != "lite" || !got.Force {
+		t.Errorf("Ensure opts = %+v, want Tag=v26.9.8 Flavor=lite Force=true", *got)
+	}
+	saved, _ := config.Load(cfgPath)
+	if saved.XrayCoreTag != "v26.9.8" || saved.XrayCoreFlavor != "lite" {
+		t.Errorf("saved tag %q flavor %q, want v26.9.8 and lite", saved.XrayCoreTag, saved.XrayCoreFlavor)
+	}
+	// the order of the words does not matter
+	if _, err := h.Handle(context.Background(), Command{Action: ActionUpdateCore, Args: []string{"full", "stable"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got.Tag != "" || got.Flavor != "full" || !got.Force {
+		t.Errorf("Ensure opts = %+v, want Tag=\"\" Flavor=full Force=true", *got)
+	}
+}
+
+func TestRouterHandler_UpdateCore_NoArgumentStillReinstallsInTheChosenFlavor(t *testing.T) {
+	h, got, _ := updateCoreHandler(t, "vendored")
+	h.Config.XrayCoreFlavor = "lite"
+	if _, err := h.Handle(context.Background(), Command{Action: ActionUpdateCore}); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Force || got.Flavor != "lite" {
+		t.Errorf("Ensure opts = %+v, want the explicit reinstall (Force) of the lite flavor", *got)
+	}
+}
+
+func TestRouterHandler_UpdateCore_AutoClearsThePreferenceAndFullSetsIt(t *testing.T) {
+	h, got, cfgPath := updateCoreHandler(t, "vendored")
+	h.Config.XrayCoreFlavor = "lite"
+	if _, err := h.Handle(context.Background(), Command{Action: ActionUpdateCore, Args: []string{"full"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got.Flavor != "full" {
+		t.Errorf("Flavor = %q, want full", got.Flavor)
+	}
+	if saved, _ := config.Load(cfgPath); saved.XrayCoreFlavor != "full" {
+		t.Errorf("saved flavor = %q, want full", saved.XrayCoreFlavor)
+	}
+	if _, err := h.Handle(context.Background(), Command{Action: ActionUpdateCore, Args: []string{"auto"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got.Flavor != "" {
+		t.Errorf("Flavor = %q, want none for auto", got.Flavor)
+	}
+	if saved, _ := config.Load(cfgPath); saved.XrayCoreFlavor != "" {
+		t.Errorf("saved flavor = %q, want cleared by auto", saved.XrayCoreFlavor)
+	}
+}
+
+func TestRouterHandler_UpdateCore_AFlavorThatChangedNothingSaysSo(t *testing.T) {
+	h, _, cfgPath := updateCoreHandler(t, "existing") // Ensure found the right core already
+	out, err := h.Handle(context.Background(), Command{Action: ActionUpdateCore, Args: []string{"lite"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "ничего не менял") {
+		t.Errorf("out = %q, want it to say nothing was replaced", out)
+	}
+	if strings.Contains(out, "обновлён") {
+		t.Errorf("out = %q: nothing was updated", out)
+	}
+	if saved, _ := config.Load(cfgPath); saved.XrayCoreFlavor != "lite" {
+		t.Errorf("the preference still has to be recorded: %q", saved.XrayCoreFlavor)
+	}
+}
+
+func TestRouterHandler_UpdateCore_AFailedFlavorSwitchIsNotRecorded(t *testing.T) {
+	h, _, cfgPath := updateCoreHandler(t, "vendored")
+	h.ensureCoreFn = func(context.Context, xraycore.Options) (string, error) {
+		return "", fmt.Errorf("the lite build is not published for this tag")
+	}
+	if _, err := h.Handle(context.Background(), Command{Action: ActionUpdateCore, Args: []string{"lite"}}); err == nil {
+		t.Fatal("expected the fetch error")
+	}
+	if h.Config.XrayCoreFlavor != "" {
+		t.Errorf("flavor = %q, want the switch NOT recorded", h.Config.XrayCoreFlavor)
+	}
+	if _, err := os.Stat(cfgPath); err == nil {
+		t.Error("config.json was written despite the failed switch")
+	}
+}
+
+func TestRouterHandler_UpdateCore_AJunkWordIsRejectedBeforeAnyFetch(t *testing.T) {
+	h, got, _ := updateCoreHandler(t, "vendored")
+	_, err := h.Handle(context.Background(), Command{Action: ActionUpdateCore, Args: []string{"mini"}})
+	if err == nil || !strings.Contains(err.Error(), "lite") {
+		t.Fatalf("err = %v, want one that lists the accepted flavor words", err)
+	}
+	if got.Dest != "" {
+		t.Error("Ensure was called despite a junk argument")
+	}
+}
+
+func TestRouterHandler_EnsureCoreRepairKeepsTheChosenFlavor(t *testing.T) {
+	h, got, _ := updateCoreHandler(t, "vendored")
+	h.Config.XrayCoreTag = "v26.9.8"
+	h.Config.XrayCoreFlavor = "lite"
+	if _, err := h.Handle(context.Background(), Command{Action: ActionEnsureCore}); err != nil {
+		t.Fatal(err)
+	}
+	if got.Flavor != "lite" || got.Tag != "v26.9.8" || got.Force {
+		t.Errorf("Ensure opts = %+v, want the lite flavor of v26.9.8, not forced", *got)
+	}
+}
+
+func TestCoreVersionLabel(t *testing.T) {
+	for _, tc := range []struct{ line, want string }{
+		{"Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.4 linux/mipsle)", "Xray 26.11.9"},
+		{"Xray 26.11.9 (Xray, Penetrates Everything.) lite-676eaf6 (go1.27.4 linux/mipsle)", "Xray 26.11.9 (облегчённое)"},
+		{"Xray 26.3.27", "Xray 26.3.27"},
+		{"", ""},
+	} {
+		if got := coreVersionLabel(tc.line); got != tc.want {
+			t.Errorf("coreVersionLabel(%q) = %q, want %q", tc.line, got, tc.want)
+		}
+	}
+}

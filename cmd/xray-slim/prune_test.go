@@ -120,7 +120,7 @@ func TestPrune_DeclGenericReceiver(t *testing.T) {
 }
 
 func TestPrune_DeclTypeVarConst(t *testing.T) {
-	out, un := prune(t, declSrc, pruneOps{Decl: []string{"U", "V1", "K", "A"}})
+	out, un := prune(t, declSrc, pruneOps{Decl: []string{"U", "V1", "V2", "K", "A"}})
 	if len(un) != 0 {
 		t.Fatalf("unmatched: %v", un)
 	}
@@ -428,4 +428,19 @@ func TestPrune_FieldNeedsAnExactName(t *testing.T) {
 	flat := squash(out)
 	mustHave(t, flat, "Alpha int", "Beta int")
 	mustLack(t, flat, "A int")
+}
+
+func TestPrune_APartlyMatchedVarSpecStaysAndIsReported(t *testing.T) {
+	out, un := prune(t, declSrc, pruneOps{Decl: []string{"V1"}})
+	if want := []string{`decl "V1"`}; !reflect.DeepEqual(un, want) {
+		t.Errorf("unmatched = %q, want %q: `var V1, V2` cannot lose only V1", un, want)
+	}
+	mustHave(t, out, "V1", "V2")
+}
+
+func TestPrune_ARemovedFieldTakesItsDocComment(t *testing.T) {
+	src := "package p\n\ntype T struct {\n\t// Gone is documented.\n\tGone int\n\t// Keep is documented.\n\tKeep int\n}\n"
+	out, _ := prune(t, src, pruneOps{Field: []string{"Gone"}})
+	mustLack(t, out, "Gone is documented")
+	mustHave(t, out, "Keep is documented", "Keep int")
 }

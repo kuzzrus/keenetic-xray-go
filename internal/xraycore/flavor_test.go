@@ -125,7 +125,17 @@ func ensureWith(t *testing.T, banner string, opts Options) (dest, src string, er
 	opts.Dest = dest
 	opts.BaseURL = base
 	opts.smoke = func(string) error { return nil }
-	opts.version = func(string) (string, error) { return banner, nil }
+	// the installed core says banner; the downloaded one (any other path) is
+	// the build that was asked for
+	opts.version = func(p string) (string, error) {
+		if p == dest {
+			return banner, nil
+		}
+		if opts.Flavor == FlavorLite {
+			return liteBanner, nil
+		}
+		return fullBanner, nil
+	}
 	if opts.opkg == nil {
 		opts.opkg = func(context.Context) error { t.Fatal("opkg must not be called"); return nil }
 	}
@@ -287,6 +297,99 @@ func TestFlavorNames_AgreeWithConfig(t *testing.T) {
 	for _, bad := range []string{"Lite", "mini", "auto", "lite "} {
 		if config.ValidXrayCoreFlavor(bad) != ValidFlavor(bad) {
 			t.Errorf("config and xraycore disagree about %q", bad)
+		}
+	}
+}
+
+func TestEffectiveFlavor(t *testing.T) {
+	ver := func(line string) func(string) (string, error) {
+		return func(string) (string, error) { return line, nil }
+	}
+	for _, tc := range []struct {
+		name    string
+		opts    Options
+		running bool
+		want    string
+	}{
+		{"explicit wins over an installed lite", Options{Flavor: FlavorFull, version: ver(liteBanner)}, true, FlavorFull},
+		{"explicit lite", Options{Flavor: FlavorLite, version: ver(fullBanner)}, true, FlavorLite},
+		{"none, lite installed: stays lite", Options{version: ver(liteBanner)}, true, FlavorLite},
+		{"none, full installed: the default", Options{version: ver(fullBanner)}, true, ""},
+		{"none, nothing running: the default", Options{version: ver(liteBanner)}, false, ""},
+		{"none, version unreadable: the default", Options{version: func(string) (string, error) { return "", os.ErrNotExist }}, true, ""},
+	} {
+		if got := effectiveFlavor(tc.opts, "x", tc.running); got != tc.want {
+			t.Errorf("%s: effectiveFlavor = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Clearing the preference (`--flavor=auto`) must not turn a tag bump into a
+// swap for the full build.
+func TestEnsure_NoFlavorKeepsAnInstalledLiteCoreAcrossATagBump(t *testing.T) {
+	old := "Xray 1.2.3 (Xray, Penetrates Everything.) lite-abcdef0 (go1.27.4 linux/mipsle)"
+	dest := filepath.Join(t.TempDir(), "xray")
+	if err := os.WriteFile(dest, []byte("OLD"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base, _ := fakeRelease(t, DefaultTag, "NEW")
+	_, err := Ensure(context.Background(), Options{
+		Dest: dest, BaseURL: base,
+		smoke: func(string) error { return nil },
+		version: func(p string) (string, error) {
+			if p == dest {
+				return old, nil
+			}
+			return fullBanner, nil // the release serves a FULL build: wrong for a lite router
+		},
+		opkg: func(context.Context) error { t.Fatal("opkg must not be called"); return nil },
+	})
+	if err == nil || !strings.Contains(err.Error(), "full build") {
+		t.Fatalf("err = %v, want the full download refused for a lite router", err)
+	}
+	if got := content(t, dest); got != "OLD" {
+		t.Errorf("core = %q, want the lite core untouched", got)
+	}
+}
+
+func TestEnsure_ADownloadOfTheWrongFlavorIsRefused(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "xray")
+	base, _ := fakeRelease(t, DefaultTag, "NEW")
+	_, err := Ensure(context.Background(), Options{
+		Dest: dest, BaseURL: base, Flavor: FlavorLite, Prefer: "vendored",
+		smoke:   func(string) error { return nil },
+		version: func(string) (string, error) { return fullBanner, nil }, // the "lite" asset is a full build
+	})
+	if err == nil || !strings.Contains(err.Error(), "not the lite one") {
+		t.Fatalf("err = %v, want the wrong build named", err)
+	}
+	if _, statErr := os.Stat(dest); !os.IsNotExist(statErr) {
+		t.Errorf("the wrong build was installed anyway (stat err %v)", statErr)
+	}
+}
+
+// A core that runs is never traded for opkg's after a failed switch.
+func TestEnsure_AFailedSwitchOfARunningCoreDoesNotFallBackToOpkg(t *testing.T) {
+	for _, flavor := range []string{"", FlavorFull} {
+		dest := filepath.Join(t.TempDir(), "xray")
+		if err := os.WriteFile(dest, []byte("OLD"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.NotFoundHandler())
+		_, err := Ensure(context.Background(), Options{
+			Dest: dest, BaseURL: srv.URL, Flavor: flavor,
+			smoke: func(string) error { return nil },
+			version: func(string) (string, error) {
+				return "Xray 1.2.3 (Xray, Penetrates Everything.) 676eaf6 (go1.27.4 linux/mipsle)", nil
+			}, // wrong tag: an upgrade is due
+			opkg: func(context.Context) error { t.Fatal("opkg must not replace a running core"); return nil },
+		})
+		srv.Close()
+		if err == nil {
+			t.Errorf("flavor %q: Ensure should report the failed upgrade", flavor)
+		}
+		if got := content(t, dest); got != "OLD" {
+			t.Errorf("flavor %q: core = %q, want it untouched", flavor, got)
 		}
 	}
 }

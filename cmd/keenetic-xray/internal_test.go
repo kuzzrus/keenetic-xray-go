@@ -328,3 +328,21 @@ func TestCmdEnsureXrayCore_ABadTagLeavesTheFlavorUnrecorded(t *testing.T) {
 		t.Errorf("config = tag %q flavor %q (err %v), want v26.9.8 and lite", cfg.XrayCoreTag, cfg.XrayCoreFlavor, err)
 	}
 }
+
+func TestCmdEnsureXrayCore_AStoredLiteDoesNotBlockAnEntwareRepair(t *testing.T) {
+	dir := t.TempDir()
+	configFile := filepath.Join(dir, "etc", "keenetic-xray", "config.json")
+	t.Setenv("KEENETIC_XRAY_CONFIG", configFile)
+	t.Setenv("KEENETIC_XRAY_BINARY", filepath.Join(dir, "xray"))
+	t.Setenv("KEENETIC_XRAY_CORE_BASE_URL", "http://127.0.0.1:0")
+	cfg := config.Default()
+	cfg.XrayCoreFlavor = "lite"
+	if err := cfg.Save(configFile); err != nil {
+		t.Fatal(err)
+	}
+
+	err := run([]string{"internal", "ensure-xray-core", "--prefer=entware"})
+	if err != nil && strings.Contains(err.Error(), "--flavor lite needs") {
+		t.Errorf("err = %v: a stored flavor must not turn into a conflict (only an explicit --flavor=lite does)", err)
+	}
+}

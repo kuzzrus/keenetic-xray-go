@@ -190,8 +190,20 @@ func (p *pruner) matchSpec(s ast.Spec) bool {
 	case *ast.TypeSpec:
 		hitName(sp.Name.Name)
 	case *ast.ValueSpec:
+		// `var A, B = 1, 2` cannot lose just A: all its names must be needles, or
+		// the spec stays and the half-matched needle is reported as unmatched
+		all := true
 		for _, n := range sp.Names {
-			hitName(n.Name)
+			found := false
+			for _, w := range p.ops.Decl {
+				found = found || w == n.Name
+			}
+			all = all && found
+		}
+		if all {
+			for _, n := range sp.Names {
+				hitName(n.Name)
+			}
 		}
 	}
 	return matched
@@ -241,6 +253,7 @@ func (p *pruner) structFields(st *ast.StructType) {
 		}
 		if len(fl.Names) > 0 && len(names) == 0 { // every name of the field matched
 			p.drop(fl)
+			p.dropDoc(fl.Doc)
 			continue
 		}
 		fl.Names = names

@@ -109,7 +109,9 @@ func cmdEnsureXrayCore(args []string) error {
 			return fmt.Errorf("--flavor %q: want auto, full or lite", flavorArg)
 		}
 	}
-	if flavor == xraycore.FlavorLite && prefer == "entware" {
+	// only an explicit request conflicts: a stored lite must not make a repair
+	// with --prefer=entware fail for good (Ensure ignores the flavor there)
+	if flavorArg != "" && flavor == xraycore.FlavorLite && prefer == "entware" {
 		return fmt.Errorf("--flavor lite needs this project's own core build: opkg only has the full one, so it can't be combined with --prefer=entware")
 	}
 

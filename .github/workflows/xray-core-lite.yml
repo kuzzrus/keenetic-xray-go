@@ -47,8 +47,50 @@ jobs:
           grep -q "planTag = \"$VER\"" cmd/xray-slim/plan.go \
             || echo "::warning::cmd/xray-slim/plan.go is written for another tag; the build below shows whether the plan still fits $VER"
 
-  build:
+  # The check that makes "the plan fits" mean something, once for both
+  # architectures (it does not depend on one): every config our generator can
+  # emit has to pass `xray run -test` on a build of the cut tree before
+  # anything is packaged. The build jobs repeat it under QEMU per arch.
+  verify:
     needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout Xray-core ${{ inputs.xray_version }}
+        uses: actions/checkout@v4
+        with:
+          repository: XTLS/Xray-core
+          ref: ${{ inputs.xray_version }}
+          path: xray-core
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: xray-core/go.mod
+          check-latest: true
+
+      - name: Install protoc, protoc-gen-go and goimports
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+          go install golang.org/x/tools/cmd/goimports@v0.54.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Cut the core down (AmneziaWG patch, then cmd/xray-slim)
+        env:
+          VER: ${{ inputs.xray_version }}
+        run: sh packaging/xray-core/build-lite.sh prepare xray-core "$VER"
+
+      - name: Every config we generate passes `xray run -test` (amd64 build)
+        run: |
+          set -eu
+          sh packaging/xray-core/build-lite.sh build xray-core amd64 "$RUNNER_TEMP/xray-amd64"
+          KEENETIC_XRAY_CORE_BIN="$RUNNER_TEMP/xray-amd64" go test -count=1 -v -run TestGeneratedConfigsPassCoreTest ./internal/config
+
+  build:
+    needs: [prepare, verify]
     # Pinned: ubuntu-latest resolves to Ubuntu 26.04, where apt has no
     # installation candidate for qemu-user-static (see xray-core.yml).
     runs-on: ubuntu-24.04
@@ -88,15 +130,6 @@ jobs:
         env:
           VER: ${{ inputs.xray_version }}
         run: sh packaging/xray-core/build-lite.sh prepare xray-core "$VER"
-
-      # The check that makes "the plan fits" mean something: every config our
-      # generator can emit has to pass `xray run -test` on a build of the cut
-      # tree, before anything is packaged.
-      - name: Every config we generate passes `xray run -test` (amd64 build)
-        run: |
-          set -eu
-          sh packaging/xray-core/build-lite.sh build xray-core amd64 "$RUNNER_TEMP/xray-amd64"
-          KEENETIC_XRAY_CORE_BIN="$RUNNER_TEMP/xray-amd64" go test -count=1 -v -run TestGeneratedConfigsPassCoreTest ./internal/config
 
       - name: Build for ${{ matrix.goarch }}
         env:

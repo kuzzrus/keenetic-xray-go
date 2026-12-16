@@ -196,7 +196,12 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 		opkg = realOpkgInstall
 	}
 
-	if !opts.Force && smoke(dest) == nil {
+	// Whether a core already runs here: what an upgrade starts from, and what
+	// must not be replaced by anything but a verified download.
+	running := smoke(dest) == nil
+	opts.Flavor = effectiveFlavor(opts, dest, running)
+
+	if !opts.Force && running {
 		// A runnable core is enough on the opkg path (opkg owns its
 		// version) and when it's already the wanted vendored tag. Only a
 		// vendored-capable install with the *wrong* version falls through
@@ -220,8 +225,10 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 			return "vendored", nil
 		}
 		// opkg only has the full core (~30 MB unpacked): asking for lite and
-		// quietly getting that is the opposite of what lite is for.
-		if opts.Prefer == "vendored" || opts.Flavor == FlavorLite {
+		// quietly getting that is the opposite of what lite is for. And a core
+		// that runs is never traded for opkg's on a failed upgrade: a flavor or
+		// tag switch that cannot be fetched leaves it alone.
+		if opts.Prefer == "vendored" || opts.Flavor == FlavorLite || running {
 			return "", err
 		}
 		fmt.Fprintf(os.Stderr, "keenetic-xray: vendored xray-core unavailable (%v); trying opkg\n", err)
@@ -266,6 +273,24 @@ func releaseBase(opts Options) string {
 	default:
 		return defaultBaseURL
 	}
+}
+
+// effectiveFlavor is the flavor to fetch and hold the core to. An explicit
+// Flavor wins; with none, a lite core that already runs stays lite -- clearing
+// the preference (`--flavor=auto`) must not turn the next tag bump into a quiet
+// swap for the full build -- and anything else is the default, full.
+func effectiveFlavor(opts Options, dest string, running bool) string {
+	if opts.Flavor != "" || !running {
+		return opts.Flavor
+	}
+	vf := opts.version
+	if vf == nil {
+		vf = Version
+	}
+	if line, err := vf(dest); err == nil && FlavorOf(line) == FlavorLite {
+		return FlavorLite
+	}
+	return opts.Flavor
 }
 
 // coreFlavorKnownWrong reports whether the core at dest is *definitely* of
@@ -369,6 +394,21 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 	}
 	if err := smoke(tmp); err != nil {
 		return fmt.Errorf("%s downloaded and verified but does not run (packed binary may be incompatible with this router): %w", name, err)
+	}
+	// Both flavors share the asset name, so a wrong release (a fork's BaseURL,
+	// a mis-upload) would install the other build under this flavor's name and
+	// be re-fetched on every run. A banner that cannot be read is not held
+	// against it, as everywhere else here.
+	if opts.Flavor != "" {
+		vf := opts.version
+		if vf == nil {
+			vf = Version
+		}
+		if line, verr := vf(tmp); verr == nil {
+			if got := FlavorOf(line); got != "" && got != opts.Flavor {
+				return fmt.Errorf("%s from %s is the %s build, not the %s one asked for", name, base, got, opts.Flavor)
+			}
+		}
 	}
 	if err := os.Rename(tmp, dest); err != nil {
 		return err

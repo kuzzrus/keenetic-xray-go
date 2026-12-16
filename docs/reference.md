@@ -28,6 +28,24 @@ Full/Mini, [`docs/bot-control-design.md`](bot-control-design.md)
 `keenetic-xray internal ensure-xray-core --tag=…` или кнопка `🧩 Ядро xray`
 в боте; выбор пишется в `config.json` и переживает обновление пакета.
 
+**Облегчённое ядро (`lite`).** Для роутеров с малой флеш-памятью или
+оперативкой есть вторая сборка того же тега: то же ядро с нашим патчем
+AmneziaWG, из которого вырезано всё, что keenetic-xray не использует
+(VMess/Trojan/Shadowsocks/Hysteria, mKCP, собственные DNS и маршрутизация
+xray, API, команды `xray x25519` и т. п.). Примерно на пятую часть меньше —
+на `v26.11.9` mipsle 34,7 → 27,7 МБ, arm64 30,1 → 23,9 МБ в распакованном
+виде (~10,7 → ~8,6 и ~7,3 → ~5,9 МБ с UPX); UPX-образ целиком живёт в
+оперативке, так что выигрыш и там, и там. Остаются VLESS (tcp, ws, gRPC,
+XHTTP; REALITY, TLS, Vision), AmneziaWG, WG, TUN и dokodemo. Включение —
+`install.sh --lite`, `keenetic-xray internal ensure-xray-core --flavor=lite`
+(`--flavor=full` вернёт обычное, `--flavor=auto` снимает выбор) или кнопки
+`🪶 Облегчённое` / `🧱 Полное` в `🧩 Ядро xray`; в боте — `/update_core
+<роутер> [vX.Y.Z|stable] [lite|full|auto]`. Выбор хранится в
+`config.json` (`xray_core_flavor`), `/status` пишет «(облегчённое)».
+Облегчённая сборка публикуется отдельным релизом `xray-core-lite/<тег>` и
+только для тегов с патчем AmneziaWG; нет сборки — ядро не трогается, и на
+`opkg` (там только полное, ~30 МБ) оно не откатывается.
+
 **Failover — конечный автомат.** Два профиля, primary и backup. Проверка
 живости — настоящий HTTP-запрос через рабочий прокси (не голый ICMP), с
 ретраями и списком запасных URL. Перед возвратом на primary —
@@ -256,7 +274,8 @@ curl -fsSL https://raw.githubusercontent.com/kuzzrus/keenetic-xray-go/main/insta
 
 Флаги: `--no-proxy0` — не трогать `Proxy0`, `--mini` — вариант Mini
 (по умолчанию Full), `--xray-core=entware` — ядро из фида Entware,
-`--xray-core-tag=vX.Y.Z` — конкретная сборка ядра.
+`--xray-core-tag=vX.Y.Z` — конкретная сборка ядра, `--lite` — облегчённое
+ядро (см. «Что под капотом»).
 
 ### Вручную
 

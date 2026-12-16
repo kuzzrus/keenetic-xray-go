@@ -35,6 +35,11 @@
 #   --xray-core-tag=vX.Y.Z opt this router onto a specific vendored core tag
 #                          (e.g. a vetted pre-release); persisted, so a later
 #                          self-update keeps it. "stable" clears it.
+#   --lite                 run the lite xray-core build: the same core cut down
+#                          to what keenetic-xray uses, about a fifth smaller
+#                          (flash and RAM) -- for a router with little of
+#                          either. Vendored-only; persisted. Same as
+#                          --xray-core-flavor=lite ("full" / "auto" also work).
 #   (default: try vendored, fall back to Entware; Proxy0 on for a Keenetic)
 set -eu
 
@@ -57,6 +62,8 @@ for arg in "$@"; do
     case "$arg" in
         --xray-core=*)       export KEENETIC_XRAY_CORE="${arg#--xray-core=}" ;;
         --xray-core-tag=*)   export KEENETIC_XRAY_CORE_TAG="${arg#--xray-core-tag=}" ;;
+        --xray-core-flavor=*) export KEENETIC_XRAY_CORE_FLAVOR="${arg#--xray-core-flavor=}" ;;
+        --lite)              export KEENETIC_XRAY_CORE_FLAVOR=lite ;;
         --sub=* | --from=*)  export KEENETIC_XRAY_SETUP_FROM="${arg#*=}" ;;
         --vless=*)           export KEENETIC_XRAY_SETUP_FROM="${arg#--vless=}" ;;
         vless://* | http://* | https://*) export KEENETIC_XRAY_SETUP_FROM="$arg" ;;

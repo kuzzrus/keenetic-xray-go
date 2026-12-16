@@ -53,4 +53,5 @@ jobs:
             packaging/ndm/netfilter.d/50-keenetic-xray.sh \
             packaging/ndm/ifipchanged.d/50-keenetic-xray.sh \
             packaging/ndm/ifstatechanged.d/50-keenetic-xray.sh \
-            packaging/server/control-server-self-update.sh
+            packaging/server/control-server-self-update.sh \
+            packaging/xray-core/build-lite.sh

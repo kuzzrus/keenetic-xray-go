@@ -48,10 +48,12 @@ const (
 	ActionSetMSS        = "set_mss"
 	ActionDaemonRestart = "daemon_restart"
 	ActionEnsureCore    = "ensure_core"
-	// ActionUpdateCore: args[0] = "" (reinstall the pinned tag), a
-	// "vN.N.N" tag to switch this router onto, or "stable" to clear the
-	// pin. Unlike ensure_core it force-replaces a working-but-older core
-	// and then rebinds xray onto the new binary.
+	// ActionUpdateCore: args, in any order: none or "" (reinstall the pinned
+	// tag), a "vN.N.N" tag to switch this router onto, "stable" to clear
+	// the pin, and the flavor words "lite" / "full" (the build of the tag to
+	// run) or "auto" (no preference). Unlike ensure_core it force-replaces a
+	// working-but-older core and then rebinds xray onto the new binary; a
+	// flavor word on its own replaces the core only when the flavor differs.
 	ActionUpdateCore      = "update_core"
 	ActionSelfUpdate      = "self_update" // re-run install.sh on the router (whole keenetic-xray package)
 	ActionFailoverShow    = "failover_show"

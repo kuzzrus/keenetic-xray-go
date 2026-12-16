@@ -450,10 +450,7 @@ func (h *RouterHandler) status(ctx context.Context) string {
 	fmt.Fprintf(&b, "variant: %s\n", h.Config.Variant)
 	if h.XrayBinary != "" {
 		if v, err := xraycore.Version(h.XrayBinary); err == nil {
-			if i := strings.Index(v, " ("); i > 0 {
-				v = v[:i] // "Xray 26.3.27 (Xray, ...)" -> "Xray 26.3.27"
-			}
-			fmt.Fprintf(&b, "xray-core: %s\n", v)
+			fmt.Fprintf(&b, "xray-core: %s\n", coreVersionLabel(v))
 		}
 	}
 
@@ -1700,7 +1697,7 @@ func (h *RouterHandler) ensureCore(ctx context.Context) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	src, err := h.ensureCore0(cctx, xraycore.Options{
-		Dest: h.XrayBinary, Tag: h.Config.XrayCoreTag,
+		Dest: h.XrayBinary, Tag: h.Config.XrayCoreTag, Flavor: h.Config.XrayCoreFlavor,
 	})
 	if err != nil {
 		return "", err
@@ -1727,49 +1724,93 @@ func (h *RouterHandler) xrayCoreTag() string {
 	return xraycore.DefaultTag
 }
 
-// updateCore force-replaces the xray-core binary and rebinds xray onto
-// it. args[0]: "" reinstalls the currently pinned tag; "stable" clears
-// the pin back to xraycore.DefaultTag; a "vN.N.N" tag switches this
-// router onto it (persisted in config.XrayCoreTag so a later
-// self_update keeps it). Vendored-only -- a missing asset errors rather
-// than silently substituting whatever xray-core the Entware feed has;
-// and because xraycore.Ensure smoke-tests the download in a temp file
-// before swapping it in, a bad fetch leaves the running core untouched.
+// coreVersionLabel shortens an `xray version` line for the status report --
+// "Xray 26.3.27 (Xray, ...) 676eaf6 (go1.27 linux/arm64)" -> "Xray 26.3.27" --
+// and says so when the running core is the lite build.
+func coreVersionLabel(line string) string {
+	lite := xraycore.FlavorOf(line) == xraycore.FlavorLite
+	if i := strings.Index(line, " ("); i > 0 {
+		line = line[:i]
+	}
+	if lite {
+		line += " (облегчённое)"
+	}
+	return line
+}
+
+// flavorLabel is the Russian name of a core flavor for messages; "" (no
+// preference) has none.
+func flavorLabel(flavor string) string {
+	switch flavor {
+	case xraycore.FlavorLite:
+		return "облегчённое"
+	case xraycore.FlavorFull:
+		return "полное"
+	}
+	return ""
+}
+
+// updateCore replaces the xray-core binary and rebinds xray onto it. The
+// arguments, in any order: nothing (or "") reinstalls the currently pinned
+// tag; "stable" clears the pin back to xraycore.DefaultTag; a "vN.N.N" tag
+// switches this router onto it (persisted in config.XrayCoreTag so a later
+// self_update keeps it); "lite" / "full" pick the flavor of the build and
+// "auto" drops the preference (config.XrayCoreFlavor, persisted the same
+// way). Flavor words alone only switch what is not already there -- pressing
+// "lite" on a lite core downloads nothing -- while a tag, or no argument at
+// all, is an explicit reinstall. Vendored-only -- a missing asset errors rather
+// than silently substituting whatever xray-core the Entware feed has; and
+// because xraycore.Ensure smoke-tests the download in a temp file before
+// swapping it in, a bad fetch leaves the running core untouched.
 func (h *RouterHandler) updateCore(ctx context.Context, args []string) (string, error) {
 	if h.XrayBinary == "" {
 		return "", fmt.Errorf("путь к xray не задан для этого агента")
 	}
-	want := h.Config.XrayCoreTag
-	if len(args) > 0 && args[0] != "" {
-		switch a := strings.TrimSpace(args[0]); a {
+	want, wantFlavor := h.Config.XrayCoreTag, h.Config.XrayCoreFlavor
+	var sawTag, sawFlavor bool
+	for _, raw := range args {
+		switch a := strings.TrimSpace(raw); a {
+		case "":
+		case xraycore.FlavorLite, xraycore.FlavorFull:
+			wantFlavor, sawFlavor = a, true
+		case "auto":
+			wantFlavor, sawFlavor = "", true
 		case "stable", xraycore.DefaultTag:
-			want = ""
+			want, sawTag = "", true
 		default:
 			if !config.ValidXrayCoreTag(a) {
-				return "", fmt.Errorf("тег %q: нужен вид v26.9.8 или \"stable\"", args[0])
+				return "", fmt.Errorf("аргумент %q: нужен тег вида v26.9.8 или \"stable\", либо вариант ядра lite / full / auto", raw)
 			}
-			want = a
+			want, sawTag = a, true
 		}
 	}
 
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	src, err := h.ensureCore0(cctx, xraycore.Options{
-		Dest: h.XrayBinary, Tag: want, Force: true, Prefer: "vendored",
+		Dest: h.XrayBinary, Tag: want, Flavor: wantFlavor,
+		Force: !sawFlavor || sawTag, Prefer: "vendored",
 	})
 	if err != nil {
 		return "", err // config untouched -- don't record a switch that didn't happen
 	}
 
-	if want != h.Config.XrayCoreTag {
-		h.Config.XrayCoreTag = want
+	if want != h.Config.XrayCoreTag || wantFlavor != h.Config.XrayCoreFlavor {
+		h.Config.XrayCoreTag, h.Config.XrayCoreFlavor = want, wantFlavor
 		if err := h.Config.Save(h.ConfigPath); err != nil {
 			return "", err
 		}
 	}
-	h.rebindXray(ctx) // the supervised xray is still the old binary until this
 
 	shown := h.xrayCoreTag()
+	if label := flavorLabel(wantFlavor); label != "" {
+		shown += ", " + label
+	}
+	if src == "existing" { // a flavor word that changed nothing on the router
+		return fmt.Sprintf("xray-core уже такой, как нужно (%s): ничего не менял", shown), nil
+	}
+	h.rebindXray(ctx) // the supervised xray is still the old binary until this
+
 	if v, verr := xraycore.Version(h.XrayBinary); verr == nil {
 		return fmt.Sprintf("xray-core обновлён (%s, пин %s): %s", src, shown, v), nil
 	}

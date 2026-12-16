@@ -54,15 +54,25 @@ func cmdInternal(args []string) error {
 //	                            An explicit --tag persists to config and
 //	                            forces a reinstall even if a core already
 //	                            runs; without it this only fills a gap.
+//	--flavor=auto|full|lite     which published build of the tag to run (also
+//	                            KEENETIC_XRAY_CORE_FLAVOR): "lite" is the same
+//	                            core cut down to what keenetic-xray uses -- about
+//	                            a fifth smaller, for tight flash and RAM. It
+//	                            persists like --tag and replaces an installed
+//	                            core of the other flavor; "auto" clears it (any
+//	                            installed core is kept). Lite is vendored-only.
 func cmdEnsureXrayCore(args []string) error {
 	prefer := os.Getenv("KEENETIC_XRAY_CORE")
 	tagArg := os.Getenv("KEENETIC_XRAY_CORE_TAG")
+	flavorArg := os.Getenv("KEENETIC_XRAY_CORE_FLAVOR")
 	for _, a := range args {
 		switch {
 		case strings.HasPrefix(a, "--prefer="):
 			prefer = strings.TrimPrefix(a, "--prefer=")
 		case strings.HasPrefix(a, "--tag="):
 			tagArg = strings.TrimPrefix(a, "--tag=")
+		case strings.HasPrefix(a, "--flavor="):
+			flavorArg = strings.TrimPrefix(a, "--flavor=")
 		}
 	}
 
@@ -71,6 +81,8 @@ func cmdEnsureXrayCore(args []string) error {
 		return err
 	}
 
+	// Validate everything first, then save once: a bad second argument must
+	// not leave the first one half-recorded.
 	tag := cfg.XrayCoreTag
 	explicit := tagArg != ""
 	if explicit {
@@ -85,11 +97,33 @@ func cmdEnsureXrayCore(args []string) error {
 			}
 			return fmt.Errorf("--tag %q: want a release tag like %s, or \"stable\"", tagArg, example)
 		}
-		if tag != cfg.XrayCoreTag {
+	}
+
+	flavor := cfg.XrayCoreFlavor
+	if flavorArg != "" {
+		flavor = strings.TrimSpace(flavorArg)
+		if flavor == "auto" {
+			flavor = "" // no preference: keep whatever core runs
+		}
+		if !config.ValidXrayCoreFlavor(flavor) {
+			return fmt.Errorf("--flavor %q: want auto, full or lite", flavorArg)
+		}
+	}
+	// only an explicit request conflicts: a stored lite must not make a repair
+	// with --prefer=entware fail for good (Ensure ignores the flavor there)
+	if flavorArg != "" && flavor == xraycore.FlavorLite && prefer == "entware" {
+		return fmt.Errorf("--flavor lite needs this project's own core build: opkg only has the full one, so it can't be combined with --prefer=entware")
+	}
+
+	if (explicit && tag != cfg.XrayCoreTag) || (flavorArg != "" && flavor != cfg.XrayCoreFlavor) {
+		if explicit {
 			cfg.XrayCoreTag = tag
-			if err := cfg.Save(configPath()); err != nil {
-				return fmt.Errorf("saving the xray-core tag: %w", err)
-			}
+		}
+		if flavorArg != "" {
+			cfg.XrayCoreFlavor = flavor
+		}
+		if err := cfg.Save(configPath()); err != nil {
+			return fmt.Errorf("saving the xray-core choice: %w", err)
 		}
 	}
 
@@ -100,6 +134,7 @@ func cmdEnsureXrayCore(args []string) error {
 		Dest:    xrayBinaryPath(),
 		Prefer:  prefer,
 		Tag:     tag,
+		Flavor:  flavor,
 		Force:   explicit,
 		BaseURL: os.Getenv("KEENETIC_XRAY_CORE_BASE_URL"), // "" -> the real release URL; overridable for a fork or tests
 	})
@@ -109,6 +144,9 @@ func cmdEnsureXrayCore(args []string) error {
 	shown := tag
 	if shown == "" {
 		shown = xraycore.DefaultTag
+	}
+	if flavor != "" {
+		shown += ", " + flavor
 	}
 	fmt.Printf("xray-core ready (%s, %s) at %s\n", src, shown, xrayBinaryPath())
 	return nil

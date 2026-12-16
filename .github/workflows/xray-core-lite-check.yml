@@ -1,0 +1,97 @@
+name: Xray-core lite check
+
+# Cuts the pinned Xray-core down to the lite flavor exactly as the publish
+# workflow (xray-core-lite.yml) does -- AmneziaWG patch, then cmd/xray-slim,
+# then the build -- and checks that everything our own config generator can
+# emit still passes `xray run -test` on it. It runs on the pull requests that
+# touch the plan, the patches, the build script or the generator, so a plan
+# that no longer fits the pinned tag, or a cut that breaks a config we
+# generate, fails the PR instead of the first publish. Nothing is published
+# from here.
+
+on:
+  pull_request:
+    paths:
+      - cmd/xray-slim/**
+      - packaging/xray-core/**
+      - internal/config/profile.go
+      - internal/config/xray*.go
+      - .github/workflows/xray-core-lite*.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # Pinned like the other core jobs (see xray-core.yml): the published
+    # builds and the sizes in docs/ come from ubuntu-24.04.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read the pinned tag
+        id: pin
+        run: echo "tag=$(tr -d '[:space:]' < packaging/xray-core/version)" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Xray-core ${{ steps.pin.outputs.tag }}
+        uses: actions/checkout@v4
+        with:
+          repository: XTLS/Xray-core
+          ref: ${{ steps.pin.outputs.tag }}
+          path: xray-core
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: xray-core/go.mod
+          check-latest: true
+
+      - name: Install protoc, protoc-gen-go and goimports
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+          go install golang.org/x/tools/cmd/goimports@v0.54.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Cut the core down (AmneziaWG patch, then cmd/xray-slim)
+        env:
+          TAG: ${{ steps.pin.outputs.tag }}
+        run: sh packaging/xray-core/build-lite.sh prepare xray-core "$TAG"
+
+      # amd64 runs here; arm64 and mipsle prove the cut tree builds for the
+      # router architectures (the publish workflow also runs them under QEMU).
+      - name: Build the lite core
+        run: |
+          set -eu
+          for arch in amd64 arm64 mipsle; do
+            sh packaging/xray-core/build-lite.sh build xray-core "$arch" "$RUNNER_TEMP/xray-lite-$arch"
+          done
+
+      - name: The version banner says lite
+        run: |
+          set -eu
+          line="$("$RUNNER_TEMP/xray-lite-amd64" version | head -n1)"
+          echo "$line"
+          echo "$line" | grep -Eq ') lite-[0-9a-f]{7} \('
+
+      - name: Every config we generate passes `xray run -test`
+        env:
+          KEENETIC_XRAY_CORE_BIN: ${{ runner.temp }}/xray-lite-amd64
+        run: go test -count=1 -v -run TestGeneratedConfigsPassCoreTest ./internal/config
+
+      - name: Sizes
+        env:
+          TAG: ${{ steps.pin.outputs.tag }}
+        run: |
+          set -eu
+          {
+            echo "### Lite core for $TAG (unpacked, stripped)"
+            echo
+            echo "| arch | bytes |"
+            echo "|---|---|"
+            for arch in amd64 arm64 mipsle; do
+              echo "| $arch | $(wc -c < "$RUNNER_TEMP/xray-lite-$arch") |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

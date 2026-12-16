@@ -1143,6 +1143,15 @@ type Config struct {
 	// happens at the call sites (cmd, botcontrol) that already use it.
 	XrayCoreTag string `json:"xray_core_tag,omitempty"`
 
+	// XrayCoreFlavor picks which published build of that tag this router
+	// runs: "" (no preference: any installed core is kept, the full build is
+	// fetched when one is missing), "full", or "lite" (the same core cut down
+	// to what keenetic-xray uses -- about a fifth smaller on flash and in
+	// RAM). Persisted like XrayCoreTag so a package self-update keeps the
+	// choice. The names mirror xraycore.FlavorFull/FlavorLite (a test keeps
+	// them equal; this package can't import xraycore).
+	XrayCoreFlavor string `json:"xray_core_flavor,omitempty"`
+
 	// Routing holds named lists of domains/subnets that Keenetic's
 	// DNS-based routing (KeeneticOS 5.0+) should send through the Proxy0
 	// interface -- i.e. through the tunnel -- while everything else stays
@@ -1457,6 +1466,12 @@ func ValidXrayCoreTag(s string) bool {
 	return s == "" || xrayTagRe.MatchString(s)
 }
 
+// ValidXrayCoreFlavor reports whether s is an acceptable XrayCoreFlavor:
+// empty, "full" or "lite".
+func ValidXrayCoreFlavor(s string) bool {
+	return s == "" || s == "full" || s == "lite"
+}
+
 // Default returns a fresh Config with no profiles configured yet, ready to
 // be filled in by `keenetic-xray setup` or postinst-setup. Proxy0 is on
 // by default (the daemon only actually configures it when ndmc is present
@@ -1592,6 +1607,9 @@ func (c *Config) Validate() error {
 	}
 	if !ValidXrayCoreTag(c.XrayCoreTag) {
 		return fmt.Errorf("xray_core_tag %q: want a release tag like v26.9.8", c.XrayCoreTag)
+	}
+	if !ValidXrayCoreFlavor(c.XrayCoreFlavor) {
+		return fmt.Errorf("xray_core_flavor %q: want \"full\" or \"lite\" (or empty)", c.XrayCoreFlavor)
 	}
 	if err := c.Routing.Validate(); err != nil {
 		return err

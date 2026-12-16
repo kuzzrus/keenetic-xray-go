@@ -118,6 +118,21 @@ the publish workflow for the tag. It is the same chore as re-deriving the
 AmneziaWG patch, and it fails loudly rather than shipping a core nobody
 tested.
 
+### Known upstream failure: WireGuard on 32-bit
+
+Found by this check (2026-12-16): Xray-core **v26.11.9's own `wireguard`
+outbound crashes while the instance is built on 32-bit platforms**
+(`runtime: unexpected return pc for runtime.sigpanic`, a jump into the heap).
+It is upstream's: an UNPATCHED v26.11.9 built for linux/386 with a plain
+`wireguard` outbound crashes the same way, natively, and so does the published
+full `xray-core/v26.11.9` for mipsle under QEMU — it is not the AmneziaWG
+patch, not the lite cut and not the emulator. In practice an AmneziaWG
+profile cannot start on a 32-bit (mipsle) router with this core; arm64 is
+fine. The lite QEMU check therefore skips the `amneziawg` shape on mipsle
+(`KEENETIC_XRAY_CORE_SKIP`, reported as skipped by the test) — a lite core is
+no worse than the full one. Not yet checked: the WireGuard *inbound* of the
+WG transport on mipsle (`run -test` builds it lazily, so it passed).
+
 ## Trust
 
 The binary is third-party (XTLS/Xray-core, MPL-2.0); this repo only

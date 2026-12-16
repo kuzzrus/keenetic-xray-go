@@ -1,0 +1,48 @@
+name: diag awg qemu
+
+# Throwaway diagnostic (never merged): does the AmneziaWG config crash the FULL
+# mipsle core under QEMU the way it crashed the lite one?
+on:
+  pull_request:
+    paths:
+      - .github/workflows/diag-awg-qemu.yml
+
+permissions:
+  contents: read
+
+jobs:
+  diag:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: XTLS/Xray-core, ref: v26.11.9, path: xray-full }
+      - uses: actions/checkout@v4
+        with: { repository: XTLS/Xray-core, ref: v26.11.9, path: xray-lite }
+      - uses: actions/setup-go@v5
+        with: { go-version-file: xray-full/go.mod, check-latest: true }
+      - name: Tools
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler qemu-user-static
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+          go install golang.org/x/tools/cmd/goimports@v0.54.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Build full (unpacked) and lite (unpacked), mipsle
+        run: |
+          set -eu
+          (cd xray-full && git apply ../packaging/xray-core/amneziawg-v26.11.9.patch && protoc --go_out=. --go_opt=paths=source_relative -I. proxy/wireguard/config.proto \
+            && CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat GOFLAGS=-trimpath go build -ldflags "-s -w -buildid=" -o "$RUNNER_TEMP/full-mipsle" ./main)
+          sh packaging/xray-core/build-lite.sh prepare xray-lite v26.11.9
+          sh packaging/xray-core/build-lite.sh build xray-lite mipsle "$RUNNER_TEMP/lite-mipsle"
+      - name: The published packed full core
+        run: curl -fsSL -o "$RUNNER_TEMP/full-packed" https://github.com/kuzzrus/keenetic-xray-go/releases/download/xray-core/v26.11.9/xray-v26.11.9-linux-mipsle && chmod +x "$RUNNER_TEMP/full-packed"
+      - name: AmneziaWG under QEMU mipsle, three cores
+        continue-on-error: true
+        run: |
+          for b in full-mipsle lite-mipsle full-packed; do
+            echo "=================== $b"
+            KEENETIC_XRAY_CORE_BIN="$RUNNER_TEMP/$b" KEENETIC_XRAY_CORE_RUNNER=qemu-mipsel-static \
+              go test -count=1 -run 'TestGeneratedConfigsPassCoreTest/(amneziawg|minimal-socks-http)$' ./internal/config 2>&1 | grep -E "^(---|ok|FAIL|\s+---)|fatal error|nil pointer|unaligned" | head -8
+          done

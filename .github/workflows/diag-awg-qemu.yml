@@ -46,3 +46,21 @@ jobs:
             KEENETIC_XRAY_CORE_BIN="$RUNNER_TEMP/$b" KEENETIC_XRAY_CORE_RUNNER=qemu-mipsel-static \
               go test -count=1 -run 'TestGeneratedConfigsPassCoreTest/(amneziawg|minimal-socks-http)$' ./internal/config 2>&1 | grep -E "^(---|ok|FAIL|\s+---)|fatal error|nil pointer|unaligned" | head -8
           done
+      - name: The same patched core as a 32-bit x86 build, run natively (no QEMU)
+        continue-on-error: true
+        run: |
+          set -eu
+          (cd xray-full && CGO_ENABLED=0 GOOS=linux GOARCH=386 GOFLAGS=-trimpath go build -ldflags "-s -w -buildid=" -o "$RUNNER_TEMP/full-386" ./main)
+          file "$RUNNER_TEMP/full-386" || true
+          KEENETIC_XRAY_CORE_BIN="$RUNNER_TEMP/full-386" go test -count=1 -v -run 'TestGeneratedConfigsPassCoreTest/amneziawg$' ./internal/config 2>&1 | grep -v '^\s*"' | head -70
+      - name: The same, an upstream core WITHOUT our patch, plain wireguard outbound, 386
+        continue-on-error: true
+        run: |
+          set -eu
+          git clone -q --depth 1 --branch v26.11.9 https://github.com/XTLS/Xray-core.git xray-plain
+          (cd xray-plain && CGO_ENABLED=0 GOOS=linux GOARCH=386 GOFLAGS=-trimpath go build -ldflags "-s -w -buildid=" -o "$RUNNER_TEMP/plain-386" ./main)
+          cat > "$RUNNER_TEMP/wg.json" <<'JSON'
+          {"inbounds":[{"listen":"127.0.0.1","port":1080,"protocol":"socks"}],
+           "outbounds":[{"tag":"proxy","protocol":"wireguard","settings":{"secretKey":"B3Lkz0Ms5TjrZJ1UE+y+RezEluhk7P7MMDKbF3IuMFY=","address":["10.8.1.2/32"],"peers":[{"publicKey":"2BLAKpxKYY6oqqTj51PDPmML9ttwgTUICF3IWVPLB1Q=","endpoint":"awg.example.com:443"}]}}]}
+          JSON
+          "$RUNNER_TEMP/plain-386" run -test -c "$RUNNER_TEMP/wg.json" 2>&1 | head -40

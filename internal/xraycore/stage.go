@@ -1,0 +1,280 @@
+package xraycore
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/kuzzrus/keenetic-xray-go/internal/diskspace"
+)
+
+// The normal install writes the new core next to the old one and renames it
+// over (so a router is never without a working core), which needs room for
+// both at once. A router with ~22 MB of flash has none: the agent and a core
+// already take 14 of it. installTight is the other way: stage the download in
+// RAM, verify and smoke-test it there, then remove the old core and write the
+// new one into the space it frees -- keeping a copy of the old one in RAM, when
+// there is room for one, to put back if the write fails.
+//
+// It cannot work on a core that is running: the process keeps the old file's
+// space until it exits (and the file cannot be rewritten in place, ETXTBSY).
+// That case is reported as a *FlashTightError with InUse set and the caller
+// stops xray first -- which is what the package upgrade already does, its
+// prerm stops the daemon before postinst installs the core.
+const (
+	// assumedAssetBytes stands in for the download size when the server did
+	// not send one: the biggest packed core we publish is ~10.7 MB.
+	assumedAssetBytes = 12 << 20
+	// flashHeadroom is what must stay free after the new core is written
+	// next to the old one: UBIFS reports its free space optimistically.
+	flashHeadroom = 2 << 20
+	// ramHeadroom is the same for the staging directory.
+	ramHeadroom = 2 << 20
+)
+
+// FlashTightError says the new core cannot be put next to the old one, and why
+// the tight-flash route could not be taken either. Ensure never falls back to
+// opkg on it (opkg's core is bigger still).
+type FlashTightError struct {
+	Dir     string // the directory of the core
+	Free    int64  // free bytes there
+	Need    int64  // size of the new core
+	RAMFree int64  // free bytes in the staging directory, -1 if unknown
+	RAMFull bool   // the staging directory has no room for the download
+	InUse   bool   // the old core is being executed, so its space cannot be freed
+}
+
+func (e *FlashTightError) Error() string {
+	have := fmt.Sprintf("not enough flash in %s for the old and the new core at once (%s free, ~%s needed)", e.Dir, mib(e.Free), mib(e.Need))
+	switch {
+	case e.RAMFull:
+		return fmt.Sprintf("%s, and not enough room to stage the download in RAM (%s free): free some space or enlarge /tmp", have, mib(e.RAMFree))
+	case e.InUse:
+		return have + ", and xray is running from the old core, which keeps its space until it exits: stop the keenetic-xray service, run `keenetic-xray internal ensure-xray-core`, then start it again"
+	}
+	return have
+}
+
+func mib(n int64) string { return fmt.Sprintf("%.1f MB", float64(n)/(1<<20)) }
+
+// assetSize is the size to plan for: what the server announced, else a
+// stand-in.
+func assetSize(contentLength int64) int64 {
+	if contentLength > 0 {
+		return contentLength
+	}
+	return assumedAssetBytes
+}
+
+func freeBytes(opts Options, path string) (int64, error) {
+	if opts.free != nil {
+		return opts.free(path)
+	}
+	return diskspace.FreeBytes(path)
+}
+
+func coreInUse(opts Options, path string) bool {
+	if opts.inUse != nil {
+		return opts.inUse(path)
+	}
+	return executableInUse(path)
+}
+
+// executableInUse reports whether some process is executing the file at path,
+// by looking at every /proc/<pid>/exe. Without /proc (a dev machine) nothing is
+// found.
+func executableInUse(path string) bool {
+	want, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		want = path
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if n := e.Name(); n == "" || n[0] < '0' || n[0] > '9' {
+			continue
+		}
+		exe, err := os.Readlink("/proc/" + e.Name() + "/exe")
+		if err != nil {
+			continue
+		}
+		if strings.TrimSuffix(exe, " (deleted)") == want {
+			return true
+		}
+	}
+	return false
+}
+
+// installTight installs the already-opened download into the space the old
+// core occupies. Everything that can fail without touching the old core is done
+// first: the download, its checksum and smoke test in RAM, the in-use check.
+func installTight(opts Options, dest string, resp *http.Response, assetURL, name, base, wantSum string, need, free int64, smoke func(string) error) error {
+	dir := filepath.Dir(dest)
+	stageRoot := opts.StageDir
+	if stageRoot == "" {
+		stageRoot = os.TempDir()
+	}
+
+	ramFree, err := freeBytes(opts, stageRoot)
+	if err != nil {
+		ramFree = -1 // unknown: try, the write itself will say
+	}
+	// Before downloading anything: a running core cannot be replaced this way.
+	old, statErr := os.Stat(dest)
+	haveOld := statErr == nil
+	if haveOld && coreInUse(opts, dest) {
+		return &FlashTightError{Dir: dir, Free: free, Need: need, RAMFree: ramFree, InUse: true}
+	}
+	if ramFree >= 0 && ramFree < need+ramHeadroom {
+		return &FlashTightError{Dir: dir, Free: free, Need: need, RAMFree: ramFree, RAMFull: true}
+	}
+	stage, err := os.MkdirTemp(stageRoot, "keenetic-xray-core-")
+	if err != nil {
+		return fmt.Errorf("staging the download in %s: %w", stageRoot, err)
+	}
+	defer os.RemoveAll(stage)
+
+	staged := filepath.Join(stage, "xray")
+	if err := saveVerified(resp, assetURL, staged, wantSum); err != nil {
+		return err
+	}
+	if err := os.Chmod(staged, 0o755); err != nil {
+		return err
+	}
+	if err := smoke(staged); err != nil {
+		return fmt.Errorf("%s downloaded and verified but does not run from %s (a binary this router cannot run, or a temp directory mounted noexec): %w", name, stageRoot, err)
+	}
+	if err := checkFlavor(opts, name, base, staged); err != nil {
+		return err
+	}
+
+	// A copy of the old core in RAM, if there is room for one beside the new.
+	backup := ""
+	if haveOld && (ramFree < 0 || ramFree-need >= old.Size()+ramHeadroom) {
+		b := filepath.Join(stage, "xray.old")
+		if copyFile(dest, b) == nil {
+			backup = b
+		}
+	}
+
+	if haveOld {
+		if err := os.Remove(dest); err != nil {
+			return err // nothing lost yet
+		}
+		// UBIFS hands a deleted file's space back only once the journal is
+		// committed; without this the write below can fail with "no space"
+		// although the space is, on paper, free.
+		syncDir(dir)
+	}
+	err = putFile(staged, dest, wantSum, smoke)
+	if err == nil {
+		return nil
+	}
+	switch {
+	case backup != "":
+		if rerr := putFile(backup, dest, "", nil); rerr != nil {
+			return fmt.Errorf("writing the new core failed (%v) and putting the old one back failed too: %w", err, rerr)
+		}
+		return fmt.Errorf("writing the new core failed, the old one was put back: %w", err)
+	case haveOld:
+		return fmt.Errorf("the old core was removed to make room and the new one could not be written (no RAM left to keep a copy of the old): %w -- run `keenetic-xray internal ensure-xray-core` again", err)
+	}
+	return err
+}
+
+// putFile copies src to dest through a temp file in dest's directory, reads
+// back what the flash really holds, smoke-tests it and renames it into place.
+func putFile(src, dest, wantSum string, smoke func(string) error) error {
+	tmpFile, err := os.CreateTemp(filepath.Dir(dest), filepath.Base(dest)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := tmpFile.Name()
+	defer os.Remove(tmp) // a no-op once renamed
+
+	in, err := os.Open(src)
+	if err != nil {
+		tmpFile.Close()
+		return err
+	}
+	_, copyErr := io.Copy(tmpFile, in)
+	in.Close()
+	if copyErr == nil {
+		copyErr = tmpFile.Sync()
+	}
+	if closeErr := tmpFile.Close(); copyErr == nil {
+		copyErr = closeErr
+	}
+	if copyErr != nil {
+		return fmt.Errorf("writing %s: %w", tmp, copyErr)
+	}
+	if wantSum != "" {
+		got, err := fileSHA256(tmp)
+		if err != nil {
+			return err
+		}
+		if got != wantSum {
+			return fmt.Errorf("%s reads back as %s, want %s (flash write error?)", tmp, got, wantSum)
+		}
+	}
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		return err
+	}
+	if smoke != nil {
+		if err := smoke(tmp); err != nil {
+			return fmt.Errorf("the core written to %s does not run: %w", filepath.Dir(dest), err)
+		}
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		return err
+	}
+	syncDir(filepath.Dir(dest)) // the new name has to survive a power cut too
+	return nil
+}
+
+// syncDir flushes a directory's entries, best effort: it is a durability and
+// space-reclamation nicety, and not every platform can fsync a directory.
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+}
+
+func copyFile(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		os.Remove(dst)
+		return err
+	}
+	return out.Close()
+}
+
+func fileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}

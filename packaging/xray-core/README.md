@@ -133,6 +133,27 @@ fine. The lite QEMU check therefore skips the `amneziawg` shape on mipsle
 no worse than the full one. Not yet checked: the WireGuard *inbound* of the
 WG transport on mipsle (`run -test` builds it lazily, so it passed).
 
+## Routers with little flash
+
+`ensure-xray-core` normally writes the new core next to the old one and
+renames it over, which needs room for both on flash at once. When the flash
+around the core has less than the download plus 2 MB free (a router with
+~22 MB: agent and core already take ~14), `xraycore.installTight` does it
+the other way: the download is staged in `os.TempDir()` (RAM), checksummed and
+smoke-tested there, the old core is copied to RAM when there is room for a
+copy, removed, and the new one written into the space it frees — read back
+against its sha256, smoke-tested again, renamed into place; a failed write
+puts the old core back. Three limits are reported rather than worked around
+(`xraycore.FlashTightError`, and `opkg` is never the fallback for it, its
+core is bigger still): the staging directory has no room either; or **xray is
+running from the old core**, which keeps the file's space until it exits and
+cannot be overwritten (ETXTBSY). The package upgrade is the case that works
+by itself — `prerm` stops the daemon before `postinst` runs
+`ensure-xray-core` — and the bot's `/update_core` stops the daemon, replaces
+the core and starts it again in a detached shell
+(`/tmp/keenetic-xray-core-swap.log`). `install.sh` keeps the downloaded `.ipk`
+in `/tmp` instead of `/opt` when `/opt` has under 40 MB free.
+
 ## Trust
 
 The binary is third-party (XTLS/Xray-core, MPL-2.0); this repo only

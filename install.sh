@@ -51,7 +51,21 @@ REPO="kuzzrus/keenetic-xray-go"
 # `rm -f` the very same path, corrupting whichever's `opkg install` lost
 # the race. Still on /opt (the Entware overlay, real flash), not /tmp --
 # a router's /tmp tmpfs is often too small for a several-MB download.
-TMP_IPK="/opt/keenetic-xray-install.$$.ipk"
+#
+# The exception is a router short of flash: the package would sit on /opt
+# next to the agent it installs AND the core postinst then downloads, which
+# on ~22 MB of flash does not fit. When /opt has under 40 MB free and /tmp
+# has room for the package, it is kept in RAM instead.
+free_kb() { { df -Pk "$1" 2>/dev/null || df -k "$1" 2>/dev/null; } | awk 'NR==2 {print $4}'; }
+TMP_DIR=/opt
+OPT_FREE="$(free_kb /opt)"
+RAM_FREE="$(free_kb /tmp)"
+case "$OPT_FREE" in *[!0-9]* | "") OPT_FREE= ;; esac # df said something unexpected: stay on /opt
+case "$RAM_FREE" in *[!0-9]* | "") RAM_FREE= ;; esac
+if [ -n "$OPT_FREE" ] && [ -n "$RAM_FREE" ] && [ "$OPT_FREE" -lt 40960 ] && [ "$RAM_FREE" -ge 8192 ]; then
+    TMP_DIR=/tmp
+fi
+TMP_IPK="$TMP_DIR/keenetic-xray-install.$$.ipk"
 # Cleaned up on every exit path -- set -e above means a failed `opkg
 # install` would otherwise skip a plain trailing `rm`, leaving it behind
 # on the router's limited flash (same reasoning as packaging/build-ipk.sh's

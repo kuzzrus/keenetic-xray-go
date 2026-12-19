@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-18",
+  "generated": "2026-12-19",
   "categories": [
     "Мессенджеры",
     "Видео",
@@ -1213,8 +1213,8 @@
       "title": "Vercel",
       "category": "CDN и инфраструктура",
       "kind": "domains",
-      "count": 27,
-      "rev": "00cd5f401043",
+      "count": 32,
+      "rev": "3a94998628d9",
       "sources": [
         "Geo-Aggregator: vercel"
       ]

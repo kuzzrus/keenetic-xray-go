@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-19",
+  "generated": "2026-12-21",
   "categories": [
     "Мессенджеры",
     "Видео",
@@ -948,8 +948,8 @@
       "title": "Riot Games",
       "category": "Игры",
       "kind": "domains",
-      "count": 52,
-      "rev": "f779a5f6c039",
+      "count": 74,
+      "rev": "9707df076455",
       "sources": [
         "Geo-Aggregator: riot"
       ]

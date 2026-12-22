@@ -71,8 +71,15 @@ const realShowPingCheck = `
                     addresses: 1.1.1.1
 `
 
+// oldInterval turns ours into the 5s check every release before v0.32.125
+// installed, which is also what realShowPingCheck still shows.
+func oldInterval(out string) string {
+	return strings.Replace(out, "port: 443\n      update-interval: 10", "port: 443\n      update-interval: 5", 1)
+}
+
 func tlsProfileOutput(status string, fails int) string {
-	return strings.Replace(strings.Replace(realShowPingCheck, "mode: connect", "mode: tls", 1),
+	ours := strings.Replace(realShowPingCheck, "port: 443\n      update-interval: 5", "port: 443\n      update-interval: 10", 1)
+	return strings.Replace(strings.Replace(ours, "mode: connect", "mode: tls", 1),
 		"failcount: 0\n                   status: pass\n\n                  ipcache: \n                         host: 1.1.1.1",
 		"failcount: "+strconv.Itoa(fails)+"\n                   status: "+status+"\n\n                  ipcache: \n                         host: 1.1.1.1", 1)
 }
@@ -165,6 +172,36 @@ func TestEnsureHealthCheck_FixesConnectMode(t *testing.T) {
 	}
 	if !strings.Contains(joined, "system configuration save") {
 		t.Error("changes were not saved")
+	}
+}
+
+// TestEnsureHealthCheck_MigratesTheOldInterval: a router with the 5s check
+// gets the new pace once, saved, and is left alone after that.
+func TestEnsureHealthCheck_MigratesTheOldInterval(t *testing.T) {
+	now := tlsProfileOutput("pass", 0)
+	old := oldInterval(now)
+	if ps := parsePingCheck(old); len(ps) != 3 || ps[2].UpdateInterval != 5 || ps[2].Mode != "tls" {
+		t.Fatalf("fixture should be the old tls check, parsed %+v", ps)
+	}
+	f := &fakeRouter{pingCheck: old}
+	f.install(t)
+	origRun := ndmcRun
+	ndmcRun = func(ctx context.Context, cmd string) (string, error) {
+		if cmd == "ping-check profile kxray update-interval 10" {
+			f.pingCheck = now
+		}
+		return origRun(ctx, cmd)
+	}
+	changed, err := EnsureProxy0HealthCheck(context.Background(), "Proxy0")
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v, want the interval rewritten", changed, err)
+	}
+	if n := strings.Count(strings.Join(f.sent, "\n"), "system configuration save"); n != 1 {
+		t.Errorf("saved %d times, want once: %q", n, f.sent)
+	}
+	f.sent = nil
+	if changed, err := EnsureProxy0HealthCheck(context.Background(), "Proxy0"); err != nil || changed || len(f.sent) != 1 {
+		t.Errorf("second run: changed=%v err=%v sent=%q, want a read-only no-op", changed, err, f.sent)
 	}
 }
 

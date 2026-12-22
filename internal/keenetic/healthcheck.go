@@ -25,13 +25,16 @@ const HealthCheckProfile = "kxray"
 //     reply from the far end.
 //   - never icmp: ICMP cannot traverse a SOCKS proxy, so an ICMP check
 //     would fail forever and drop Proxy0 for good.
-//   - 5s × 3 fails: Keenetic's own recommendation for Ethernet, and long
-//     enough that a routine xray restart (self-update) never trips it.
+//   - 10s × 3 fails: listed traffic falls back to the ISP about 30s after
+//     xray dies. Every check is a full TLS connection through the tunnel, so
+//     the former 5s cost 17,280 of them a day, twice as many, for a fallback
+//     15s sooner. Changing a number here rewrites the profile on a router
+//     that has the old one (see wanted), with one config save.
 const (
 	healthCheckHost     = "1.1.1.1"
 	healthCheckPort     = 443
 	healthCheckMode     = "tls"
-	healthCheckInterval = 5
+	healthCheckInterval = 10
 	healthCheckMaxFails = 3
 )
 

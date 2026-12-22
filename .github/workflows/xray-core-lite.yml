@@ -29,7 +29,7 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Only AmneziaWG-confirmed tags get a lite build
         env:
@@ -55,16 +55,16 @@ jobs:
     needs: prepare
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Checkout Xray-core ${{ inputs.xray_version }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: XTLS/Xray-core
           ref: ${{ inputs.xray_version }}
           path: xray-core
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: xray-core/go.mod
           check-latest: true
@@ -103,16 +103,16 @@ jobs:
           - goarch: mipsle
             upx: "" # NRV, not LZMA: UPX's LZMA path doesn't cover mips ELF
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Checkout Xray-core ${{ inputs.xray_version }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: XTLS/Xray-core
           ref: ${{ inputs.xray_version }}
           path: xray-core
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: xray-core/go.mod
           check-latest: true
@@ -212,7 +212,7 @@ jobs:
           KEENETIC_XRAY_CORE_BIN="$RUNNER_TEMP/xray" KEENETIC_XRAY_CORE_RUNNER="$Q" KEENETIC_XRAY_CORE_SKIP="$KNOWN_BROKEN" \
             go test -count=1 -v -run TestGeneratedConfigsPassCoreTest ./internal/config
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: lite-${{ matrix.goarch }}
           path: |
@@ -227,7 +227,7 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: lite-*
           merge-multiple: true

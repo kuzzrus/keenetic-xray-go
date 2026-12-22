@@ -126,7 +126,7 @@ jobs:
             cross_pkg: ""
     steps:
       - name: Checkout Xray-core ${{ inputs.xray_version }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: XTLS/Xray-core
           ref: ${{ inputs.xray_version }}
@@ -134,11 +134,11 @@ jobs:
 
       - name: Checkout this repo (for the AWG patch file)
         if: ${{ needs.prepare.outputs.apply_patch == 'true' }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: keenetic-xray-go
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: xray-core/go.mod
           check-latest: true

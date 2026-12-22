@@ -490,7 +490,11 @@ func thumbprintOf(jwk json.RawMessage) (string, error) {
 	if errX != nil || errY != nil {
 		return "", errors.New("malformed account key")
 	}
-	return acme.JWKThumbprint(&ecdsa.PublicKey{Curve: elliptic.P256(), X: new(big.Int).SetBytes(x), Y: new(big.Int).SetBytes(y)})
+	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), append(append([]byte{4}, x...), y...))
+	if err != nil {
+		return "", err
+	}
+	return acme.JWKThumbprint(pub)
 }
 
 func randomToken() string {

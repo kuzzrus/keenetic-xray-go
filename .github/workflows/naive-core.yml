@@ -19,9 +19,9 @@ on:
   workflow_dispatch:
     inputs:
       naive_version:
-        description: "klzgrad/naiveproxy release tag to mirror (e.g. v150.0.7871.63-1). The pin (packaging/naive-core/version) decides what naivecore.PinnedVersion fetches by default."
+        description: "klzgrad/naiveproxy release tag to mirror (e.g. v154.0.8037.49-5). The pin (packaging/naive-core/version) decides what naivecore.PinnedVersion fetches by default."
         required: true
-        default: v150.0.7871.63-1
+        default: v154.0.8037.49-5
 
 permissions:
   contents: write

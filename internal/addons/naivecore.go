@@ -67,7 +67,12 @@ func (naiveCoreAddon) Configure(context.Context, map[string]string) error { retu
 
 func (naiveCoreAddon) Status(ctx context.Context) (string, error) {
 	if v, err := naiveVersion(naiveCoreBinary); err == nil {
-		return v + " установлен -- доступен как egress-сайдкар для naive-профилей", nil
+		s := v + " установлен -- доступен как egress-сайдкар для naive-профилей"
+		if naivecore.Differs(v, naivecore.PinnedVersion) {
+			s += ". Версия устарела, нужна " + naivecore.PinnedVersion + ": нажми «Установить» " +
+				"(или keenetic-xray addon install naive-core), затем перезапусти сервис"
+		}
+		return s, nil
 	}
 	return "naive-core не установлен -- переключение на naive-профиль (primary или backup) не сработает, " +
 		"пока не поставишь (или пока это не сделает keenetic-xray internal ensure-naive-core)", nil

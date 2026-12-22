@@ -1712,12 +1712,21 @@ func (h *RouterHandler) ensureCore(ctx context.Context) (string, error) {
 	return fmt.Sprintf("xray-core установлен (%s)", src), nil
 }
 
-// ensureCore0 is xraycore.Ensure unless a test has swapped ensureCoreFn.
+// ensureCore0 is xraycore.Ensure (unless a test has swapped ensureCoreFn) for
+// this router: a downloaded core has to accept the config the daemon writes
+// before it replaces the installed one.
 func (h *RouterHandler) ensureCore0(ctx context.Context, opts xraycore.Options) (string, error) {
+	opts.Accepts = failover.CoreAccepts(ctx, h.Config, h.XrayBinary)
+	ensure := xraycore.Ensure
 	if h.ensureCoreFn != nil {
-		return h.ensureCoreFn(ctx, opts)
+		ensure = h.ensureCoreFn
 	}
-	return xraycore.Ensure(ctx, opts)
+	src, err := ensure(ctx, opts)
+	var refused *xraycore.ConfigRefusedError
+	if errors.As(err, &refused) {
+		return "", coreRefusedMessage(refused)
+	}
+	return src, err
 }
 
 // xrayCoreTag resolves the effective vendored tag for this router.

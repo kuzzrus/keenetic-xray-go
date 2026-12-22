@@ -611,6 +611,10 @@ func (b *TelegramBot) handleCallback(ctx context.Context, cb tgCallbackQuery) {
 			b.editCB(ctx, cb, "плохая кнопка", mainMenuKB())
 			return
 		}
+		if why := b.agentTooOldForCore(id, []string{tag}); why != "" {
+			b.editCB(ctx, cb, b.routerCardText(id)+"\n\n⚠️ "+why, routerCardKB(id))
+			return
+		}
 		b.enqueueCardArgs(ctx, cb, id, ActionUpdateCore, []string{tag})
 	case strings.HasPrefix(data, "corestable:"):
 		b.enqueueCardArgs(ctx, cb, strings.TrimPrefix(data, "corestable:"), ActionUpdateCore, []string{"stable"})

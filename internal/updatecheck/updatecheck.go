@@ -56,6 +56,10 @@ type cacheEntry struct {
 // tags happen to share, which is what lets one comparator serve both.
 var bareVersionRe = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)$`)
 
+// IsVersion reports whether tag has the shape CompareVersions can order; a
+// "dev" build or an empty string does not.
+func IsVersion(tag string) bool { return bareVersionRe.MatchString(tag) }
+
 // CompareVersions compares two "vX.Y.Z"-shaped tags numerically,
 // component by component -- a plain lexical compare would sort "v0.9.0"
 // after "v0.10.0", which is wrong. A tag that doesn't match the shape

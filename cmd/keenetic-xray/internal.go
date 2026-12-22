@@ -11,6 +11,7 @@ import (
 	"github.com/kuzzrus/keenetic-xray-go/internal/adaptiveroute"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/dnsupstream"
+	"github.com/kuzzrus/keenetic-xray-go/internal/failover"
 	"github.com/kuzzrus/keenetic-xray-go/internal/install"
 	"github.com/kuzzrus/keenetic-xray-go/internal/keenetic"
 	"github.com/kuzzrus/keenetic-xray-go/internal/l7capture"
@@ -137,6 +138,7 @@ func cmdEnsureXrayCore(args []string) error {
 		Flavor:  flavor,
 		Force:   explicit,
 		BaseURL: os.Getenv("KEENETIC_XRAY_CORE_BASE_URL"), // "" -> the real release URL; overridable for a fork or tests
+		Accepts: failover.CoreAccepts(ctx, cfg, xrayBinaryPath()),
 	})
 	if err != nil {
 		return fmt.Errorf("ensuring xray-core: %w", err)

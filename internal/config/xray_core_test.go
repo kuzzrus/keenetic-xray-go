@@ -238,7 +238,7 @@ func TestCoreCheckConfigs_CoverTheGenerator(t *testing.T) {
 	}{
 		{"networks", networks, []string{"tcp", "ws", "grpc", "xhttp"}},
 		{"securities", securities, []string{"none", "tls", "reality"}},
-		{"outbound protocols", outbounds, []string{"vless", "wireguard", "socks", "freedom", "blackhole"}},
+		{"outbound protocols", outbounds, []string{"vless", "wireguard", "socks", "freedom"}},
 		{"inbound protocols", inbounds, []string{"socks", "http", "wireguard", "tun", "dokodemo-door"}},
 	} {
 		for _, n := range want.need {

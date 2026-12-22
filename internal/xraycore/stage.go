@@ -154,6 +154,9 @@ func installTight(opts Options, dest string, resp *http.Response, assetURL, name
 	if err := checkFlavor(opts, name, base, staged); err != nil {
 		return err
 	}
+	if err := checkAccepts(opts, name, staged); err != nil {
+		return err
+	}
 
 	// A copy of the old core in RAM, if there is room for one beside the new.
 	backup := ""

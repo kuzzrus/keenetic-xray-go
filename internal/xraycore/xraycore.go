@@ -175,6 +175,14 @@ type Options struct {
 	// working core. Ignored for the opkg path (opkg decides itself).
 	Force bool
 
+	// Accepts, when set, is asked about the downloaded core once it is known to
+	// run and before it replaces anything; an error keeps the installed core and
+	// comes back as a *ConfigRefusedError. Upstream drops config formats between
+	// releases (v26.12.22: the nested outbound settings), and a core that refuses
+	// the config the daemon writes takes the tunnel down at its next start -- the
+	// caller is the one who knows that config. Not asked on the opkg path.
+	Accepts func(bin string) error
+
 	// Test hooks; nil selects the real implementation.
 	smoke   func(bin string) error           // "<bin> version" must exit 0
 	opkg    func(ctx context.Context) error  // install xray-core through opkg
@@ -423,6 +431,9 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 		return fmt.Errorf("%s downloaded and verified but does not run (packed binary may be incompatible with this router): %w", name, err)
 	}
 	if err := checkFlavor(opts, name, base, tmp); err != nil {
+		return err
+	}
+	if err := checkAccepts(opts, name, tmp); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, dest); err != nil {

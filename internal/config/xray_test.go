@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -28,8 +29,8 @@ func TestGenerateXrayConfig_TCPNone(t *testing.T) {
 	}
 
 	outbounds, ok := decoded["outbounds"].([]any)
-	if !ok || len(outbounds) != 3 {
-		t.Fatalf("expected 3 outbounds (proxy, direct, block), got %#v", decoded["outbounds"])
+	if !ok || len(outbounds) != 2 {
+		t.Fatalf("expected 2 outbounds (proxy, direct), got %#v", decoded["outbounds"])
 	}
 	first := outbounds[0].(map[string]any)
 	if first["tag"] != "proxy" || first["protocol"] != "vless" {
@@ -37,13 +38,9 @@ func TestGenerateXrayConfig_TCPNone(t *testing.T) {
 	}
 
 	settings := first["settings"].(map[string]any)
-	vnext := settings["vnext"].([]any)[0].(map[string]any)
-	if vnext["address"] != p.Address {
-		t.Errorf("vnext address = %v, want %v", vnext["address"], p.Address)
-	}
-	users := vnext["users"].([]any)[0].(map[string]any)
-	if users["id"] != p.UUID {
-		t.Errorf("user id = %v, want %v", users["id"], p.UUID)
+	want := map[string]any{"address": p.Address, "port": float64(p.Port), "id": p.UUID, "encryption": "none"}
+	if !reflect.DeepEqual(settings, want) {
+		t.Errorf("vless settings = %#v, want the flat form %#v", settings, want)
 	}
 
 	// routing must be absent: no geodata, first outbound is the implicit default.
@@ -627,9 +624,8 @@ func TestGenerateXrayConfig_NaiveSidecarOutbound(t *testing.T) {
 	// Must not leak the naive server's own address/credentials into the
 	// xray config -- those live only in the sidecar's own argv.
 	settings := outbound["settings"].(map[string]any)
-	server := settings["servers"].([]any)[0].(map[string]any)
-	if server["address"] != "127.0.0.1" || server["port"] != float64(21090) {
-		t.Errorf("socks server = %#v, want 127.0.0.1:21090", server)
+	if want := (map[string]any{"address": "127.0.0.1", "port": float64(21090)}); !reflect.DeepEqual(settings, want) {
+		t.Errorf("socks settings = %#v, want the flat form %#v", settings, want)
 	}
 	if strings.Contains(string(data), "n.example.com") || strings.Contains(string(data), "s3cret") {
 		t.Errorf("naive server address/credentials leaked into the xray config: %s", data)

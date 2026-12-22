@@ -1,0 +1,118 @@
+package failover
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/kuzzrus/keenetic-xray-go/internal/config"
+	"github.com/kuzzrus/keenetic-xray-go/internal/xrayctl"
+)
+
+// fakeCores stands in for `xray run -test`: which core refuses which server.
+// asked records every question as "core server".
+type fakeCores struct {
+	refuses map[string][]string
+	asked   []string
+	last    []byte
+}
+
+func (f *fakeCores) install(t *testing.T) {
+	t.Helper()
+	orig := validateCore
+	t.Cleanup(func() { validateCore = orig })
+	validateCore = func(_ context.Context, bin string, data []byte, _ []string) error {
+		var cfg struct {
+			Outbounds []struct{ Settings struct{ Address string } }
+		}
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			t.Fatalf("not a config: %v", err)
+		}
+		f.last = data
+		server := cfg.Outbounds[0].Settings.Address
+		f.asked = append(f.asked, bin+" "+server)
+		if slices.Contains(f.refuses[bin], server) {
+			return errors.New("no such feature")
+		}
+		return nil
+	}
+}
+
+func twoSlots() *config.Config {
+	cfg := config.Default()
+	cfg.Profiles = []config.Profile{
+		{UUID: "a", Address: "one.invalid", Port: 443, Network: "tcp", Security: "none", Encryption: "none", Remark: "one"},
+		{UUID: "b", Address: "two.invalid", Port: 443, Network: "tcp", Security: "none", Encryption: "none", Remark: "two"},
+		{UUID: "c", Address: "pool.invalid", Port: 443, Network: "tcp", Security: "none", Encryption: "none", Remark: "pool"},
+	}
+	cfg.PrimaryIndex, cfg.BackupIndex = 0, 1
+	return cfg
+}
+
+func TestCoreAccepts(t *testing.T) {
+	single := twoSlots()
+	single.BackupIndex = 0
+	for _, c := range []struct {
+		name    string
+		cfg     *config.Config
+		refuses map[string][]string
+		asked   []string
+		wantErr string // "" = accepted
+	}{
+		{"accepted: the installed core is not even run", twoSlots(), nil, []string{"new one.invalid", "new two.invalid"}, ""},
+		{"one server for both slots is asked once", single, nil, []string{"new one.invalid"}, ""},
+		{"no profiles, nothing to ask", config.Default(), nil, nil, ""},
+		{"only the new core refuses the primary", twoSlots(), map[string][]string{"new": {"one.invalid"}},
+			[]string{"new one.invalid", "old one.invalid"}, `profile "one": no such feature`},
+		{"only the new core refuses the backup", twoSlots(), map[string][]string{"new": {"two.invalid"}},
+			[]string{"new one.invalid", "new two.invalid", "old two.invalid"}, `profile "two": no such feature`},
+		{"a profile no core takes does not count", twoSlots(), map[string][]string{"new": {"one.invalid"}, "old": {"one.invalid"}},
+			[]string{"new one.invalid", "old one.invalid", "new two.invalid"}, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeCores{refuses: c.refuses}
+			f.install(t)
+			err := CoreAccepts(context.Background(), c.cfg, "old")("new")
+			if got := errText(err); got != c.wantErr {
+				t.Errorf("error = %q, want %q", got, c.wantErr)
+			}
+			if !slices.Equal(f.asked, c.asked) {
+				t.Errorf("asked %q, want %q", f.asked, c.asked)
+			}
+		})
+	}
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// The check is only worth something if it covers what the daemon really runs:
+// every inbound the config switches on, and a sidecar port for naive (without
+// one the config cannot be rendered, and the check would silently pass).
+func TestCoreAccepts_ChecksTheWholeProductionConfig(t *testing.T) {
+	cfg := twoSlots()
+	cfg.Profiles[0] = naiveProfile("naive")
+	cfg.BackupIndex = 0
+	cfg.AdaptiveRoute.Enabled = true
+	cfg.TunTransport.Enabled = true
+	f := &fakeCores{}
+	f.install(t)
+	if err := CoreAccepts(context.Background(), cfg, "old")("new"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.asked) != 1 {
+		t.Fatalf("asked %q, want one check of the naive profile", f.asked)
+	}
+	for _, want := range []string{`"socks-in"`, `"http-in"`, `"tun-in"`, `"transparent-in"`, xrayctl.TunProbeDevice} {
+		if !strings.Contains(string(f.last), want) {
+			t.Errorf("the checked config lacks %s:\n%s", want, f.last)
+		}
+	}
+}

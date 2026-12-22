@@ -280,8 +280,10 @@ func (a *realActions) probeTimeout() time.Duration {
 // PretestPort so they never collide with SOCKSPort/HTTPPort/PretestPort
 // (there's no validation guarding against a manually-configured overlap,
 // consistent with how those existing ports aren't cross-checked either).
-func (a *realActions) naiveProdPort() int    { return a.cfg.Failover.PretestPort + 2 }
+func (a *realActions) naiveProdPort() int    { return naiveProdPort(a.cfg) }
 func (a *realActions) naivePretestPort() int { return a.cfg.Failover.PretestPort + 3 }
+
+func naiveProdPort(cfg *config.Config) int { return cfg.Failover.PretestPort + 2 }
 
 // ensureNaiveSidecar reconciles a naive sidecar Supervisor against the
 // profile that's about to go live at a role: nil when p isn't a naive
@@ -374,18 +376,7 @@ func (a *realActions) SwitchLiveTo(ctx context.Context, role Role) error {
 		listen = "0.0.0.0"
 	}
 	tun := a.tunInboundOpts()
-	data, err := config.GenerateXrayConfig(config.XrayConfigOptions{
-		SOCKSPort:    a.cfg.Failover.SOCKSPort,
-		HTTPPort:     a.cfg.Failover.HTTPPort,
-		ListenHost:   listen,
-		Outbound:     *profile,
-		XHTTPMode:    a.cfg.XHTTPMode,
-		WG:           wgInboundOpts(a.cfg),
-		Tun:          tun,
-		Transparent:  transparentInboundOpts(a.cfg),
-		SidecarSOCKS: sidecarPort,
-		AccessLog:    a.cfg.XrayAccessLog, // pretest and the quality sweep never log connections
-	})
+	data, err := productionConfig(a.cfg, *profile, listen, tun, sidecarPort)
 	if err != nil {
 		return fmt.Errorf("generating production config: %w", err)
 	}

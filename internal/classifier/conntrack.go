@@ -68,7 +68,19 @@ func ParseConntrackLine(line string) (Flow, bool) {
 	var f Flow
 	var seenSrc, seenDst, seenSPort, seenDPort, seenPackets, seenBytes bool
 
-	for i, tok := range strings.Fields(line) {
+	// Cut tokens in place: this runs for every connection of the router twice a
+	// second, and strings.Fields would allocate a slice for each of them.
+	for i := 0; ; i++ {
+		line = strings.TrimLeft(line, " \t")
+		if line == "" {
+			break
+		}
+		tok := line
+		if end := strings.IndexByte(line, ' '); end >= 0 {
+			tok, line = line[:end], line[end:]
+		} else {
+			line = ""
+		}
 		switch {
 		case strings.HasPrefix(tok, "src="):
 			if !seenSrc {

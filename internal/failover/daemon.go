@@ -180,6 +180,7 @@ func (a *realActions) ProbeLive(ctx context.Context) error {
 	start := time.Now()
 	err := xrayctl.Probe(ctx, a.probeOptions(a.socks))
 	a.recordProbe(true, start, err)
+	xrayctl.NoteLiveProbe(err)
 	return err
 }
 
@@ -358,6 +359,7 @@ func (a *realActions) SwitchLiveTo(ctx context.Context, role Role) error {
 	if profile == nil {
 		return fmt.Errorf("no %s profile configured", role)
 	}
+	xrayctl.ForgetLiveProbe() // it was about the server we are leaving
 
 	naive, err := a.ensureNaiveSidecar(a.prodNaive, profile, a.naiveProdPort(), "naive-production")
 	if err != nil {

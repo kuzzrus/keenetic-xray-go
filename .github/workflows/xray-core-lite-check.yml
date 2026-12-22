@@ -28,20 +28,20 @@ jobs:
     # builds and the sizes in docs/ come from ubuntu-24.04.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Read the pinned tag
         id: pin
         run: echo "tag=$(tr -d '[:space:]' < packaging/xray-core/version)" >> "$GITHUB_OUTPUT"
 
       - name: Checkout Xray-core ${{ steps.pin.outputs.tag }}
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: XTLS/Xray-core
           ref: ${{ steps.pin.outputs.tag }}
           path: xray-core
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: xray-core/go.mod
           check-latest: true

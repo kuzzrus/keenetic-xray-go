@@ -182,7 +182,6 @@ func GenerateXrayConfig(opts XrayConfigOptions) ([]byte, error) {
 		Outbounds: []xrayOutbound{
 			outbound,
 			{Tag: "direct", Protocol: "freedom"},
-			{Tag: "block", Protocol: "blackhole"},
 		},
 	}
 
@@ -319,7 +318,7 @@ func buildOutbound(p Profile, xhttpMode string, sidecarSOCKS int) (xrayOutbound,
 	// in internal/failover) that does the actual censorship-resistant
 	// HTTP/2 CONNECT hop. xray's own outbound is just a plain socks
 	// client pointed at that local sidecar; everything below this branch
-	// (vnext/UUID/streamSettings) is vless-only and does not apply.
+	// (UUID/streamSettings) is vless-only and does not apply.
 	if p.Protocol == "naive" {
 		if sidecarSOCKS == 0 {
 			return xrayOutbound{}, fmt.Errorf("profile %q: naive egress requires a running sidecar (SidecarSOCKS not set)", p.Remark)
@@ -327,11 +326,7 @@ func buildOutbound(p Profile, xhttpMode string, sidecarSOCKS int) (xrayOutbound,
 		return xrayOutbound{
 			Tag:      "proxy",
 			Protocol: "socks",
-			Settings: map[string]any{
-				"servers": []map[string]any{
-					{"address": "127.0.0.1", "port": sidecarSOCKS},
-				},
-			},
+			Settings: map[string]any{"address": "127.0.0.1", "port": sidecarSOCKS},
 		}, nil
 	}
 
@@ -345,22 +340,17 @@ func buildOutbound(p Profile, xhttpMode string, sidecarSOCKS int) (xrayOutbound,
 		return buildAmneziaWGOutbound(p)
 	}
 
-	user := map[string]any{
+	// The flat form: xray reads it since v25.10.15 and, from v26.12.22 on,
+	// refuses the nested "vnext" (and "servers", for the socks outbound above)
+	// that used to be the only one.
+	settings := map[string]any{
+		"address":    p.Address,
+		"port":       p.Port,
 		"id":         p.UUID,
 		"encryption": firstNonEmpty(p.Encryption, "none"),
 	}
 	if p.Flow != "" {
-		user["flow"] = p.Flow
-	}
-
-	settings := map[string]any{
-		"vnext": []map[string]any{
-			{
-				"address": p.Address,
-				"port":    p.Port,
-				"users":   []map[string]any{user},
-			},
-		},
+		settings["flow"] = p.Flow
 	}
 
 	stream, err := buildStreamSettings(p, xhttpMode)

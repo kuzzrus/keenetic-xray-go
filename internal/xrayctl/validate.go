@@ -31,6 +31,24 @@ func ValidateConfig(ctx context.Context, binary, configPath string, env []string
 	return fmt.Errorf("xray -test: %v: %s", err, tailLines(string(out), 3))
 }
 
+// ValidateConfigData is ValidateConfig for a config that is not on disk: it is
+// written to a private temp file for the check and removed afterwards.
+func ValidateConfigData(ctx context.Context, binary string, data []byte, env []string) error {
+	f, err := os.CreateTemp("", "keenetic-xray-check-*.json") // 0600: it can hold keys
+	if err != nil {
+		return fmt.Errorf("temp file for the xray check: %w", err)
+	}
+	defer os.Remove(f.Name())
+	_, werr := f.Write(data)
+	if cerr := f.Close(); werr == nil {
+		werr = cerr
+	}
+	if werr != nil {
+		return fmt.Errorf("temp file for the xray check: %w", werr)
+	}
+	return ValidateConfig(ctx, binary, f.Name(), env)
+}
+
 // tailLines is the last n non-empty lines of s, joined with " | ".
 func tailLines(s string, n int) string {
 	var lines []string

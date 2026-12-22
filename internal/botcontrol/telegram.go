@@ -883,6 +883,9 @@ func (b *TelegramBot) dispatch(ctx context.Context, text string) string {
 		if len(args) < 1 {
 			return "формат: /update_core <роутер> [vX.Y.Z|stable] [lite|full|auto]"
 		}
+		if why := b.agentTooOldForCore(args[0], args[1:]); why != "" {
+			return args[0] + ": " + why
+		}
 		return b.runRouterCommand(ctx, args[:1], ActionUpdateCore, args[1:])
 	case "/update":
 		return b.runRouterCommand(ctx, args, ActionSelfUpdate, nil)

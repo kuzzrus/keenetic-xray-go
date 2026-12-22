@@ -21,6 +21,7 @@ import (
 	"github.com/kuzzrus/keenetic-xray-go/internal/netfetch"
 	"github.com/kuzzrus/keenetic-xray-go/internal/presets"
 	"github.com/kuzzrus/keenetic-xray-go/internal/version"
+	"github.com/kuzzrus/keenetic-xray-go/internal/xraycore"
 )
 
 // silentExitCode lets a subcommand whose whole job is a yes/no answer for
@@ -235,6 +236,11 @@ func cmdDaemon(args []string) (err error) {
 	}
 	presets.SetOverlay(presetsOverlayDir())
 	netfetch.Logf = logf // which way a download got through, in daemon.log with the rest
+	go func() {          // unpacking a packed core to ask its version takes seconds on a slow router
+		if v, old := xraycore.TooOld(xrayBinaryPath()); old {
+			logf("%s", coreTooOldMessage(v))
+		}
+	}()
 	// Before anything that reads it (the reconcile steps below, the bot).
 	tunGate = newTunGate(d, logf)
 	if cfg.RCI.Enabled {

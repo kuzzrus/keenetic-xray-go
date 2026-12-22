@@ -223,3 +223,11 @@ func TestChecker_DistinctCacheKeysDoNotCollide(t *testing.T) {
 		t.Errorf("HTTP calls = %d, want 2", got)
 	}
 }
+
+func TestIsVersion(t *testing.T) {
+	for tag, want := range map[string]bool{"v0.32.123": true, "26.12.22": true, "v26.12": false, "dev": false, "": false, "v0.32.123-dirty": false} {
+		if got := IsVersion(tag); got != want {
+			t.Errorf("IsVersion(%q) = %v, want %v", tag, got, want)
+		}
+	}
+}

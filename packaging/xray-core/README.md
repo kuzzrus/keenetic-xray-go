@@ -46,6 +46,23 @@ clears it back to the default pin. Both tags must have a published
 (the running core is left untouched — `ensure-xray-core` smoke-tests the
 download in a temp file before swapping it in).
 
+## A core has to accept our config
+
+Upstream drops config formats between releases, and a core that refuses the
+config the daemon writes means no tunnel. So the downloaded core is also run
+with `-test` on that config, one per active slot, before it replaces anything
+(`xraycore.Options.Accepts`, `failover.CoreAccepts`). A core that refuses it
+while the installed one accepts it is not installed.
+
+`v26.12.22` is the case that prompted this: it removed the nested outbound
+settings (`vnext`, `servers`), which is what keenetic-xray wrote up to
+v0.32.122. Later versions write the flat form, read by every core since
+v25.10.15 — the oldest core they work with. Agents up to v0.32.122 have no
+such check, and the bot offers whatever tag is published here, therefore:
+**publish `xray-core/v26.12.22` or later only after keenetic-xray v0.32.123 is
+released**, and update the control server first (from v0.32.123 on it does not
+send an older agent onto such a core).
+
 ## Building
 
 The `Xray-core build` GitHub Actions workflow (`workflow_dispatch`,

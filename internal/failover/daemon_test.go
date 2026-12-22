@@ -266,10 +266,8 @@ func TestRealActions_SwitchLiveTo_NaiveProfile_StartsSidecarAndPointsXrayAtIt(t 
 		Outbounds []struct {
 			Protocol string `json:"protocol"`
 			Settings struct {
-				Servers []struct {
-					Address string `json:"address"`
-					Port    int    `json:"port"`
-				} `json:"servers"`
+				Address string `json:"address"`
+				Port    int    `json:"port"`
 			} `json:"settings"`
 		} `json:"outbounds"`
 	}
@@ -279,7 +277,7 @@ func TestRealActions_SwitchLiveTo_NaiveProfile_StartsSidecarAndPointsXrayAtIt(t 
 	if len(decoded.Outbounds) == 0 || decoded.Outbounds[0].Protocol != "socks" {
 		t.Fatalf("first outbound = %#v, want a socks outbound to the sidecar", decoded.Outbounds)
 	}
-	server := decoded.Outbounds[0].Settings.Servers[0]
+	server := decoded.Outbounds[0].Settings
 	if server.Address != "127.0.0.1" || server.Port != a.naiveProdPort() {
 		t.Errorf("outbound socks server = %s:%d, want 127.0.0.1:%d", server.Address, server.Port, a.naiveProdPort())
 	}

@@ -97,3 +97,45 @@ func TestEnsure_TheConfigCheckComesAfterTheSmokeTest(t *testing.T) {
 		t.Fatalf("Ensure error = %v, want the smoke test's", err)
 	}
 }
+
+// The check runs last before the rename, so a command that is out of time has
+// to stop there: its caller can no longer restart xray onto the new core.
+func TestEnsure_OutOfTimeKeepsTheInstalledCore(t *testing.T) {
+	e, opts := roomy(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	opts.Accepts = func(string) error { cancel(); return nil }
+	if src, err := Ensure(ctx, opts); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Ensure = (%q, %v), want the context's error", src, err)
+	}
+	if got := e.read(); got != "OLD" {
+		t.Errorf("core = %q, want the installed one untouched", got)
+	}
+	e.noLeftovers()
+
+	// With no core at all there is nothing to keep: a verified one goes in.
+	e, opts = roomy(t)
+	if err := os.Remove(e.dest); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel = context.WithCancel(context.Background())
+	opts.Accepts = func(string) error { cancel(); return nil }
+	if src, err := Ensure(ctx, opts); err != nil || e.read() != "NEW-CORE" {
+		t.Errorf("first install: Ensure = (%q, %v), core %q", src, err, e.read())
+	}
+}
+
+func TestTooOld(t *testing.T) {
+	for line, want := range map[string]bool{
+		"Xray 25.9.5 (Xray, Penetrates Everything.) abc (go1.25 linux/arm64)": true,
+		"Xray 1.8.24 (Xray, Penetrates Everything.)":                          true,
+		"Xray 25.10.15 (Xray, Penetrates Everything.)":                        false,
+		"Xray 26.11.9 (Xray, Penetrates Everything.)":                         false,
+		"Xray unknown":         false,
+		"something else 1.2.3": false,
+		"":                     false,
+	} {
+		if v, old := tooOld(line); old != want {
+			t.Errorf("tooOld(%q) = (%q, %v), want %v", line, v, old, want)
+		}
+	}
+}

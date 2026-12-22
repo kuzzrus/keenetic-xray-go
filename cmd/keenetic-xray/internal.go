@@ -140,6 +140,9 @@ func cmdEnsureXrayCore(args []string) error {
 		BaseURL: os.Getenv("KEENETIC_XRAY_CORE_BASE_URL"), // "" -> the real release URL; overridable for a fork or tests
 		Accepts: failover.CoreAccepts(ctx, cfg, xrayBinaryPath()),
 	})
+	if v, old := xraycore.TooOld(xrayBinaryPath()); old {
+		fmt.Fprintf(os.Stderr, "keenetic-xray: %s\n", coreTooOldMessage(v))
+	}
 	if err != nil {
 		return fmt.Errorf("ensuring xray-core: %w", err)
 	}
@@ -152,6 +155,13 @@ func cmdEnsureXrayCore(args []string) error {
 	}
 	fmt.Printf("xray-core ready (%s, %s) at %s\n", src, shown, xrayBinaryPath())
 	return nil
+}
+
+// coreTooOldMessage is what to say about an installed core that cannot read the
+// config this build writes: the download that would have replaced it failed, or
+// opkg owns it.
+func coreTooOldMessage(v string) string {
+	return fmt.Sprintf("the installed xray-core %s is older than %s and cannot read the config this version writes, so the tunnel will not start -- replace it: keenetic-xray internal ensure-xray-core --tag=stable", v, xraycore.OldestCore)
 }
 
 func installPaths() install.Paths {

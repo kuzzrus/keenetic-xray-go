@@ -436,6 +436,13 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 	if err := checkAccepts(opts, name, tmp); err != nil {
 		return err
 	}
+	// Out of time: the check above may not have really run, and the caller has
+	// none left to restart xray onto a new core. Keep the one that is there.
+	if err := ctx.Err(); err != nil {
+		if _, serr := os.Stat(dest); serr == nil {
+			return fmt.Errorf("ran out of time before replacing the core, the installed one stays: %w", err)
+		}
+	}
 	if err := os.Rename(tmp, dest); err != nil {
 		return err
 	}

@@ -122,6 +122,8 @@ func cmdDoctor(args []string) error {
 
 	if line, err := xrayCoreVersion(); err != nil {
 		check(false, fmt.Sprintf("xray-core runnable at %s (%v) -- run: keenetic-xray internal ensure-xray-core", xrayBinaryPath(), err))
+	} else if v, old := xraycore.TooOld(xrayBinaryPath()); old {
+		check(false, coreTooOldMessage(v))
 	} else {
 		check(true, "xray-core: "+line)
 	}

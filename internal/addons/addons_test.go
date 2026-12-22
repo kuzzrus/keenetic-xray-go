@@ -185,7 +185,7 @@ func withFakeNaivecore(t *testing.T) *bool {
 		if !*installed {
 			return "", errors.New("exec: not found")
 		}
-		return "naive 150.0.7871.63", nil
+		return "naive 154.0.8037.49", nil
 	}
 	return installed
 }
@@ -207,13 +207,13 @@ func TestNaiveCore_Lifecycle(t *testing.T) {
 	if err := a.Install(ctx); err != nil {
 		t.Fatalf("Install: %v", err)
 	}
-	if st := a.Detect(ctx); !st.Installed || st.Version != "naive 150.0.7871.63" {
+	if st := a.Detect(ctx); !st.Installed || st.Version != "naive 154.0.8037.49" {
 		t.Errorf("Detect after Install = %+v", st)
 	}
 	if err := a.Configure(ctx, map[string]string{"x": "1"}); err == nil {
 		t.Error("naive-core Configure should reject any key")
 	}
-	if s, err := a.Status(ctx); err != nil || !strings.Contains(s, "150.0.7871.63") {
+	if s, err := a.Status(ctx); err != nil || !strings.Contains(s, "154.0.8037.49") {
 		t.Errorf("Status = %q, %v", s, err)
 	}
 
@@ -223,6 +223,22 @@ func TestNaiveCore_Lifecycle(t *testing.T) {
 	}
 	if a.Detect(ctx).Installed {
 		t.Error("naive-core should be gone after Remove")
+	}
+}
+
+func TestNaiveCore_StatusSaysWhenOutdated(t *testing.T) {
+	withFakeSys(t, newFakeSys())
+	*withFakeNaivecore(t) = true
+	a, _ := Find("naive-core")
+
+	naiveVersion = func(string) (string, error) { return "naive 150.0.7871.63", nil }
+	if s, err := a.Status(context.Background()); err != nil || !strings.Contains(s, "устарела") {
+		t.Errorf("Status of an old naive = %q, %v; want it called outdated", s, err)
+	}
+	pinned, _, _ := strings.Cut(strings.TrimPrefix(naivecore.PinnedVersion, "v"), "-")
+	naiveVersion = func(string) (string, error) { return "naive " + pinned, nil }
+	if s, err := a.Status(context.Background()); err != nil || strings.Contains(s, "устарела") {
+		t.Errorf("Status of the pinned naive = %q, %v; want no outdated note", s, err)
 	}
 }
 

@@ -3,9 +3,10 @@
 // failover package's sidecar manager supervises for Profile.Protocol ==
 // "naive" (see docs/HANDOFF-naive.md). It mirrors internal/xraycore's
 // download-verify-smoke shape, simplified: naive isn't in any Entware
-// feed, so there's no opkg fallback and no "is the installed version
-// wrong" auto-upgrade -- Force is the only way to replace a working
-// binary, same as choosing to update xray-core's pin.
+// feed, so there's no opkg fallback. A working binary of another version
+// than the pin is replaced, like xray-core's: naive carries Chromium's
+// certificate handling, so an old one is a security problem and not just
+// an old one.
 //
 // Unlike xray-core, this package never compiles anything: naive is a
 // prebuilt Chromium-net binary klzgrad already publishes for our
@@ -35,7 +36,7 @@ import (
 // PinnedVersion is the klzgrad/naiveproxy release this project has
 // mirrored and smoke-tested. Kept in sync with packaging/naive-core/version
 // (enforced by a test, same as xraycore.DefaultTag <-> packaging/xray-core/version).
-const PinnedVersion = "v150.0.7871.63-1"
+const PinnedVersion = "v154.0.8037.49-5"
 
 const defaultBaseURL = "https://github.com/kuzzrus/keenetic-xray-go/releases/download/naive-core"
 
@@ -52,20 +53,25 @@ type Options struct {
 	BaseURL string // "" -> defaultBaseURL
 	HTTP    *http.Client
 
-	// Force re-installs even when a runnable binary is already at Dest.
+	// Force re-installs even when a runnable binary of the wanted version is
+	// already at Dest.
 	// Still safe: installVendored downloads to a temp file and
 	// smoke-tests it there, only renaming over Dest once that passes, so
 	// a broken download never replaces a working naive.
 	Force bool
 
 	// Test hooks; nil selects the real implementation.
-	smoke func(bin string) error // "<bin> --version" must exit 0
+	smoke   func(bin string) error           // "<bin> --version" must exit 0
+	version func(bin string) (string, error) // "<bin> --version" first line; nil -> Version
 }
 
 // Ensure guarantees a runnable naive binary at opts.Dest and reports
-// where it came from: "existing" or "vendored". It never removes a
-// binary that already runs, and with opts.Force it still won't, since a
-// replacement is only swapped in after it smoke-tests in a temp file.
+// where it came from: "existing" or "vendored". A binary that runs but
+// reports another version than the wanted one is replaced, so a pin bump
+// reaches a router on its next call (postinst makes one on every agent
+// update). A binary that runs is never lost: a replacement is only swapped
+// in after it smoke-tests in a temp file, and a failed download returns an
+// error with the old one still in place.
 func Ensure(ctx context.Context, opts Options) (string, error) {
 	dest := opts.Dest
 	if dest == "" {
@@ -77,7 +83,17 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 	}
 
 	if !opts.Force && smoke(dest) == nil {
-		return "existing", nil
+		vf := opts.version
+		if vf == nil {
+			vf = Version
+		}
+		want := opts.Version
+		if want == "" {
+			want = PinnedVersion
+		}
+		if line, err := vf(dest); err != nil || !Differs(line, want) {
+			return "existing", nil
+		}
 	}
 	if err := installVendored(ctx, opts, dest, smoke); err != nil {
 		return "", err
@@ -85,8 +101,22 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 	return "vendored", nil
 }
 
+// Differs reports whether a `naive --version` line ("naive 154.0.8037.49")
+// names definitely another version than tag ("v154.0.8037.49-5"). naive prints
+// the Chromium version only, so two packagings of one Chromium (-4, -5) can't be
+// told apart and count as the same, and a line in a shape we don't know counts
+// as the same too: a reinstall is never gambled on a guess.
+func Differs(line, tag string) bool {
+	f := strings.Fields(line)
+	if len(f) != 2 || f[0] != "naive" || strings.Count(f[1], ".") != 3 {
+		return false
+	}
+	want, _, _ := strings.Cut(strings.TrimPrefix(tag, "v"), "-")
+	return f[1] != want
+}
+
 // Version runs `<binary> --version` and returns its output, e.g.
-// "naive 150.0.7871.63". Mirrors xraycore.Version so status/doctor code
+// "naive 154.0.8037.49". Mirrors xraycore.Version so status/doctor code
 // can report both cores the same way.
 func Version(binary string) (string, error) {
 	out, err := exec.Command(binary, "--version").Output()

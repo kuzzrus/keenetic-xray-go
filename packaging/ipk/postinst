@@ -7,6 +7,16 @@ set -e
 /opt/sbin/keenetic-xray internal ensure-xray-core \
     || echo "keenetic-xray: xray-core not installed yet -- run: keenetic-xray internal ensure-xray-core"
 
+# naive is opt-in, so only a router that already has it is brought to the
+# version this release pins (upstream's releases carry certificate fixes).
+# The daemon is stopped here, so the start below picks up the new binary --
+# and the tunnel is down until then, hence the short limit: a slow download
+# is given up and the old naive keeps working.
+if [ -e /opt/sbin/naive ]; then
+    /opt/sbin/keenetic-xray internal ensure-naive-core --timeout=2m \
+        || echo "keenetic-xray: naive not updated -- run: keenetic-xray internal ensure-naive-core"
+fi
+
 /opt/sbin/keenetic-xray internal postinst-setup \
     || echo "keenetic-xray: postinst-setup failed (see above) -- run 'keenetic-xray internal postinst-setup' by hand, then 'keenetic-xray setup'"
 

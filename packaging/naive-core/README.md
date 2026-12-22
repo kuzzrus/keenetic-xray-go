@@ -14,14 +14,17 @@ repo's own releases, the same trust shape as `xray-core/<tag>`.
 project has mirrored and smoke-tested -- currently:
 
 ```
-v150.0.7871.63-1
+v154.0.8037.49-5
 ```
 
 It must match `naivecore.PinnedVersion` (a test enforces this). Unlike
 xray-core there's no separate "default vs opt-in prerelease" split --
 naive itself is entirely opt-in (only fetched once a naive profile
 exists, or via `keenetic-xray internal ensure-naive-core`), so there's
-just the one pin. Bump it by running the mirror workflow (below) for the
+just the one pin. A router that already has naive is brought to the pin by
+the package's postinst on the next agent update; `naive --version` prints the
+Chromium version only, so a repackaging of the same Chromium (`-4` to `-5`)
+needs `ensure-naive-core --force`. Bump it by running the mirror workflow (below) for the
 new version, confirming it's green, then updating this file together
 with `naivecore.PinnedVersion` in the same PR.
 

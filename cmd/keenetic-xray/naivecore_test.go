@@ -2,6 +2,7 @@ package main
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -18,6 +19,11 @@ func TestCmdEnsureNaiveCore_Dispatched(t *testing.T) {
 
 	if err := run([]string{"internal", "ensure-naive-core"}); err == nil {
 		t.Error("expected an error when naive can't be fetched from an unreachable BaseURL")
+	}
+	for _, bad := range []string{"--timeout=soon", "--timeout=0s", "--timeout="} {
+		if err := run([]string{"internal", "ensure-naive-core", bad}); err == nil || !strings.Contains(err.Error(), "--timeout") {
+			t.Errorf("%s: err = %v, want it refused", bad, err)
+		}
 	}
 	// --force must parse without error (it only flips a bool; the actual
 	// force-reinstall behavior is naivecore.TestEnsure_ForceReinstallsOverRunningBinary).

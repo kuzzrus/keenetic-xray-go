@@ -191,6 +191,62 @@ func TestEnsure_ConcurrentForceInstalls_DoNotCorruptEachOther(t *testing.T) {
 	}
 }
 
+// A pin bump has to reach a router that already has naive, and a failed one
+// must leave the working binary alone.
+func TestEnsure_ReplacesAnotherVersion(t *testing.T) {
+	base, _ := fakeRelease(t, PinnedVersion, "NEW-NAIVE")
+	pinned, _, _ := strings.Cut(strings.TrimPrefix(PinnedVersion, "v"), "-")
+	for _, tc := range []struct {
+		name, line, baseURL string
+		verErr              error
+		wantSrc, wantFile   string
+		wantErr             bool
+	}{
+		{name: "older is replaced", line: "naive 150.0.7871.63", baseURL: base, wantSrc: "vendored", wantFile: "NEW-NAIVE"},
+		{name: "pinned stays", line: "naive " + pinned, baseURL: base, wantSrc: "existing", wantFile: "OLD-NAIVE"},
+		{name: "unknown shape stays", line: "something else", baseURL: base, wantSrc: "existing", wantFile: "OLD-NAIVE"},
+		{name: "unreadable stays", verErr: fmt.Errorf("boom"), baseURL: base, wantSrc: "existing", wantFile: "OLD-NAIVE"},
+		{name: "failed download keeps the old one", line: "naive 150.0.7871.63", baseURL: "http://127.0.0.1:0", wantFile: "OLD-NAIVE", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), "naive")
+			if err := os.WriteFile(dest, []byte("OLD-NAIVE"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			src, err := Ensure(context.Background(), Options{
+				Dest: dest, BaseURL: tc.baseURL,
+				smoke:   func(string) error { return nil },
+				version: func(string) (string, error) { return tc.line, tc.verErr },
+			})
+			if (err != nil) != tc.wantErr || src != tc.wantSrc {
+				t.Errorf("Ensure = (%q, %v), want (%q, error %v)", src, err, tc.wantSrc, tc.wantErr)
+			}
+			if got, _ := os.ReadFile(dest); string(got) != tc.wantFile {
+				t.Errorf("dest = %q, want %q", got, tc.wantFile)
+			}
+		})
+	}
+}
+
+func TestDiffers(t *testing.T) {
+	for _, tc := range []struct {
+		line, tag string
+		want      bool
+	}{
+		{"naive 154.0.8037.49", "v154.0.8037.49-5", false},
+		{"naive 154.0.8037.49", "v154.0.8037.49-6", false}, // same Chromium: can't tell
+		{"naive 150.0.7871.63", "v154.0.8037.49-5", true},
+		{"naive 155.0.1.1", "v154.0.8037.49-5", true}, // a lowered pin has to work too
+		{"", "v154.0.8037.49-5", false},
+		{"naive", "v154.0.8037.49-5", false},
+		{"naive unknown", "v154.0.8037.49-5", false},
+	} {
+		if got := Differs(tc.line, tc.tag); got != tc.want {
+			t.Errorf("Differs(%q, %q) = %v, want %v", tc.line, tc.tag, got, tc.want)
+		}
+	}
+}
+
 func TestEnsure_ForceReinstallsOverRunningBinary(t *testing.T) {
 	dir := t.TempDir()
 	dest := filepath.Join(dir, "naive")

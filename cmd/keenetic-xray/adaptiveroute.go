@@ -131,6 +131,9 @@ const classifyInterval = 500 * time.Millisecond
 const (
 	healthCheckInterval = 15 * time.Second
 	healthFailThreshold = 2
+	// Under healthCheckInterval, so that one failover result is never counted
+	// twice; over the failover daemon's default 10s, so that there is one.
+	sharedProbeMaxAge = healthCheckInterval - time.Second
 )
 
 // adaptiveRouteFailedOpen mirrors adaptiveRouteHealthCheck's loop-local
@@ -468,6 +471,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 	// config.json). Re-read by mtime, so an edit from the bot, SSH or by hand
 	// is live within a tick; prevExcluded is only there to stay quiet about a
 	// list that was empty and still is.
+	cfgWatch := &config.Watcher{Path: configPath()}
 	exclWatch := &adaptiveroute.ExclusionsWatcher{Path: adaptiveroute.ExclusionsPath(configPath())}
 	prevExcluded := 0
 	snapshotPath := adaptiveRouteSnapshotPath()
@@ -501,7 +505,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 		case <-t.C:
 		}
 
-		cfg, err := config.Load(configPath())
+		cfg, err := cfgWatch.Get()
 		if err != nil || !cfg.AdaptiveRoute.Enabled || !keenetic.Available() {
 			continue
 		}
@@ -540,7 +544,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 		// -- a real topology change is rare enough to just wait for the
 		// next restart, per that block's own comment): OKTTL is meant to
 		// be live-tunable from the bot's TTL buttons, and cfg itself is
-		// already reloaded from disk above on every tick anyway, so this
+		// already checked for changes above on every tick anyway, so this
 		// is free and makes a changed setting apply within one tick
 		// instead of needing clsCfg rebuilt (which only happens on
 		// AdaptiveRoute.Enabled going false then true again).
@@ -593,6 +597,24 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 	}
 }
 
+// liveEgress says whether the tunnel works right now: the failover daemon's
+// last result while it is fresh, a probe of our own otherwise.
+func liveEgress(ctx context.Context, cfg *config.Config) error {
+	if err, ok := xrayctl.RecentLiveProbe(sharedProbeMaxAge); ok {
+		return err
+	}
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return xrayctl.Probe(pctx, xrayctl.ProbeOptions{
+		SOCKSAddr:    fmt.Sprintf("127.0.0.1:%d", cfg.Failover.SOCKSPort),
+		URL:          cfg.Failover.HealthCheckURL,
+		FallbackURLs: cfg.Failover.HealthCheckFallbackURLs,
+		Retries:      cfg.Failover.CheckRetries,
+		RetryDelay:   time.Duration(cfg.Failover.CheckRetryDelaySeconds) * time.Second,
+		Timeout:      8 * time.Second,
+	})
+}
+
 // adaptiveRouteHealthCheck is adaptive routing's own fail-open check --
 // see healthCheckInterval/healthFailThreshold's doc comment for why this
 // exists at all. Probes the live egress through the same local SOCKS
@@ -601,8 +623,10 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 // internal/failover's realActions.probeOptions) -- deliberately its own
 // independent probe rather than reading failover.Daemon's state,
 // because adaptiveRouteClassifyLoop has no reference to the live Daemon
-// (it's constructed and run standalone from cmd/keenetic-xray's main),
-// and re-probing directly is simpler than threading one through.
+// (it's constructed and run standalone from cmd/keenetic-xray's main).
+// With a backup profile the failover daemon probes the same egress more often
+// than this does; its result is used then (xrayctl.RecentLiveProbe) instead of
+// opening another connection for the same answer.
 //
 // failedFails and failedOpen are the caller's own loop-scoped state,
 // passed by pointer so this stays a plain function instead of a method
@@ -613,16 +637,7 @@ func adaptiveRouteHealthCheck(ctx context.Context, healthFails *int, failedOpen 
 		return
 	}
 
-	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	perr := xrayctl.Probe(pctx, xrayctl.ProbeOptions{
-		SOCKSAddr:    fmt.Sprintf("127.0.0.1:%d", cfg.Failover.SOCKSPort),
-		URL:          cfg.Failover.HealthCheckURL,
-		FallbackURLs: cfg.Failover.HealthCheckFallbackURLs,
-		Retries:      cfg.Failover.CheckRetries,
-		RetryDelay:   time.Duration(cfg.Failover.CheckRetryDelaySeconds) * time.Second,
-		Timeout:      8 * time.Second,
-	})
-	cancel()
+	perr := liveEgress(ctx, cfg)
 
 	if perr != nil {
 		*healthFails++

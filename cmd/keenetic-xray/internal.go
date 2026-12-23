@@ -55,13 +55,16 @@ func cmdInternal(args []string) error {
 //	                            An explicit --tag persists to config and
 //	                            forces a reinstall even if a core already
 //	                            runs; without it this only fills a gap.
-//	--flavor=auto|full|lite     which published build of the tag to run (also
+//	--flavor=auto|full|lite|superlite
+//	                            which published build of the tag to run (also
 //	                            KEENETIC_XRAY_CORE_FLAVOR): "lite" is the same
 //	                            core cut down to what keenetic-xray uses -- about
-//	                            a fifth smaller, for tight flash and RAM. It
-//	                            persists like --tag and replaces an installed
-//	                            core of the other flavor; "auto" clears it (any
-//	                            installed core is kept). Lite is vendored-only.
+//	                            two fifths smaller, for tight flash and RAM;
+//	                            "superlite" runs VLESS over TCP and XHTTP only
+//	                            and is less than half the size. It persists like
+//	                            --tag and replaces an installed core of another
+//	                            flavor; "auto" clears it (any installed core is
+//	                            kept). The small ones are vendored-only.
 func cmdEnsureXrayCore(args []string) error {
 	prefer := os.Getenv("KEENETIC_XRAY_CORE")
 	tagArg := os.Getenv("KEENETIC_XRAY_CORE_TAG")
@@ -107,13 +110,13 @@ func cmdEnsureXrayCore(args []string) error {
 			flavor = "" // no preference: keep whatever core runs
 		}
 		if !config.ValidXrayCoreFlavor(flavor) {
-			return fmt.Errorf("--flavor %q: want auto, full or lite", flavorArg)
+			return fmt.Errorf("--flavor %q: want auto, full, lite or superlite", flavorArg)
 		}
 	}
-	// only an explicit request conflicts: a stored lite must not make a repair
+	// only an explicit request conflicts: a stored flavor must not make a repair
 	// with --prefer=entware fail for good (Ensure ignores the flavor there)
-	if flavorArg != "" && flavor == xraycore.FlavorLite && prefer == "entware" {
-		return fmt.Errorf("--flavor lite needs this project's own core build: opkg only has the full one, so it can't be combined with --prefer=entware")
+	if flavorArg != "" && xraycore.IsSmall(flavor) && prefer == "entware" {
+		return fmt.Errorf("--flavor %s needs this project's own core build: opkg only has the full one, so it can't be combined with --prefer=entware", flavor)
 	}
 
 	if (explicit && tag != cfg.XrayCoreTag) || (flavorArg != "" && flavor != cfg.XrayCoreFlavor) {

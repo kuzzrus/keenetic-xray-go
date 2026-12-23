@@ -18,13 +18,17 @@ import (
 type coreCheckConfig struct {
 	name string
 	opts XrayConfigOptions
+	// lacks is what the core under test does not have of it, "" for a config it
+	// must accept. One that lacks something must refuse the config.
+	lacks string
 }
 
 // coreCheckConfigs returns every shape of config GenerateXrayConfig can emit
 // that the core must accept: each transport over each security, the flow, the
 // header, AmneziaWG and the naive sidecar outbounds, and the production inbound
 // set (socks + http + wireguard + tun + dokodemo-door). The lite xray-core
-// build is cut down to exactly this list, so it is what its workflows check.
+// build is cut down to exactly this list, so it is what its workflows check;
+// for the superlite one see superliteCheckConfigs.
 func coreCheckConfigs(t *testing.T) []coreCheckConfig {
 	t.Helper()
 	wgSecret, _, err := GenerateWGKeypair()
@@ -65,32 +69,58 @@ func coreCheckConfigs(t *testing.T) []coreCheckConfig {
 	naive := prod(Profile{Protocol: "naive", Remark: "Naive", Address: "n.example.com", Port: 8443, User: "alice", Password: "s3cret"})
 	naive.SidecarSOCKS = 20808
 
+	xhttpTLS := func(p *Profile) {
+		p.Network, p.Security, p.SNI, p.Path, p.Host, p.Mode = "xhttp", "tls", "cdn.example.com", "/xhttp", "cdn.example.com", "stream-up"
+	}
+	h3Download := json.RawMessage(`{"downloadSettings":{"address":"d.example.com","port":443,"network":"xhttp","security":"tls",` +
+		`"tlsSettings":{"serverName":"d.example.com","alpn":["h3"]},"xhttpSettings":{"path":"/xhttp"}}}`)
+
+	shape := func(name string, opts XrayConfigOptions) coreCheckConfig {
+		return coreCheckConfig{name: name, opts: opts}
+	}
 	return []coreCheckConfig{
-		{"tcp-none", prod(private(validProfile()))},
-		{"tcp-http-header", prod(private(with(func(p *Profile) { p.HeaderType = "http" })))},
-		{"tcp-reality-vision", prod(with(func(p *Profile) { reality(p); p.Network, p.Flow = "tcp", "xtls-rprx-vision" }))},
-		{"tcp-tls-alpn", prod(with(func(p *Profile) {
+		shape("tcp-none", prod(private(validProfile()))),
+		shape("tcp-http-header", prod(private(with(func(p *Profile) { p.HeaderType = "http" })))),
+		shape("tcp-reality-vision", prod(with(func(p *Profile) { reality(p); p.Network, p.Flow = "tcp", "xtls-rprx-vision" }))),
+		shape("tcp-tls-alpn", prod(with(func(p *Profile) {
 			p.Network, p.Security, p.SNI, p.Fingerprint, p.ALPN = "tcp", "tls", "cdn.example.com", "chrome", []string{"h2", "http/1.1"}
-		}))},
-		{"ws-tls", prod(with(func(p *Profile) {
+		}))),
+		shape("ws-tls", prod(with(func(p *Profile) {
 			p.Network, p.Security, p.SNI, p.Path, p.Host, p.Fingerprint = "ws", "tls", "cdn.example.com", "/ws", "cdn.example.com", "chrome"
-		}))},
-		{"xhttp-tls", prod(with(func(p *Profile) {
-			p.Network, p.Security, p.SNI, p.Path, p.Host, p.Mode = "xhttp", "tls", "cdn.example.com", "/xhttp", "cdn.example.com", "stream-up"
-		}))},
-		{"xhttp-reality", prod(with(func(p *Profile) { reality(p); p.Network, p.Path, p.Mode = "xhttp", "/x", "auto" }))},
-		{"grpc-reality", prod(with(func(p *Profile) { reality(p); p.Network, p.ServiceName = "grpc", "grpcsvc" }))},
-		{"amneziawg", prod(Profile{
+		}))),
+		shape("xhttp-tls", prod(with(xhttpTLS))),
+		shape("xhttp-tls-h3", prod(with(func(p *Profile) { xhttpTLS(p); p.ALPN = []string{"h3"} }))),
+		shape("xhttp-tls-h3-h2", prod(with(func(p *Profile) { xhttpTLS(p); p.ALPN = []string{"h3", "h2"} }))),
+		shape("xhttp-tls-h3-download", prod(with(func(p *Profile) { xhttpTLS(p); p.XHTTPExtra = h3Download }))),
+		shape("xhttp-reality", prod(with(func(p *Profile) { reality(p); p.Network, p.Path, p.Mode = "xhttp", "/x", "auto" }))),
+		shape("grpc-reality", prod(with(func(p *Profile) { reality(p); p.Network, p.ServiceName = "grpc", "grpcsvc" }))),
+		shape("amneziawg", prod(Profile{
 			Protocol: "amneziawg", Remark: "AWG", Address: "awg.example.com", Port: 443,
 			AWG: &AmneziaWGParams{
 				PrivateKey: wgSecret, Address: AWGAddressList{"10.8.1.2/32"}, DNS: []string{"8.8.8.8", "8.8.4.4"},
 				PeerPublicKey: peerPub, PresharedKey: psk, AllowedIPs: []string{"0.0.0.0/0", "::/0"}, PersistentKeepalive: 25,
 				Jc: "4", Jmin: "40", Jmax: "70", H1: "1000000001-1000000010", RandomTrailers: "on", DisableCookies: "on",
 			},
-		})},
-		{"naive-sidecar", naive},
-		{"minimal-socks-http", minimal},
+		})),
+		shape("naive-sidecar", naive),
+		shape("minimal-socks-http", minimal),
 	}
+}
+
+// superliteCheckConfigs is the same list for the superlite build, which has
+// neither the wireguard nor the tun inbound: every shape without the two, each
+// of them on its own, and what SuperliteLacks says must be refused.
+func superliteCheckConfigs(all []coreCheckConfig) []coreCheckConfig {
+	var out []coreCheckConfig
+	for _, c := range all {
+		c.opts.WG, c.opts.Tun = nil, nil
+		c.lacks = c.opts.Outbound.SuperliteLacks()
+		out = append(out, c)
+	}
+	wg, tun := all[0], all[0] // tcp-none, which it does run
+	wg.name, wg.lacks, wg.opts.Tun = "wireguard-inbound", "the WireGuard transport", nil
+	tun.name, tun.lacks, tun.opts.WG = "tun-inbound", "the TUN transport", nil
+	return append(out, wg, tun)
 }
 
 // TestGeneratedConfigsPassCoreTest runs every shape of config we generate
@@ -100,6 +130,8 @@ func coreCheckConfigs(t *testing.T) []coreCheckConfig {
 // cut that breaks something we emit -- or an upstream change that does -- fails
 // there instead of on a router. KEENETIC_XRAY_CORE_RUNNER (e.g.
 // "qemu-mipsel-static") prefixes the command for a foreign architecture.
+// KEENETIC_XRAY_CORE_FLAVOR=superlite says that the binary is that build, which
+// must take what it can carry and refuse the rest.
 // KEENETIC_XRAY_CORE_SKIP lists shapes (comma-separated names of the subtests
 // below) that a core is KNOWN to fail on this architecture for a reason that is
 // not ours; they are reported as skipped, loudly, not hidden. A name that is not
@@ -112,6 +144,9 @@ func TestGeneratedConfigsPassCoreTest(t *testing.T) {
 	runner := strings.Fields(os.Getenv("KEENETIC_XRAY_CORE_RUNNER"))
 
 	configs := coreCheckConfigs(t)
+	if coreUnderTestIsSuperlite(t) {
+		configs = superliteCheckConfigs(configs)
+	}
 	names := make([]string, len(configs))
 	for i, c := range configs {
 		names[i] = c.name
@@ -142,10 +177,51 @@ func TestGeneratedConfigsPassCoreTest(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer cancel()
 			out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
-			if err != nil || !bytes.Contains(out, []byte("Configuration OK")) {
+			accepted := err == nil && bytes.Contains(out, []byte("Configuration OK"))
+			switch {
+			case c.lacks == "" && !accepted:
 				t.Fatalf("xray run -test rejected the config (%v):\n%s\n--- config:\n%s", err, out, data)
+			case c.lacks != "" && accepted:
+				t.Fatalf("this core has no %s but took the config: it would start and carry nothing\n%s\n--- config:\n%s", c.lacks, out, data)
+			case c.lacks != "" && !bytes.Contains(out, []byte("Failed to start")):
+				t.Fatalf("this core has no %s, but it did not refuse the config, it broke on it (%v):\n%s", c.lacks, err, out)
 			}
 		})
+	}
+}
+
+// coreUnderTestIsSuperlite reads KEENETIC_XRAY_CORE_FLAVOR.
+func coreUnderTestIsSuperlite(t *testing.T) bool {
+	t.Helper()
+	switch f := os.Getenv("KEENETIC_XRAY_CORE_FLAVOR"); f {
+	case "", "full", "lite":
+		return false
+	case "superlite":
+		return true
+	default:
+		t.Fatalf("KEENETIC_XRAY_CORE_FLAVOR=%q: want full, lite or superlite", f)
+		return false
+	}
+}
+
+func TestSuperliteLacks(t *testing.T) {
+	want := map[string]string{
+		"ws-tls": "WebSocket", "grpc-reality": "gRPC", "amneziawg": "AmneziaWG",
+		"xhttp-tls-h3": "XHTTP/3 (alpn h3)", "xhttp-tls-h3-download": "XHTTP/3 (alpn h3)",
+	}
+	for _, c := range coreCheckConfigs(t) {
+		if got := c.opts.Outbound.SuperliteLacks(); got != want[c.name] {
+			t.Errorf("%s: SuperliteLacks = %q, want %q", c.name, got, want[c.name])
+		}
+	}
+	// not TLS, so no ALPN of ours: REALITY speaks HTTP/2 whatever the link says
+	p := Profile{Network: "xhttp", Security: "reality", ALPN: []string{"h3"}}
+	if got := p.SuperliteLacks(); got != "" {
+		t.Errorf("xhttp over reality with alpn h3: SuperliteLacks = %q, want none", got)
+	}
+	p = Profile{Network: "xhttp", Security: "tls", XHTTPExtra: json.RawMessage(`{"downloadSettings":"nonsense"}`)}
+	if got := p.SuperliteLacks(); got != "" {
+		t.Errorf("an unreadable extra: SuperliteLacks = %q, want none", got)
 	}
 }
 

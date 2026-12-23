@@ -8,6 +8,8 @@ import (
 	"go/parser"
 	"go/printer"
 	"go/token"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -23,6 +25,9 @@ type pruneOps struct {
 	Field []string
 	// If removes if-statements whose condition text contains the needle.
 	If []string
+	// Else replaces if-statements whose condition text contains the needle by
+	// their else branch. An if without one is not a match.
+	Else []string
 	// Stmt removes statements of any kind whose FIRST source line contains
 	// the needle (an `if x := f(); ok {` is matched by "f(").
 	Stmt []string
@@ -34,10 +39,14 @@ type pruneOps struct {
 	Key []string
 	// Import removes imports by path.
 	Import []string
+	// Rename gives a top-level func ("Name") or method ("Type.Method") another
+	// name, so that a file of step.Write can wrap it: every caller then goes
+	// through the wrapper. Old name -> new name.
+	Rename map[string]string
 }
 
 func (o pruneOps) size() int {
-	return len(o.Decl) + len(o.Field) + len(o.If) + len(o.Stmt) + len(o.Case) + len(o.Key) + len(o.Import)
+	return len(o.Decl) + len(o.Field) + len(o.If) + len(o.Else) + len(o.Stmt) + len(o.Case) + len(o.Key) + len(o.Import) + len(o.Rename)
 }
 
 type span struct{ pos, end token.Pos }
@@ -78,6 +87,7 @@ func pruneSource(filename string, src []byte, ops pruneOps) (out []byte, unmatch
 	p := &pruner{fset: fset, ops: ops, hits: map[string]int{}}
 
 	p.decls(f)
+	p.renames(f)
 	p.walk(f)
 	p.imports(f)
 	p.comments(f)
@@ -97,10 +107,12 @@ func pruneSource(filename string, src []byte, ops pruneOps) (out []byte, unmatch
 	check("decl", ops.Decl)
 	check("field", ops.Field)
 	check("if", ops.If)
+	check("else", ops.Else)
 	check("stmt", ops.Stmt)
 	check("case", ops.Case)
 	check("key", ops.Key)
 	check("import", ops.Import)
+	check("rename", slices.Sorted(maps.Keys(ops.Rename)))
 	return buf.Bytes(), unmatched, nil
 }
 
@@ -158,6 +170,23 @@ func (p *pruner) decls(f *ast.File) {
 		kept = append(kept, d)
 	}
 	f.Decls = kept
+}
+
+func (p *pruner) renames(f *ast.File) {
+	for _, d := range f.Decls {
+		fd, ok := d.(*ast.FuncDecl)
+		if !ok {
+			continue
+		}
+		name := fd.Name.Name
+		if fd.Recv != nil {
+			name = recvTypeName(fd) + "." + name
+		}
+		if to, ok := p.ops.Rename[name]; ok {
+			p.hit("rename", name)
+			fd.Name.Name = to
+		}
+	}
 }
 
 func (p *pruner) matchFunc(d *ast.FuncDecl) bool {
@@ -263,19 +292,23 @@ func (p *pruner) structFields(st *ast.StructType) {
 }
 
 func (p *pruner) stmts(in []ast.Stmt) []ast.Stmt {
-	if len(p.ops.If) == 0 && len(p.ops.Stmt) == 0 {
+	if len(p.ops.If) == 0 && len(p.ops.Else) == 0 && len(p.ops.Stmt) == 0 {
 		return in
 	}
 	var out []ast.Stmt
 	for _, s := range in {
 		gone := false
-		if is, ok := s.(*ast.IfStmt); ok && len(p.ops.If) > 0 {
+		if is, ok := s.(*ast.IfStmt); ok && len(p.ops.If)+len(p.ops.Else) > 0 {
 			cond := p.text(is.Cond)
 			for _, w := range p.ops.If {
 				if strings.Contains(cond, w) {
 					p.hit("if", w)
 					gone = true
 				}
+			}
+			if !gone && p.matchElse(is, cond) {
+				out = append(out, p.stmts(p.elseBranch(is))...)
+				continue
 			}
 		}
 		if len(p.ops.Stmt) > 0 {
@@ -297,6 +330,27 @@ func (p *pruner) stmts(in []ast.Stmt) []ast.Stmt {
 		out = append(out, s)
 	}
 	return out
+}
+
+func (p *pruner) matchElse(is *ast.IfStmt, cond string) bool {
+	matched := false
+	for _, w := range p.ops.Else {
+		if is.Else != nil && strings.Contains(cond, w) {
+			p.hit("else", w)
+			matched = true
+		}
+	}
+	return matched
+}
+
+// elseBranch returns the statements an else branch holds -- one of them, the
+// next if, for an `else if` -- and marks everything before it as removed.
+func (p *pruner) elseBranch(is *ast.IfStmt) []ast.Stmt {
+	p.gone = append(p.gone, span{is.Pos(), is.Else.Pos()})
+	if b, ok := is.Else.(*ast.BlockStmt); ok {
+		return b.List
+	}
+	return []ast.Stmt{is.Else}
 }
 
 func (p *pruner) clauses(in []ast.Stmt) []ast.Stmt {

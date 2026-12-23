@@ -32,9 +32,9 @@ Full/Mini, [`docs/bot-control-design.md`](bot-control-design.md)
 оперативкой есть вторая сборка того же тега: то же ядро с нашим патчем
 AmneziaWG, из которого вырезано всё, что keenetic-xray не использует
 (VMess/Trojan/Shadowsocks/Hysteria, mKCP, собственные DNS и маршрутизация
-xray, API, команды `xray x25519` и т. п.). Примерно на пятую часть меньше —
-на `v26.11.9` mipsle 34,7 → 27,7 МБ, arm64 30,1 → 23,9 МБ в распакованном
-виде (~10,7 → ~8,6 и ~7,3 → ~5,9 МБ с UPX); UPX-образ целиком живёт в
+xray, API, команды `xray x25519` и т. п.). Меньше обычного на две пятых —
+на `v26.12.22` mipsle 36,0 → 20,8 МБ, arm64 31,2 → 18,0 МБ в распакованном
+виде (11,0 → 6,7 и 7,6 → 4,6 МБ с UPX); UPX-образ целиком живёт в
 оперативке, так что выигрыш и там, и там. Остаются VLESS (tcp, ws, gRPC,
 XHTTP; REALITY, TLS, Vision), AmneziaWG, WG, TUN и dokodemo. Включение —
 `install.sh --lite`, `keenetic-xray internal ensure-xray-core --flavor=lite`

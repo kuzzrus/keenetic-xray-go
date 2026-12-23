@@ -110,6 +110,42 @@ func TestParseVLESSURI(t *testing.T) {
 			},
 		},
 		{
+			// Panels and clients from before late 2024 call XHTTP this.
+			name: "xhttp under its old name, type=splithttp",
+			uri:  "vless://uuid-10@cdn.example.net:443?type=splithttp&security=reality&pbk=PK&sid=SID&sni=cdn.example.net&path=%2Fx&mode=auto#old-xhttp",
+			want: Profile{
+				Remark:     "old-xhttp",
+				UUID:       "uuid-10",
+				Address:    "cdn.example.net",
+				Port:       443,
+				Encryption: "none",
+				Network:    "xhttp",
+				Security:   "reality",
+				SNI:        "cdn.example.net",
+				PublicKey:  "PK",
+				ShortID:    "SID",
+				Path:       "/x",
+				Mode:       "auto",
+			},
+		},
+		{
+			// ... and Xray itself calls tcp this since then.
+			name: "tcp under its new name, type=raw",
+			uri:  "vless://uuid-11@host.example:443?type=raw&security=reality&pbk=PK&sni=www.example.com&flow=xtls-rprx-vision#raw",
+			want: Profile{
+				Remark:     "raw",
+				UUID:       "uuid-11",
+				Address:    "host.example",
+				Port:       443,
+				Encryption: "none",
+				Network:    "tcp",
+				Security:   "reality",
+				Flow:       "xtls-rprx-vision",
+				SNI:        "www.example.com",
+				PublicKey:  "PK",
+			},
+		},
+		{
 			// A regression case: type/security are folded to lowercase at
 			// this one parse boundary because Profile.Validate and Xray
 			// config generation both compare them case-sensitively -- an

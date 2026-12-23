@@ -1028,6 +1028,74 @@ its core question). What that means:
   arm64 dev build a router owner tests is the CGO diagnostic one. mipsle has always
   been CGO-off.
 
+## 2026-12-24 -- `v26.12.22`: patch carried over, the 32-bit crash repaired, promoted
+
+Upstream `v26.12.22` (2026-12-22, marked **Latest**) is a big one: 640 files
+changed since `v26.11.9`, and release notes that list only sponsors. What in it
+touches this project:
+
+- **The nested outbound settings (`vnext`, `servers`) are gone.** keenetic-xray
+  writes the flat form since v0.32.123 and tries a core on that config before
+  installing it (see "A core has to accept our config" in
+  `packaging/xray-core/README.md`).
+- Vision keeps track of TLS record boundaries across writes (#7452); the TUN
+  inbound drops multicast and limited broadcast (#7618); HTTP/2 clients imitate
+  Chromium (#7674); the VLESS encryption client checks the expiry of its 0-RTT
+  ticket by the wall clock as well (#7692).
+- Reported against it since, and not ours: an empty `"dns": {}` block breaks
+  every lookup (#7739; we write no `dns` block, and without one it is fine),
+  gRPC streams leak with `testpre` (#7746; not used).
+
+What moved under the patch: import blocks, mostly. Of its 16 files 12 carry the
+very same changes as in `amneziawg-v26.11.9.patch`. `proxy/masque/client.go`,
+`proxy/masque/server.go` and `proxy/wireguard/client.go` got their imports
+regrouped by upstream (`features/*` moved to `app/*`), so the patch's import hunks
+were redone; the code hunk of `client.go` is unchanged. The dependency is the same
+fork commit as before (`kuzzrus/amneziawg-go` `9f61425`).
+
+**New in the patch: a crash of upstream's, repaired.** `v26.11.9` and `v26.12.22`
+both crash on 32-bit platforms while they build a `wireguard` outbound, AmneziaWG
+or not -- found by the lite check on 2026-12-16 and only worked around then.
+The cause is in `KernelTunSupported` (`proxy/wireguard/tun_linux.go`): it calls
+`unix.Capget` with `LINUX_CAPABILITY_VERSION_3`, for which the kernel fills in
+**two** `CapUserData` structs, and passes a pointer to one. The second lands on
+the stack behind it; on 32-bit platforms that is the return address
+(`runtime: unexpected return pc for runtime.sigpanic`). The patch passes an array
+of two and reads the first. Not reported upstream yet.
+
+Verified without a router (go1.27.5; on a Linux server, inside `unshare --net`:
+as root xray's kernel-TUN mode sets the global `net.ipv4.conf.all.rp_filter` to 0,
+even under `run -test`):
+
+- `awgloop` on linux/amd64 and linux/386: plain WireGuard, AWG with Jc/S/H, AWG
+  2.0 with S3/S4/H ranges/I1, two negative scenarios that must fail, and the new
+  one for the in-router WireGuard transport (a peer into the `wireguard`
+  inbound). All as expected; before the repair every outbound scenario crashed on
+  386.
+- The same with the UPX-packed arm64 and mipsle builds of the full and the lite
+  core under QEMU 8.2.2, as an unprivileged user.
+- Upstream's own tests of `proxy/wireguard`, `proxy/masque`, `proxy/tun` and
+  `infra/conf` on the patched tree, amd64 and 386: 174 of 174 passed on each.
+- Every config shape of ours through `run -test`, and traffic through all 23
+  kinds of server, against servers of `v26.12.22` and of `v26.11.9`.
+- The `tun` inbound: 8 MiB and UDP through it on amd64, 386, and on arm64 and
+  mipsle under QEMU. `dokodemo-door` behind an iptables REDIRECT on amd64 and 386.
+
+**Not verified: anything on a router**, and on mipsle one path nothing here could
+reach. As root xray prefers a kernel TUN device for the outbound, and creating it
+(`tun.getIFIndex` in the wireguard-go library) reads an int32 from an unaligned
+address. A real MIPS kernel fixes such reads up, and wireguard-go runs on many
+such routers; QEMU's user mode answers with SIGBUS. So the first AmneziaWG start
+on a mipsel router is the real test -- until now it could not work there at all.
+
+Promoted on the owner's request to move to the latest core, like `v26.11.9`
+before it: `v26.12.22` is in `AWG_CONFIRMED_TAGS` and `xraycore.AWGConfirmedTags`,
+it is `packaging/xray-core/version` and `xraycore.DefaultTag`; `v26.11.9` became
+`xraycore.PreviousTag`, which stays published and selectable. The order for
+publishing is in `packaging/xray-core/README.md`: control server and routers on
+v0.32.123 or later first, then `xray-core/v26.12.22`, the two small flavors, and
+the keenetic-xray release last.
+
 ## How to resume
 
 Everything the original plan called for is now built (see "What's
@@ -1078,7 +1146,12 @@ actually built"). What's left is verification and one more tag:
    kernel-TUN side-effect question), a plain `security=tls` profile, and the
    TUN transport. Not run locally for this tag: upstream's tests, the
    `awgloop` harness, `xray run -test` of the generated configs.
-6. If re-entering Plan Mode for any of these, re-read this document
+6. **`v26.12.22`** (see the 2026-12-24 section): promoted without a router. What's
+   left is an AmneziaWG profile on a **mipsel** router, where it could not work
+   before (the daemon log says "Using kernel TUN" or "Using built-in TCP/IP
+   stack"), and one on arm64; `sysctl net.ipv4.conf.all.rp_filter` before and
+   after; the TUN and the WireGuard transport on the new core.
+7. If re-entering Plan Mode for any of these, re-read this document
    plus the current code first — don't assume an old plan-file survived
    (Plan Mode's plan file gets reused for whatever's being planned at the
    time).

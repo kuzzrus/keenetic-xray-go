@@ -448,7 +448,8 @@ number comes from a speed test he ran himself, not from the harness behind the
 table, so it is only roughly comparable; everything above this paragraph,
 including "~3x slower than SOCKS" and the MTU run, was measured on gVisor
 cores. Not measured on the new stack: CPU and memory under load, the gate under
-load, the MTU, IPv6. `v26.11.9` is the default core now, so a router without
-a pinned tag has it; one pinned to an older tag returns to it from the bot
+load, the MTU, IPv6. The default core has been newer than that since
+`v26.11.9`, so a router without a pinned tag has this stack; one pinned to an
+older tag returns to the default from the bot
 (router card, "🧩 Ядро xray", "✅ Стабильное") or with `keenetic-xray
 internal ensure-xray-core --tag=stable`.

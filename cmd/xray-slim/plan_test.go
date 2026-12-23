@@ -4,13 +4,21 @@ import (
 	"bytes"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
 
 func TestPlan_Shape(t *testing.T) {
+	for flavor, plan := range flavors {
+		t.Run(flavor, func(t *testing.T) { checkPlanShape(t, plan) })
+	}
+}
+
+func checkPlanShape(t *testing.T, plan []step) {
 	names := map[string]bool{}
 	removed := map[string]string{}
 	for _, st := range plan {
@@ -40,8 +48,8 @@ func TestPlan_Shape(t *testing.T) {
 				t.Errorf("step %s prunes %s, which step %s already removed", st.Name, fp.File, by)
 			}
 			for kind, needles := range map[string][]string{
-				"decl": fp.Ops.Decl, "field": fp.Ops.Field, "if": fp.Ops.If, "stmt": fp.Ops.Stmt,
-				"case": fp.Ops.Case, "key": fp.Ops.Key, "import": fp.Ops.Import,
+				"decl": fp.Ops.Decl, "field": fp.Ops.Field, "if": fp.Ops.If, "else": fp.Ops.Else, "stmt": fp.Ops.Stmt,
+				"case": fp.Ops.Case, "key": fp.Ops.Key, "import": fp.Ops.Import, "rename": slices.Sorted(maps.Keys(fp.Ops.Rename)),
 			} {
 				seen := map[string]bool{}
 				for _, n := range needles {
@@ -52,6 +60,11 @@ func TestPlan_Shape(t *testing.T) {
 						t.Errorf("step %s: %s lists the %s needle %q twice", st.Name, fp.File, kind, n)
 					}
 					seen[n] = true
+				}
+			}
+			for from, to := range fp.Ops.Rename {
+				if !token.IsIdentifier(to) || strings.HasSuffix("."+from, "."+to) {
+					t.Errorf("step %s: %s renames %q to %q, want another plain name", st.Name, fp.File, from, to)
 				}
 			}
 		}
@@ -84,6 +97,20 @@ func TestPlanTag_MatchesTheCorePin(t *testing.T) {
 	if pin != planTag {
 		t.Errorf("packaging/xray-core/version is %s but cmd/xray-slim/plan.go is written for %s: "+
 			"run the lite check workflow on the new tag, adapt the plan if it reports drift, then bump planTag", pin, planTag)
+	}
+}
+
+// The superlite plan is the lite one plus more cuts, never a tree of its own:
+// a fix to a lite step reaches both.
+func TestPlans_SuperliteExtendsLite(t *testing.T) {
+	lite, superlite := flavors["lite"], flavors["superlite"]
+	if len(superlite) <= len(lite) {
+		t.Fatalf("superlite has %d steps, lite %d", len(superlite), len(lite))
+	}
+	for i, st := range lite {
+		if superlite[i].Name != st.Name {
+			t.Errorf("step %d is %q in superlite and %q in lite", i, superlite[i].Name, st.Name)
+		}
 	}
 }
 

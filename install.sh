@@ -36,7 +36,7 @@
 #                          (e.g. a vetted pre-release); persisted, so a later
 #                          self-update keeps it. "stable" clears it.
 #   --lite                 run the lite xray-core build: the same core cut down
-#                          to what keenetic-xray uses, about a fifth smaller
+#                          to what keenetic-xray uses, about two fifths smaller
 #                          (flash and RAM) -- for a router with little of
 #                          either. Vendored-only; persisted. Same as
 #                          --xray-core-flavor=lite ("full" / "auto" also work).

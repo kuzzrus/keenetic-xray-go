@@ -85,7 +85,7 @@ func applyPlan(root string, plan []step, w io.Writer) ([]string, error) {
 	sort.Strings(list)
 
 	if len(problems) > 0 {
-		return list, errors.New("the lite plan no longer fits this source tree:\n  " + strings.Join(problems, "\n  "))
+		return list, errors.New("the plan no longer fits this source tree:\n  " + strings.Join(problems, "\n  "))
 	}
 	return list, nil
 }

@@ -3,6 +3,7 @@ package health
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -154,7 +155,7 @@ func (s *Sweeper) probeProfile(ctx context.Context, p config.Profile, key string
 	opts := s.Probe
 	opts.SOCKSAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(s.Port))
 	if opts.Retries < 3 {
-		opts.Retries = 3 // first attempts race the scratch xray coming up
+		opts.Retries = 3 // one lost handshake is not a dead server
 	}
 	if opts.RetryDelay <= 0 {
 		opts.RetryDelay = time.Second
@@ -169,10 +170,17 @@ func (s *Sweeper) probeProfile(ctx context.Context, p config.Profile, key string
 	return r
 }
 
-// startScratchXray launches `xray run -c <cfg>` bound to ctx and returns
-// a stop() that kills it and waits. The child is loopback-only (the
-// scratch config never sets ListenHost), so nothing on the LAN can reach
-// it.
+// scratchReadyTimeout bounds the wait for the scratch xray to open its SOCKS
+// port. The published cores are UPX-packed and unpack themselves first: about
+// 2 s on an arm64 router, several times that on a slow mipsel one.
+const scratchReadyTimeout = 30 * time.Second
+
+// startScratchXray launches `xray run -c <cfg>` bound to ctx, waits until it
+// accepts connections and returns a stop() that kills it and waits. Without
+// the wait for the port the first probe attempts hit a closed one, and the
+// seconds spent retrying were reported as the server's latency. The child is
+// loopback-only (the scratch config never sets ListenHost), so nothing on the
+// LAN can reach it.
 func (s *Sweeper) startScratchXray(ctx context.Context, cfgPath string) (func(), error) {
 	cctx, cancel := context.WithCancel(ctx)
 	c := exec.CommandContext(cctx, s.XrayBinary, "run", "-c", cfgPath)
@@ -186,7 +194,7 @@ func (s *Sweeper) startScratchXray(ctx context.Context, cfgPath string) (func(),
 	}
 	done := make(chan struct{})
 	go func() { _, _ = c.Process.Wait(); close(done) }()
-	return func() {
+	stop := func() {
 		cancel()
 		if c.Process != nil {
 			_ = c.Process.Kill()
@@ -195,7 +203,34 @@ func (s *Sweeper) startScratchXray(ctx context.Context, cfgPath string) (func(),
 		case <-done:
 		case <-time.After(3 * time.Second):
 		}
-	}, nil
+	}
+	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(s.Port))
+	if err := waitListening(ctx, addr, done, scratchReadyTimeout); err != nil {
+		stop()
+		return nil, err
+	}
+	return stop, nil
+}
+
+// waitListening returns once addr accepts a TCP connection. It gives up when
+// the process behind it has exited, ctx is done or limit has passed.
+func waitListening(ctx context.Context, addr string, exited <-chan struct{}, limit time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	var d net.Dialer
+	for {
+		if conn, err := d.DialContext(ctx, "tcp", addr); err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		select {
+		case <-exited:
+			return fmt.Errorf("xray exited before listening on %s", addr)
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for xray to listen on %s: %w", addr, ctx.Err())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 // classifyProbeErr collapses a probe error into a short RU label for the

@@ -453,7 +453,7 @@ func (h *RouterHandler) status(ctx context.Context) string {
 	fmt.Fprintf(&b, "agent: %s\n", version.String())
 	fmt.Fprintf(&b, "variant: %s\n", h.Config.Variant)
 	if h.XrayBinary != "" {
-		if v, err := xraycore.Version(h.XrayBinary); err == nil {
+		if v, err := xraycore.CachedVersion(h.XrayBinary); err == nil {
 			fmt.Fprintf(&b, "xray-core: %s\n", coreVersionLabel(v))
 		}
 	}

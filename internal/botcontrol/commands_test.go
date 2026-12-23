@@ -27,8 +27,18 @@ import (
 // running failover.Daemon. Mirrors the same pattern in
 // internal/failover's and internal/xrayctl's own tests.
 func TestMain(m *testing.M) {
-	if os.Getenv("BOTCONTROL_TEST_HELPER") == "1" {
+	switch os.Getenv("BOTCONTROL_TEST_HELPER") {
+	case "1":
 		time.Sleep(time.Hour)
+		return
+	case "version": // `xray version`, leaving a mark for each start
+		f, err := os.OpenFile(os.Getenv("BOTCONTROL_TEST_STARTS"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			os.Exit(3)
+		}
+		_, _ = f.WriteString("x")
+		_ = f.Close()
+		fmt.Println("Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.4 linux/arm64)")
 		return
 	}
 	os.Exit(m.Run())
@@ -197,6 +207,25 @@ func newTestDaemon(t *testing.T) *failover.Daemon {
 	}
 	t.Fatal("daemon did not become ready in time")
 	return nil
+}
+
+// The status goes out with every heartbeat, twice a minute: it must not start
+// (and so unpack) the whole core each time just to name its version.
+func TestRouterHandler_StatusStartsTheCoreOnce(t *testing.T) {
+	starts := filepath.Join(t.TempDir(), "starts")
+	h := &RouterHandler{Daemon: newTestDaemon(t), Config: config.Default(), XrayBinary: os.Args[0]}
+	t.Setenv("BOTCONTROL_TEST_HELPER", "version")
+	t.Setenv("BOTCONTROL_TEST_STARTS", starts)
+	for i := 0; i < 3; i++ {
+		out, err := h.Handle(context.Background(), Command{Action: ActionStatus})
+		if err != nil || !strings.Contains(out, "xray-core: Xray 26.11.9\n") {
+			t.Fatalf("status %d: %v\n%s", i, err, out)
+		}
+	}
+	got, err := os.ReadFile(starts)
+	if err != nil || len(got) != 1 {
+		t.Errorf("three statuses started the core %d times (%v), want 1", len(got), err)
+	}
 }
 
 func TestRouterHandler_Status(t *testing.T) {

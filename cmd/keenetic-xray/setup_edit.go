@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/botcontrol"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/keenetic"
 	"github.com/kuzzrus/keenetic-xray-go/internal/presets"
@@ -21,7 +22,7 @@ func runSetupEdit(reader *bufio.Reader, cfg *config.Config, o setupOpts) error {
 	changed := false
 	for {
 		printCurrentConfig(cfg)
-		fmt.Print("\nчто изменить? [1-5, w — мастер заново, Enter — выход] > ")
+		fmt.Print("\nчто изменить? [1-6, w — мастер заново, Enter — выход] > ")
 		line, err := reader.ReadString('\n')
 		choice := strings.ToLower(strings.TrimSpace(line))
 		switch choice {
@@ -48,6 +49,8 @@ func runSetupEdit(reader *bufio.Reader, cfg *config.Config, o setupOpts) error {
 			changed = editTransport(reader, cfg, o) || changed
 		case "5":
 			changed = editTelegramRoute(reader, cfg) || changed
+		case "6":
+			changed = editCore(reader, cfg) || changed
 		case "w", "wizard", "м", "мастер":
 			return runSetupInteractive(reader, cfg, o)
 		default:
@@ -56,9 +59,10 @@ func runSetupEdit(reader *bufio.Reader, cfg *config.Config, o setupOpts) error {
 	}
 }
 
-// printCurrentConfig is the field editor's always-on header: the five
+// printCurrentConfig is the field editor's always-on header: the six
 // editable settings with their current values, numbered to match the
-// prompt.
+// prompt. The core comes last because asking it for its version takes a
+// slow router a second or two.
 func printCurrentConfig(cfg *config.Config) {
 	fmt.Print("\nТекущая настройка keenetic-xray\n\n")
 
@@ -86,6 +90,7 @@ func printCurrentConfig(cfg *config.Config) {
 		tg = "→ " + l.RouteIface()
 	}
 	fmt.Printf("  5) Telegram в туннель  %s\n", tg)
+	fmt.Printf("  6) ядро xray           %s\n", coreSummary(cfg))
 }
 
 // transportSummary is the one-line "how router traffic reaches xray"
@@ -139,6 +144,9 @@ func sourceLabel(raw string) string {
 
 func editPrimary(reader *bufio.Reader, cfg *config.Config) bool {
 	res, err := promptSlotSource(reader, cfg, "основной", false)
+	if err == nil {
+		err = botcontrol.SuperliteRefuses(xrayBinaryPath(), res.profile.SuperliteLacks())
+	}
 	if err != nil {
 		fmt.Println("  ", err)
 		return false
@@ -160,6 +168,9 @@ func editPrimary(reader *bufio.Reader, cfg *config.Config) bool {
 
 func editBackup(reader *bufio.Reader, cfg *config.Config) bool {
 	res, err := promptSlotSource(reader, cfg, "резервный", true)
+	if err == nil {
+		err = botcontrol.SuperliteRefuses(xrayBinaryPath(), res.profile.SuperliteLacks())
+	}
 	switch {
 	case errors.Is(err, errSlotSkipped):
 		cfg.BackupSource = nil
@@ -217,6 +228,18 @@ func editTransport(reader *bufio.Reader, cfg *config.Config, o setupOpts) bool {
 		return false
 	}
 	fmt.Printf("  транспорт: %s\n", after)
+	return true
+}
+
+func editCore(reader *bufio.Reader, cfg *config.Config) bool {
+	before := coreSummary(cfg)
+	promptXrayCore(reader, cfg)
+	after := coreSummary(cfg)
+	if before == after {
+		fmt.Println("  ядро не изменилось")
+		return false
+	}
+	fmt.Printf("  ядро: %s\n", after)
 	return true
 }
 

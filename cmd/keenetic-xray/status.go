@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/addons"
+	"github.com/kuzzrus/keenetic-xray-go/internal/botcontrol"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/diskspace"
 	"github.com/kuzzrus/keenetic-xray-go/internal/health"
@@ -126,6 +127,9 @@ func cmdDoctor(args []string) error {
 		check(false, coreTooOldMessage(v))
 	} else {
 		check(true, "xray-core: "+line)
+		if why := botcontrol.SuperliteTrouble(cfg, xrayBinaryPath()); why != "" {
+			check(false, why)
+		}
 	}
 
 	if cfg.Proxy0.Enabled {

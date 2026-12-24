@@ -11,11 +11,16 @@ import (
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 )
 
+// realInstallCore is what TestMain takes away from the tests that walk through
+// the setup wizard for something else: they must not download a core.
+var realInstallCore = installCore
+
 // TestMain lets the tests below use this test binary itself as a stand-in
 // for the xray-core binary (`xray run -test -c <file>`), selected via
 // KEENETIC_TEST_FAKE_XRAY -- the same trick internal/xrayctl and
 // internal/failover use, so no real xray-core is needed in CI.
 func TestMain(m *testing.M) {
+	installCore = func(*config.Config, []string) (refused, err error) { return nil, nil }
 	switch os.Getenv("KEENETIC_TEST_FAKE_XRAY") {
 	case "ok":
 		fmt.Println("Configuration OK.")

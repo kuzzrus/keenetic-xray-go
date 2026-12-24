@@ -2190,8 +2190,8 @@ func TestCoreVersionLabel(t *testing.T) {
 		{"Xray 26.3.27", "Xray 26.3.27"},
 		{"", ""},
 	} {
-		if got := coreVersionLabel(tc.line); got != tc.want {
-			t.Errorf("coreVersionLabel(%q) = %q, want %q", tc.line, got, tc.want)
+		if got := CoreVersionLabel(tc.line); got != tc.want {
+			t.Errorf("CoreVersionLabel(%q) = %q, want %q", tc.line, got, tc.want)
 		}
 	}
 }

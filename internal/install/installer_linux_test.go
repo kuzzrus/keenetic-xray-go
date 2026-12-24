@@ -1,0 +1,215 @@
+//go:build linux
+
+package install
+
+import (
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+// These run the real install.sh and packaging/ipk/postinst from top to bottom,
+// with /opt and /dev/tty moved into a temp directory and stand-ins for the
+// programs they call.
+
+// relocated is a script of this repository with its absolute paths moved into
+// dir. It returns the path of the copy.
+func relocated(t *testing.T, dir string, script ...string) string {
+	t.Helper()
+	src, err := os.ReadFile(filepath.Join(append([]string{"..", ".."}, script...)...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := strings.NewReplacer("/opt", dir, "/dev/tty", dir+"/tty").Replace(string(src))
+	path := filepath.Join(dir, filepath.Base(script[len(script)-1]))
+	putFile(t, path, text)
+	return path
+}
+
+func putFile(t *testing.T, path, text string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(text), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// runScript runs path under the test shell with nothing of this process's
+// environment but PATH, dir/bin in front of it.
+func runScript(t *testing.T, dir, path string, env []string, args ...string) (out string, code int) {
+	t.Helper()
+	sh := shell()
+	cmd := exec.Command(sh[0], append(append(slices.Clone(sh[1:]), path), args...)...)
+	cmd.Env = append([]string{"PATH=" + filepath.Join(dir, "bin") + ":" + os.Getenv("PATH")}, env...)
+	data, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if err != nil && !errors.As(err, &exit) {
+		t.Fatal(err)
+	}
+	return string(data), cmd.ProcessState.ExitCode()
+}
+
+func readLines(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSpace(string(data)), "\n")
+}
+
+// What the package's scripts get to see of install.sh's flags, and of what it
+// inherits: a daemon that an install started hands on the flags of that install
+// when the bot's update button runs this script from inside it.
+func TestInstaller_WhatThePackageIsTold(t *testing.T) {
+	inherited := []string{
+		"KEENETIC_XRAY_POSTINST=1",
+		"KEENETIC_XRAY_SETUP_FROM=https://provider.example/first",
+		"KEENETIC_XRAY_NO_PROXY0=1",
+		"KEENETIC_XRAY_VARIANT=mini",
+		"KEENETIC_XRAY_CORE=vendored",
+		"KEENETIC_XRAY_CORE_TAG=v26.10.31",
+		"KEENETIC_XRAY_CORE_FLAVOR=lite",
+		"KEENETIC_XRAY_FETCH_PROXY=socks5h://127.0.0.1:1080",
+	}
+	const proxy = "KEENETIC_XRAY_FETCH_PROXY=socks5h://127.0.0.1:1080"
+	for _, tc := range []struct {
+		name string
+		env  []string
+		args []string
+		want []string
+	}{
+		{"nothing", nil, nil, nil},
+		{"--superlite", nil, []string{"--superlite"}, []string{"KEENETIC_XRAY_CORE_FLAVOR=superlite"}},
+		{"--lite and an old core", nil, []string{"--lite", "--xray-core-tag=v26.11.9"},
+			[]string{"KEENETIC_XRAY_CORE_FLAVOR=lite", "KEENETIC_XRAY_CORE_TAG=v26.11.9"}},
+		{"a link", nil, []string{"--sub=https://provider.example/a?b=c", "--no-proxy0"},
+			[]string{"KEENETIC_XRAY_NO_PROXY0=1", "KEENETIC_XRAY_SETUP_FROM=https://provider.example/a?b=c"}},
+		{"an update from the bot", inherited, nil, []string{proxy}},
+		{"an update from the bot with a flag of its own", inherited, []string{"--full"}, []string{proxy, "KEENETIC_XRAY_VARIANT=full"}},
+		{"set by hand", []string{"KEENETIC_XRAY_CORE_TAG=v26.11.9"}, nil, []string{"KEENETIC_XRAY_CORE_TAG=v26.11.9"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			script := relocated(t, dir, "install.sh")
+			putFile(t, filepath.Join(dir, "bin", "opkg"), `#!/bin/sh
+case $1 in
+print-architecture) echo "arch all 1"; echo "arch mipsel-3.4 200" ;;
+install) echo "package: $(cat "$2")"; { echo "installed"; env | grep '^KEENETIC_XRAY_' | sort; } > '`+dir+`/told' ;;
+esac
+`)
+			putFile(t, filepath.Join(dir, "bin", "curl"), `#!/bin/sh
+out= url=
+while [ $# -gt 0 ]; do
+	case $1 in -o) out=$2; shift ;; https://*) url=$1 ;; esac
+	shift
+done
+case $url in
+*/releases/latest) body='{"browser_download_url": "https://example.invalid/keenetic-xray_1.0_mipsel-3.4.ipk"}' ;;
+*.ipk) body='the .ipk' ;;
+*) exit 22 ;;
+esac
+if [ -n "$out" ]; then echo "$body" > "$out"; else echo "$body"; fi
+`)
+			out, code := runScript(t, dir, script, tc.env, tc.args...)
+			if code != 0 || !strings.Contains(out, "package: the .ipk") {
+				t.Fatalf("exit %d:\n%s", code, out)
+			}
+			if got := readLines(t, filepath.Join(dir, "told"))[1:]; !slices.Equal(got, tc.want) {
+				t.Errorf("the package is told %q, want %q\n%s", got, tc.want, out)
+			}
+			if left, _ := filepath.Glob(filepath.Join(dir, "*.ipk")); len(left) > 0 {
+				t.Errorf("left behind: %q", left)
+			}
+		})
+	}
+}
+
+// postinstBench is a router on which the package has just been unpacked. Its
+// keenetic-xray and init script write down how they were called and fail when
+// $FAILS names them; `setup` also reads a line from the terminal and, unless told
+// $NO_CORE, installs a core like the real wizard.
+func postinstBench(t *testing.T) (dir, script string) {
+	t.Helper()
+	dir = t.TempDir()
+	putFile(t, filepath.Join(dir, "sbin", "keenetic-xray"), `#!/bin/sh
+echo "$*" >> '`+dir+`/calls'
+case "$*" in
+"internal needs-setup") [ -n "$NEEDS_SETUP" ]; exit ;;
+"setup --yes"*) [ "$KEENETIC_XRAY_POSTINST" = 1 ] || echo "no marker" >> '`+dir+`/calls' ;;
+setup*)
+	read -r typed
+	echo "typed: $typed" >> '`+dir+`/calls'
+	[ "$KEENETIC_XRAY_POSTINST" = 1 ] || echo "no marker" >> '`+dir+`/calls'
+	[ -n "$NO_CORE" ] || { echo '#!/bin/sh' > '`+dir+`/sbin/xray'; chmod +x '`+dir+`/sbin/xray'; }
+	;;
+esac
+case " $FAILS " in *" $1 "*) exit 1 ;; esac
+exit 0
+`)
+	putFile(t, filepath.Join(dir, "etc", "init.d", "S99keenetic-xray"), `#!/bin/sh
+echo "S99 $*" >> '`+dir+`/calls'
+case " $FAILS " in *" S99 "*) exit 1 ;; esac
+exit 0
+`)
+	return dir, relocated(t, dir, "packaging", "ipk", "postinst")
+}
+
+const askNeeds, fetchCore, fetchNaive, unattended = "internal needs-setup", "internal ensure-xray-core", "internal ensure-naive-core --timeout=2m", "internal postinst-setup"
+
+// The order of the steps, for every way a router can get its configuration: the
+// core is fetched after a setup, which decides which one it has to be, and the
+// daemon comes last.
+func TestPostinst_TheOrderOfTheSteps(t *testing.T) {
+	const link = "KEENETIC_XRAY_SETUP_FROM=https://provider.example/a b"
+	for _, tc := range []struct {
+		name  string
+		tty   bool
+		naive bool
+		env   []string
+		want  []string
+	}{
+		{"an update", true, false, nil, []string{askNeeds, fetchCore, unattended, "S99 start"}},
+		{"an update of a router with naive", false, true, nil, []string{askNeeds, fetchCore, fetchNaive, unattended, "S99 start"}},
+		{"a link", true, false, []string{link},
+			[]string{unattended, "setup --yes --proxy0 --from https://provider.example/a b", fetchCore, "S99 restart"}},
+		{"a link, Proxy0 left alone", false, false, []string{link, "KEENETIC_XRAY_NO_PROXY0=1"},
+			[]string{unattended, "setup --yes --no-proxy0 --from https://provider.example/a b", fetchCore, "S99 restart"}},
+		{"the wizard", true, false, []string{"NEEDS_SETUP=1"},
+			[]string{askNeeds, unattended, "setup", "typed: vless://x", "S99 restart"}},
+		{"the wizard, Proxy0 left alone", true, false, []string{"NEEDS_SETUP=1", "KEENETIC_XRAY_NO_PROXY0=1"},
+			[]string{askNeeds, unattended, "setup --no-proxy0", "typed: vless://x", "S99 restart"}},
+		{"the wizard cut short", true, false, []string{"NEEDS_SETUP=1", "NO_CORE=1", "FAILS=setup"},
+			[]string{askNeeds, unattended, "setup", "typed: vless://x", fetchCore, "S99 restart"}},
+		{"the wizard cut short with some core in place", true, false, []string{"NEEDS_SETUP=1", "FAILS=setup"},
+			[]string{askNeeds, unattended, "setup", "typed: vless://x", fetchCore, "S99 restart"}},
+		{"the wizard ends without a core", true, false, []string{"NEEDS_SETUP=1", "NO_CORE=1"},
+			[]string{askNeeds, unattended, "setup", "typed: vless://x", fetchCore, "S99 restart"}},
+		{"nobody to ask", false, false, []string{"NEEDS_SETUP=1"}, []string{askNeeds, fetchCore, unattended, "S99 start"}},
+		{"everything fails", false, true, []string{link, "FAILS=internal setup S99"},
+			[]string{fetchNaive, unattended, "setup --yes --proxy0 --from https://provider.example/a b", fetchCore, "S99 restart"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, script := postinstBench(t)
+			if tc.tty {
+				putFile(t, filepath.Join(dir, "tty"), "vless://x\n")
+			}
+			if tc.naive {
+				putFile(t, filepath.Join(dir, "sbin", "naive"), "")
+			}
+			out, code := runScript(t, dir, script, tc.env)
+			if code != 0 {
+				t.Errorf("exit %d: opkg would call the package broken", code)
+			}
+			if got := readLines(t, filepath.Join(dir, "calls")); !slices.Equal(got, tc.want) {
+				t.Errorf("steps = %q\nwant    %q\n%s", got, tc.want, out)
+			}
+		})
+	}
+}

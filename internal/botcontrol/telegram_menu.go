@@ -310,37 +310,74 @@ func (b *TelegramBot) livePrereleaseTag(ctx context.Context) string {
 	return xraycore.PrereleaseTag
 }
 
-func coreScreenText(id, pre string) string {
+// coreScreenText and coreScreenKB offer a router two versions (and a prerelease,
+// when there is one: pre) and three builds of each. agent is the version of the
+// program on the router, "" when not known: one from before coreChoiceAgent has
+// another "stable" and knows neither superlite nor a previous version to go back
+// to, so it is not offered what it cannot do.
+func coreScreenText(id, pre, agent string) string {
+	older := olderAgent(agent, coreChoiceAgent)
 	s := "🧩 Ядро xray " + id + "\n\n" +
-		"Обновляет бинарь xray-core на роутере из наших сборок и перезапускает xray. " +
-		"Скачивается во временный файл и проверяется до подмены — рабочее ядро битой закачкой не затрётся.\n\n" +
-		"Стабильное ядро (" + xraycore.DefaultTag + ") — по умолчанию. Текущий пин виден в 📊 Статус."
-	if pre != "" {
-		s += "\n" + pre + " — пререлиз upstream: новее, но менее обкатан."
+		"Ставит на роутер одну из наших сборок xray-core и перезапускает xray. " +
+		"Сборка скачивается во временный файл и проверяется до подмены: битой закачкой рабочее ядро не затрётся. " +
+		"Что стоит сейчас — в 📊 Статус.\n\n"
+	if older {
+		s += "⚠️ На роутере keenetic-xray " + agent + ". Чтобы выбирать ядро " + xraycore.DefaultTag +
+			" и супер-лёгкое, сначала обновите программу (🔁 Обновить агент).\n\n" +
+			"✅ Стабильное — то, что ставит по умолчанию программа на роутере.\n"
+	} else {
+		s += "✅ Стабильное — " + xraycore.DefaultTag + ", по умолчанию.\n" +
+			"↩️ Прежнее — " + xraycore.PreviousTag + ": для ссылок, которые на новом не заработали. " +
+			"Роутер останется на нём и после обновлений, пока не нажмёте «Стабильное».\n"
 	}
-	s += "\n\n🪶 Облегчённое — то же ядро без всего, чем мы не пользуемся: примерно на пятую часть " +
-		"меньше по флеш-памяти и оперативке. Нужно роутерам, где их мало. VLESS (tcp, ws, gRPC, XHTTP, " +
-		"REALITY, TLS), AmneziaWG, WG и TUN остаются. Есть не для каждой версии (см. 📊 Статус после " +
-		"переключения); если сборки нет, ядро не тронется."
+	if pre != "" {
+		s += "🧪 " + pre + " — пререлиз upstream: новее, но менее обкатан.\n"
+	}
+	s += "\n🧱 Полное — всё, что умеет программа.\n" +
+		"🪶 Облегчённое — умеет то же самое, но на две пятых меньше по флеш-памяти и оперативке."
+	if !older {
+		s += "\n🎈 Супер-лёгкое — вдвое с лишним меньше полного, но только VLESS (TCP и XHTTP, с REALITY, TLS или без) " +
+			"и NaiveProxy: без WebSocket, gRPC, AmneziaWG, WG- и TUN-транспорта. Есть начиная с " + xraycore.SuperliteSince +
+			"; роутеру, которому не подойдёт, не поставится."
+	}
 	return s
 }
 
-func coreScreenKB(id, pre string) inlineKeyboard {
+func coreScreenKB(id, pre, agent string) inlineKeyboard {
+	older := olderAgent(agent, coreChoiceAgent)
 	rows := [][]inlineButton{
 		{{Text: "⬆️ Переустановить текущий пин", CallbackData: "coreup:" + id}},
 	}
 	if pre != "" {
 		rows = append(rows, []inlineButton{{Text: "🧪 Пререлиз " + pre, CallbackData: "corepre:" + id + ":" + pre}})
 	}
-	rows = append(rows,
-		[]inlineButton{{Text: "✅ Стабильное " + xraycore.DefaultTag, CallbackData: "corestable:" + id}},
-		[]inlineButton{
-			{Text: "🪶 Облегчённое", CallbackData: "corelite:" + id},
-			{Text: "🧱 Полное", CallbackData: "corefull:" + id},
-		},
-		[]inlineButton{{Text: "⬅️ Назад", CallbackData: "router:" + id}},
-	)
+	if older {
+		rows = append(rows, []inlineButton{{Text: "✅ Стабильное", CallbackData: "corestable:" + id}})
+	} else {
+		rows = append(rows,
+			[]inlineButton{{Text: "✅ Стабильное " + xraycore.DefaultTag, CallbackData: "corestable:" + id}},
+			[]inlineButton{{Text: "↩️ Прежнее " + xraycore.PreviousTag, CallbackData: "coreprev:" + id}},
+		)
+	}
+	rows = append(rows, []inlineButton{
+		{Text: "🧱 Полное", CallbackData: "corefull:" + id},
+		{Text: "🪶 Облегчённое", CallbackData: "corelite:" + id},
+	})
+	if !older {
+		rows = append(rows, []inlineButton{{Text: "🎈 Супер-лёгкое", CallbackData: "coresuper:" + id}})
+	}
+	rows = append(rows, []inlineButton{{Text: "⬅️ Назад", CallbackData: "router:" + id}})
 	return inlineKeyboard{InlineKeyboard: rows}
+}
+
+// enqueueCore queues update_core for a button of the core screen, unless the
+// program on the router is too old for what the button asks for.
+func (b *TelegramBot) enqueueCore(ctx context.Context, cb tgCallbackQuery, id, arg string) {
+	if why := b.agentTooOldForCore(id, []string{arg}); why != "" {
+		b.editCB(ctx, cb, b.routerCardText(id)+"\n\n⚠️ "+why, routerCardKB(id))
+		return
+	}
+	b.enqueueCardArgs(ctx, cb, id, ActionUpdateCore, []string{arg})
 }
 
 // callbackAction maps a router-card button name to a Store command
@@ -600,8 +637,8 @@ func (b *TelegramBot) handleCallback(ctx context.Context, cb tgCallbackQuery) {
 			b.editCB(ctx, cb, "нет такого роутера: "+id, b.routersListKB())
 			return
 		}
-		pre := b.livePrereleaseTag(ctx)
-		b.editCB(ctx, cb, coreScreenText(id, pre), coreScreenKB(id, pre))
+		pre, agent := b.livePrereleaseTag(ctx), b.agentVersion(id)
+		b.editCB(ctx, cb, coreScreenText(id, pre, agent), coreScreenKB(id, pre, agent))
 	case strings.HasPrefix(data, "coreup:"):
 		b.enqueueCardArgs(ctx, cb, strings.TrimPrefix(data, "coreup:"), ActionUpdateCore, nil)
 	case strings.HasPrefix(data, "corepre:"):
@@ -611,17 +648,17 @@ func (b *TelegramBot) handleCallback(ctx context.Context, cb tgCallbackQuery) {
 			b.editCB(ctx, cb, "плохая кнопка", mainMenuKB())
 			return
 		}
-		if why := b.agentTooOldForCore(id, []string{tag}); why != "" {
-			b.editCB(ctx, cb, b.routerCardText(id)+"\n\n⚠️ "+why, routerCardKB(id))
-			return
-		}
-		b.enqueueCardArgs(ctx, cb, id, ActionUpdateCore, []string{tag})
+		b.enqueueCore(ctx, cb, id, tag)
 	case strings.HasPrefix(data, "corestable:"):
-		b.enqueueCardArgs(ctx, cb, strings.TrimPrefix(data, "corestable:"), ActionUpdateCore, []string{"stable"})
-	case strings.HasPrefix(data, "corelite:"):
-		b.enqueueCardArgs(ctx, cb, strings.TrimPrefix(data, "corelite:"), ActionUpdateCore, []string{"lite"})
+		b.enqueueCore(ctx, cb, strings.TrimPrefix(data, "corestable:"), "stable")
+	case strings.HasPrefix(data, "coreprev:"):
+		b.enqueueCore(ctx, cb, strings.TrimPrefix(data, "coreprev:"), xraycore.PreviousTag)
 	case strings.HasPrefix(data, "corefull:"):
-		b.enqueueCardArgs(ctx, cb, strings.TrimPrefix(data, "corefull:"), ActionUpdateCore, []string{"full"})
+		b.enqueueCore(ctx, cb, strings.TrimPrefix(data, "corefull:"), xraycore.FlavorFull)
+	case strings.HasPrefix(data, "corelite:"):
+		b.enqueueCore(ctx, cb, strings.TrimPrefix(data, "corelite:"), xraycore.FlavorLite)
+	case strings.HasPrefix(data, "coresuper:"):
+		b.enqueueCore(ctx, cb, strings.TrimPrefix(data, "coresuper:"), xraycore.FlavorSuperlite)
 	case strings.HasPrefix(data, "dn") && b.handleDNSCallback(ctx, cb, data):
 		// the 🧭 DNS flow (dnsm/dnp/dna/dntest/dnoff/dncust)
 	case strings.HasPrefix(data, "adn") && b.handleAddonsCallback(ctx, cb, data):

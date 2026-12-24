@@ -441,6 +441,7 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
+	removeStaleDownloads(dest)
 
 	// Open the download before deciding where to put it: its size decides
 	// whether the flash around dest can hold the new core NEXT TO the old one,
@@ -491,6 +492,22 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 		return err
 	}
 	return nil
+}
+
+// staleDownload is how long a download next to the core can be somebody's: the
+// callers of Ensure give it five or six minutes.
+const staleDownload = 15 * time.Minute
+
+// removeStaleDownloads deletes what is left next to dest of a download that was
+// killed -- a Ctrl-C in the setup wizard, its time limit, a power cut. Each is up
+// to 11 MB of flash that nothing else would ever free.
+func removeStaleDownloads(dest string) {
+	left, _ := filepath.Glob(dest + ".*.tmp")
+	for _, path := range left {
+		if info, err := os.Stat(path); err == nil && time.Since(info.ModTime()) > staleDownload {
+			_ = os.Remove(path)
+		}
+	}
 }
 
 // checkFlavor refuses a download that is another flavor than asked for. They all

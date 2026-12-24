@@ -86,6 +86,21 @@ func TestCoreAccepts(t *testing.T) {
 	}
 }
 
+// CoreLoads speaks about the core in place, so nobody else is asked.
+func TestCoreLoads(t *testing.T) {
+	f := &fakeCores{refuses: map[string][]string{"core": {"two.invalid"}}}
+	f.install(t)
+	if got, want := errText(CoreLoads(context.Background(), twoSlots(), "core")), `profile "two": no such feature`; got != want {
+		t.Errorf("error = %q, want %q", got, want)
+	}
+	if want := []string{"core one.invalid", "core two.invalid"}; !slices.Equal(f.asked, want) {
+		t.Errorf("asked %q, want %q", f.asked, want)
+	}
+	if err := CoreLoads(context.Background(), twoSlots(), "another"); err != nil {
+		t.Errorf("a core that takes both: %v", err)
+	}
+}
+
 func errText(err error) string {
 	if err == nil {
 		return ""

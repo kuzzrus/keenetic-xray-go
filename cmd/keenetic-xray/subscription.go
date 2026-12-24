@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/botcontrol"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/subscription"
 )
@@ -78,6 +79,9 @@ func subscriptionRefresh() error {
 	if err := cfg.Save(configPath()); err != nil {
 		return err
 	}
+	if why := botcontrol.SuperliteTrouble(cfg, xrayBinaryPath()); why != "" {
+		fmt.Println("⚠️ " + why)
+	}
 	applyDaemonChange(nil, false)
 	return nil
 }
@@ -137,6 +141,9 @@ func subscriptionSetRole(args []string, primary bool) error {
 	}
 	if idx < 0 || idx >= len(cfg.Profiles) {
 		return fmt.Errorf("index %d out of range (%d profiles)", idx, len(cfg.Profiles))
+	}
+	if err := botcontrol.SuperliteRefuses(xrayBinaryPath(), cfg.Profiles[idx].SuperliteLacks()); err != nil {
+		return err
 	}
 
 	if primary {

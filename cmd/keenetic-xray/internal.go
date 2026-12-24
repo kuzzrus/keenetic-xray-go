@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/adaptiveroute"
+	"github.com/kuzzrus/keenetic-xray-go/internal/botcontrol"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/dnsupstream"
 	"github.com/kuzzrus/keenetic-xray-go/internal/failover"
@@ -45,9 +46,39 @@ func cmdInternal(args []string) error {
 	}
 }
 
-// cmdEnsureXrayCore installs a runnable xray-core binary if one isn't
+// cmdEnsureXrayCore is ensureXrayCore for postinst and for typing by hand: it
+// adds what a core it has just put in place says about this router's config. A
+// tunnel that will not start is no reason to call the install failed, but the
+// operator should not have to find it in the daemon's log.
+func cmdEnsureXrayCore(args []string) error {
+	src, err := ensureXrayCore(args)
+	if err != nil || src == "existing" {
+		return err
+	}
+	cfg, err := config.Load(configPath())
+	if err != nil {
+		return err
+	}
+	if refused := failover.CoreLoads(context.Background(), cfg, xrayBinaryPath()); refused != nil {
+		fmt.Println("⚠️ " + coreRefusesMessage(cfg, refused))
+	}
+	return nil
+}
+
+// coreRefusesMessage is what to say about an installed core that does not take
+// the config of this router.
+func coreRefusesMessage(cfg *config.Config, refused error) string {
+	s := fmt.Sprintf("ядро стоит, но не принимает конфиг этого роутера, туннель на нём не поднимется. Ответ ядра: %v", refused)
+	if cfg.XrayCoreTag != xraycore.PreviousTag {
+		s += "\n   Если ссылка старая, попробуй прежнее ядро: keenetic-xray internal ensure-xray-core --tag=" + xraycore.PreviousTag
+	}
+	return s
+}
+
+// ensureXrayCore installs a runnable xray-core binary if one isn't
 // already present: the vendored, size-optimised build from this project's
-// releases by default, or `opkg install xray-core` as the fallback.
+// releases by default, or `opkg install xray-core` as the fallback. It returns
+// where the core came from, "existing" for one that was left as it is.
 //
 //	--prefer=vendored|entware   force one install path (also KEENETIC_XRAY_CORE)
 //	--tag=vX.Y.Z | stable       switch this router onto a specific vendored
@@ -66,10 +97,15 @@ func cmdInternal(args []string) error {
 //	                            --tag and replaces an installed core of another
 //	                            flavor; "auto" clears it (any installed core is
 //	                            kept). The small ones are vendored-only.
-func cmdEnsureXrayCore(args []string) error {
+//
+// Where superlite cannot serve this router, --flavor=superlite is refused, while
+// one from the environment -- install.sh --superlite, said before the links were
+// known -- is stored and gives way to lite, like any stored one.
+func ensureXrayCore(args []string) (src string, err error) {
 	prefer := os.Getenv("KEENETIC_XRAY_CORE")
 	tagArg := os.Getenv("KEENETIC_XRAY_CORE_TAG")
 	flavorArg := os.Getenv("KEENETIC_XRAY_CORE_FLAVOR")
+	strict := false
 	for _, a := range args {
 		switch {
 		case strings.HasPrefix(a, "--prefer="):
@@ -77,13 +113,13 @@ func cmdEnsureXrayCore(args []string) error {
 		case strings.HasPrefix(a, "--tag="):
 			tagArg = strings.TrimPrefix(a, "--tag=")
 		case strings.HasPrefix(a, "--flavor="):
-			flavorArg = strings.TrimPrefix(a, "--flavor=")
+			flavorArg, strict = strings.TrimPrefix(a, "--flavor="), true
 		}
 	}
 
 	cfg, err := config.Load(configPath())
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	// Validate everything first, then save once: a bad second argument must
@@ -100,7 +136,7 @@ func cmdEnsureXrayCore(args []string) error {
 			if example == "" { // nothing newer than the default on offer
 				example = xraycore.DefaultTag
 			}
-			return fmt.Errorf("--tag %q: want a release tag like %s, or \"stable\"", tagArg, example)
+			return "", fmt.Errorf("--tag %q: want a release tag like %s, or \"stable\"", tagArg, example)
 		}
 	}
 
@@ -111,28 +147,24 @@ func cmdEnsureXrayCore(args []string) error {
 			flavor = "" // no preference: keep whatever core runs
 		}
 		if !config.ValidXrayCoreFlavor(flavor) {
-			return fmt.Errorf("--flavor %q: want auto, full, lite or superlite", flavorArg)
+			return "", fmt.Errorf("--flavor %q: want auto, full, lite or superlite", flavorArg)
 		}
 	}
 	// only an explicit request conflicts: a stored flavor must not make a repair
 	// with --prefer=entware fail for good (Ensure ignores the flavor there)
 	if flavorArg != "" && xraycore.IsSmall(flavor) && prefer == "entware" {
-		return fmt.Errorf("--flavor %s needs this project's own core build: opkg only has the full one, so it can't be combined with --prefer=entware", flavor)
+		return "", fmt.Errorf("--flavor %s needs this project's own core build: opkg only has the full one, so it can't be combined with --prefer=entware", flavor)
 	}
 
-	// Superlite does not exist for every tag and does not run every config. Asked
-	// for now, it is refused before it is saved. A stored preference gives way to
-	// lite instead: it is applied on every update, and would otherwise keep the
-	// router from ever getting another core.
-	fetch := flavor
-	if flavor == xraycore.FlavorSuperlite {
-		if why := superliteObstacle(cfg, tag); why != "" {
-			if flavorArg != "" {
-				return fmt.Errorf("--flavor superlite: %s -- use --flavor=lite", why)
-			}
-			fetch = xraycore.FlavorLite
-			fmt.Printf("superlite is this router's choice, but %s: taking lite\n", why)
+	// Superlite does not exist for every tag and does not run every config. A
+	// stored preference is applied on every update, and would keep the router from
+	// ever getting another core if it did not give way.
+	fetch, why := botcontrol.FlavorToFetch(cfg, xrayBinaryPath(), tag, flavor)
+	if why != "" {
+		if strict && flavor == xraycore.FlavorSuperlite {
+			return "", fmt.Errorf("--flavor=superlite: %s; подойдёт --flavor=lite", why)
 		}
+		fmt.Printf("супер-лёгкое ядро не подойдёт, %s: беру облегчённое\n", why)
 	}
 
 	prevTag, prevFlavor := cfg.XrayCoreTag, cfg.XrayCoreFlavor
@@ -144,14 +176,14 @@ func cmdEnsureXrayCore(args []string) error {
 			cfg.XrayCoreFlavor = flavor
 		}
 		if err := cfg.Save(configPath()); err != nil {
-			return fmt.Errorf("saving the xray-core choice: %w", err)
+			return "", fmt.Errorf("saving the xray-core choice: %w", err)
 		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 
-	src, err := xraycore.Ensure(ctx, xraycore.Options{
+	src, err = xraycore.Ensure(ctx, xraycore.Options{
 		Dest:    xrayBinaryPath(),
 		Prefer:  prefer,
 		Tag:     tag,
@@ -173,7 +205,7 @@ func cmdEnsureXrayCore(args []string) error {
 				fmt.Fprintf(os.Stderr, "keenetic-xray: restoring the xray-core choice: %v\n", serr)
 			}
 		}
-		return fmt.Errorf("ensuring xray-core: %w", err)
+		return "", fmt.Errorf("ensuring xray-core: %w", err)
 	}
 	shown := tag
 	if shown == "" {
@@ -183,23 +215,7 @@ func cmdEnsureXrayCore(args []string) error {
 		shown += ", " + fetch
 	}
 	fmt.Printf("xray-core ready (%s, %s) at %s\n", src, shown, xrayBinaryPath())
-	return nil
-}
-
-// superliteObstacle says why the superlite build of tag ("" = the default)
-// cannot serve this router, or "" when it can.
-func superliteObstacle(cfg *config.Config, tag string) string {
-	if xraycore.NearestFlavor(tag, xraycore.FlavorSuperlite) != xraycore.FlavorSuperlite {
-		return fmt.Sprintf("there is no such build of %s, they start at %s", tag, xraycore.SuperliteSince)
-	}
-	switch lacks, profile := cfg.SuperliteBlocker(); {
-	case lacks == "":
-		return ""
-	case profile == "":
-		return fmt.Sprintf("that build has no %s, which is on here", lacks)
-	default:
-		return fmt.Sprintf("that build has no %s, which the active profile %q needs", lacks, profile)
-	}
+	return src, nil
 }
 
 // coreTooOldMessage is what to say about an installed core that cannot read the

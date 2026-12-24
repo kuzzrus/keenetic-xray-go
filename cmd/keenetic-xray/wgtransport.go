@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/botcontrol"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/keenetic"
 )
@@ -55,6 +56,9 @@ func wgTransportOn(cfg *config.Config) error {
 func wgTransportApply(cfg *config.Config) error {
 	if !keenetic.Available() {
 		return fmt.Errorf("ndmc не найден — WG-транспорт работает только на роутере Keenetic")
+	}
+	if err := botcontrol.SuperliteRefuses(xrayBinaryPath(), config.SuperliteNoWG); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()

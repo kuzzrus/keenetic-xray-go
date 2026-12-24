@@ -389,7 +389,10 @@ This exists because the compiled constant only moves when the control
 server itself is redeployed, while a new tag can be mirrored (via
 `xray-core.yml`) at any time -- see [[naive-sidecar-plan]]'s sibling
 note in memory for the incident that prompted it. Each button enqueues
-`update_core` with `""` / `"stable"` / the tag. `update_core`
+`update_core` with `""` / `"stable"` / the tag, or with a flavor word
+(`full`, `lite`, `superlite`). «↩️ Прежнее» sends `xraycore.PreviousTag`.
+What the agent is too old for is not offered, and stopped if asked for
+anyway (`core_compat.go`). `update_core`
 force-replaces the core binary (from our `xray-core/<tag>` releases,
 `Prefer: vendored` so a missing asset errors rather than substituting an
 Entware build), persists the chosen tag to `config.xray_core_tag` *after*
@@ -448,7 +451,7 @@ ones are text-only:
 /ports  <router> <socks> <http>                 change the local SOCKS/HTTP inbound ports (live)
 /restart <router>               restart the failover daemon (detached; the replacement emits daemon_start)
 /ensure_core <router>           (re)install the xray-core binary if it's missing/broken -- vendored build, opkg fallback
-/update_core <router> [vX.Y.Z|stable]   force-replace the xray-core binary and rebind xray; a tag persists in config.xray_core_tag, "stable" clears it
+/update_core <router> [vX.Y.Z|stable] [full|lite|superlite|auto]   force-replace the xray-core binary and rebind xray; a tag persists in config.xray_core_tag, "stable" clears it; a flavor persists in config.xray_core_flavor
 /routes <router> {list|show [name]|new <name> <entries…>|add <name> <entries…>|del <name> <entries…>|rm <name>|on <name>|off <name>}
                                named DNS-route lists (KeeneticOS 5.0+): domains/subnets sent through Proxy0
 /update <router>                re-run install.sh (whole keenetic-xray package)

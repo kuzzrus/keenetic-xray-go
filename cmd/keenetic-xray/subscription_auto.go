@@ -219,6 +219,9 @@ func (r *autoRefresher) attempt(ctx context.Context, cfg *config.Config) (autoRe
 	if err := latest.Save(configPath()); err != nil {
 		return autoResult{}, err
 	}
+	if why := botcontrol.SuperliteTrouble(latest, xrayBinaryPath()); why != "" {
+		notes = append(notes, why)
+	}
 	return autoResult{
 		Count:   after.n,
 		Changed: needsReload(before, after),

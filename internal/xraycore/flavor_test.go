@@ -1,6 +1,7 @@
 package xraycore
 
 import (
+	"cmp"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -14,9 +15,10 @@ import (
 
 // What each flavor of the default core prints.
 var (
-	fullBanner      = bannerOf(DefaultTag, "676eaf6")
-	liteBanner      = bannerOf(DefaultTag, "lite-676eaf6")
-	superliteBanner = bannerOf(DefaultTag, "superlite-676eaf6")
+	fullBanner           = bannerOf(DefaultTag, "676eaf6")
+	liteBanner           = bannerOf(DefaultTag, "lite-676eaf6")
+	superliteBanner      = bannerOf(DefaultTag, "superlite-676eaf6.2")
+	firstSuperliteBanner = bannerOf(DefaultTag, "superlite-676eaf6")
 )
 
 func bannerOf(tag, build string) string {
@@ -27,7 +29,7 @@ func TestBuildOf(t *testing.T) {
 	for _, tc := range []struct{ line, want string }{
 		{fullBanner, "676eaf6"},
 		{liteBanner, "lite-676eaf6"},
-		{superliteBanner, "superlite-676eaf6"},
+		{superliteBanner, "superlite-676eaf6.2"},
 		{"Xray 26.3.27 (Xray, Penetrates Everything.) Custom (go1.24.0 linux/arm64)", "Custom"},
 		{"Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6-dirty (go1.27.4 linux/arm64)", "676eaf6-dirty"},
 		{"", ""},
@@ -47,6 +49,7 @@ func TestFlavorOf(t *testing.T) {
 	for _, tc := range []struct{ line, want string }{
 		{liteBanner, FlavorLite},
 		{superliteBanner, FlavorSuperlite}, // ends in the other one's prefix
+		{firstSuperliteBanner, FlavorSuperlite},
 		{fullBanner, FlavorFull},
 		{"Xray 26.3.27 (Xray, Penetrates Everything.) Custom (go1.24.0 linux/arm64)", FlavorFull},
 		// "lite" has to be a prefix of the marker, not a word somewhere in the line
@@ -58,6 +61,21 @@ func TestFlavorOf(t *testing.T) {
 	} {
 		if got := FlavorOf(tc.line); got != tc.want {
 			t.Errorf("FlavorOf(%q) = %q, want %q", tc.line, got, tc.want)
+		}
+	}
+}
+
+func TestFirstSuperlite(t *testing.T) {
+	for line, want := range map[string]bool{
+		firstSuperliteBanner: true,
+		superliteBanner:      false,
+		liteBanner:           false,
+		fullBanner:           false,
+		"":                   false,
+		"garbage":            false,
+	} {
+		if got := FirstSuperlite(line); got != want {
+			t.Errorf("FirstSuperlite(%q) = %v, want %v", line, got, want)
 		}
 	}
 }
@@ -114,9 +132,11 @@ func TestSmallBuilds_MatchScriptAndWorkflow(t *testing.T) {
 	for _, want := range []string{
 		"\nLITE_PREFIX=\"" + LiteBuildPrefix + "\"\n",
 		"\nSUPERLITE_PREFIX=\"" + SuperliteBuildPrefix + "\"\n",
-		"\t" + FlavorLite + ") echo \"$LITE_PREFIX\"",
-		"\t" + FlavorSuperlite + ") echo \"$SUPERLITE_PREFIX\"",
-		"core.build=${prefix}${rev}",
+		"\t" + FlavorLite + ") echo \"$LITE_PREFIX$commit\" ;;\n",
+		// without the revision it would pass for the first build, and be fetched
+		// again on every update: FirstSuperlite
+		"\t" + FlavorSuperlite + ") echo \"$SUPERLITE_PREFIX$commit.$SUPERLITE_REVISION\" ;;\n",
+		"core.build=${mark}",
 	} {
 		if !strings.Contains(string(script), want) {
 			t.Errorf("packaging/xray-core/build-lite.sh must contain %q: it is how a build tells its flavor", want)
@@ -174,7 +194,7 @@ func ensureWith(t *testing.T, banner string, opts Options) (dest, src string, er
 		if p == dest {
 			return banner, nil
 		}
-		switch opts.Flavor {
+		switch cmp.Or(opts.Flavor, FlavorOf(banner)) {
 		case FlavorLite:
 			return liteBanner, nil
 		case FlavorSuperlite:
@@ -237,6 +257,22 @@ func TestEnsure_TheWantedFlavorIsLeftAlone(t *testing.T) {
 		}
 		if got := content(t, dest); got != "OLD" {
 			t.Errorf("%s core rewritten: %q", tc.flavor, got)
+		}
+	}
+}
+
+// The first superlite build has the version and the flavor that are wanted, but
+// was published again because of what it lacked. Whoever asked for superlite, or
+// just runs it, gets the build there is now.
+func TestEnsure_TheFirstSuperliteIsReplaced(t *testing.T) {
+	for _, flavor := range []string{FlavorSuperlite, ""} {
+		dest, src, err := ensureWith(t, firstSuperliteBanner, Options{Flavor: flavor})
+		if err != nil || src != "vendored" {
+			t.Errorf("flavor %q: Ensure = (%q, %v), want (vendored, nil)", flavor, src, err)
+			continue
+		}
+		if got := content(t, dest); got != "NEW" {
+			t.Errorf("flavor %q: core = %q, want the downloaded one", flavor, got)
 		}
 	}
 }

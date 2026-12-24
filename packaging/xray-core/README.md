@@ -103,11 +103,11 @@ tag: the upstream source plus our AmneziaWG patch, **cut down** by
 |---|---|---|---|---|
 | full | 31.2 MB | 36.0 MB | 7.6 MB | 11.0 MB |
 | lite | 18.0 MB | 20.8 MB | 4.6 MB | 6.7 MB |
-| superlite | 13.1 MB | 15.2 MB | 3.4 MB | 5.0 MB |
+| superlite | 13.8 MB | 16.0 MB | 3.6 MB | 5.2 MB |
 
 The packed file is what lies on the flash. An unpacked UPX binary sits in RAM
 whole, so the first two columns are what a running core costs before it does
-anything: lite saves about 42 % of it, superlite about 58 %.
+anything: lite saves about 42 % of it, superlite about 56 %.
 
 **Lite** keeps exactly what `internal/config/xray.go` can emit: inbounds
 socks, http, dokodemo-door, wireguard, tun; outbounds vless (tcp, ws, grpc,
@@ -120,11 +120,12 @@ commands and TOML/YAML configs. Our code only ever runs `xray version`,
 
 **Superlite** (from `v26.12.22` on) keeps VLESS over TCP and over XHTTP on
 HTTP/1.1 and HTTP/2, with none, tls or reality, Vision and VLESS encryption;
-the socks, http and dokodemo-door inbounds (`Proxy0`, the adaptive redirect);
-the socks outbound, so a Naive profile runs on it too. What it does not have,
-and refuses in a config: AmneziaWG profiles, the WireGuard and the TUN
-transport, gRPC, WebSocket, XHTTP over HTTP/3 — and looking an ECH config up
-in DNS. `config.Profile.SuperliteLacks` is that list in code.
+the socks, http and dokodemo-door inbounds (`Proxy0`, the adaptive redirect)
+and the wireguard one (the in-router WireGuard transport); the socks outbound,
+so a Naive profile runs on it too. What it does not have, and refuses in a
+config: AmneziaWG profiles, the TUN transport, gRPC, WebSocket, XHTTP over
+HTTP/3 — and looking an ECH config up in DNS. `config.Profile.SuperliteLacks`
+is that list in code.
 
 The full tables, with the reason for every cut, are `cmd/xray-slim/lite.go`
 and `superlite.go`. About a third of what lite saves is one finding: once
@@ -139,9 +140,15 @@ Both are **opt-in**; the full core stays the default. A router takes one with
 `install.sh --lite|--superlite`, the setup wizard or the bot's `🧩 Ядро xray`
 (`--flavor=auto|full` and `🧱 Полное` go back); the choice is stored as
 `config.xray_core_flavor` and survives self-updates. `xray version` of a small
-core prints `lite-<upstream commit>` or `superlite-<upstream commit>` where a
-full one prints the bare commit, which is how the agent tells them apart
+core prints `lite-<upstream commit>` or `superlite-<upstream commit>.<revision>`
+where a full one prints the bare commit, which is how the agent tells them apart
 (`xraycore.FlavorOf`).
+
+The revision is for a superlite that changes without a new upstream tag. The
+release of the tag is then published over, and a router that has the tag already
+has to notice: `v26.12.22` first came without the wireguard inbound and without
+a revision, and `xraycore.Ensure` replaces that build (`xraycore.FirstSuperlite`)
+on the next package update.
 
 ### Building them
 
@@ -165,7 +172,11 @@ packed arm64 and mipsle binaries themselves:
 - every one of them carries traffic both ways through a full core as the
   server (`TestGeneratedConfigsCarryTraffic`);
 - AmneziaWG talks to the reference implementation, and a WireGuard peer gets
-  its traffic through the `wireguard` inbound (`awgloop`; not superlite).
+  its traffic through the `wireguard` inbound (`awgloop`; superlite has the
+  inbound only).
+
+Both are built and checked every time; the `publish` input can limit what is
+uploaded to one of them, for a change that does not concern the other.
 
 The releases are tagged **`xray-core-lite/<tag>`** and
 **`xray-core-superlite/<tag>`** — series of their own, so the

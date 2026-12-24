@@ -23,7 +23,8 @@
 // The last scenario is the other direction, the in-router WireGuard transport:
 // a plain WireGuard peer, as a Keenetic is one, sends its traffic into xray's
 // `wireguard` inbound (the shape of internal/config's wgInbound), and it has to
-// come out of the outbound -- a SOCKS server here, as for a naive sidecar.
+// come out of the outbound -- a SOCKS server here, as for a naive sidecar. It is
+// the only one for the superlite core: -only "WireGuard transport".
 //
 // What it catches: put the old receive-side bug back (proxy/wireguard/bind.go
 // zeroing bytes 1-3 of every received packet, see docs/HANDOFF-amneziawg.md)
@@ -102,11 +103,12 @@ func main() {
 		{"NEGATIVE: AWG with mismatched h4 -> must fail", awgClassic, awgOtherH, false},
 	}
 
-	failed := 0
+	ran, failed := 0, 0
 	for i, sc := range scenarios {
 		if *only != "" && !strings.Contains(sc.name, *only) {
 			continue
 		}
+		ran++
 		ok, detail := run(*xrayBin, sc, i)
 		verdict := "PASS"
 		if ok != sc.wantOK {
@@ -120,6 +122,7 @@ func main() {
 	}
 	const inbound = "WireGuard transport: a peer into the wireguard inbound"
 	if *only == "" || strings.Contains(inbound, *only) {
+		ran++
 		ok, detail := runInbound(*xrayBin)
 		verdict := "PASS"
 		if !ok {
@@ -130,6 +133,10 @@ func main() {
 		if !ok || os.Getenv("AWGLOOP_VERBOSE") != "" {
 			fmt.Println(indent(detail))
 		}
+	}
+	if ran == 0 { // the workflows name one: it must not go missing quietly
+		fmt.Printf("no scenario has %q in its name\n", *only)
+		os.Exit(2)
 	}
 	if failed > 0 {
 		fmt.Printf("\n%d scenario(s) did not behave as expected\n", failed)

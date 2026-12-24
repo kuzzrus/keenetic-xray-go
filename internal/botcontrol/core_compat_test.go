@@ -139,7 +139,7 @@ func TestUpdateCore_AnUnpinnedSuperliteGivesWayToLite(t *testing.T) {
 		h, got, _ := updateCoreHandler(t, "vendored")
 		h.Config.Profiles = []config.Profile{{Remark: "дом", UUID: "a", Address: "x.example", Port: 443, Encryption: "none", Network: tc.network, Security: "none"}}
 		h.Config.PrimaryIndex = 0
-		core := "#!/bin/sh\necho 'Xray 26.12.22 (Xray, Penetrates Everything.) superlite-676eaf6 (go1.27.5 linux/arm64)'\n"
+		core := "#!/bin/sh\necho 'Xray 26.12.22 (Xray, Penetrates Everything.) superlite-676eaf6.2 (go1.27.5 linux/arm64)'\n"
 		if err := os.WriteFile(h.XrayBinary, []byte(core), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -196,7 +196,7 @@ func TestCore_AStoredSuperliteGivesWayToLite(t *testing.T) {
 		{"it can serve", profile("tcp"), nil, "superlite", ""},
 		{"a tag from before it", profile("tcp"), []string{"v26.11.9"}, "lite", "v26.11.9 нет"},
 		{"a profile it cannot carry", profile("ws"), nil, "lite", "нет WebSocket, а это нужно активному профилю «дом»"},
-		{"the WireGuard transport", func(c *config.Config) { c.WGTransport.Enabled = true }, nil, "lite", "нет WG-транспорта"},
+		{"the WireGuard transport", func(c *config.Config) { c.WGTransport.Enabled = true }, nil, "superlite", ""},
 		{"the TUN transport", func(c *config.Config) { c.TunTransport.Enabled = true }, nil, "lite", "нет TUN-транспорта"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

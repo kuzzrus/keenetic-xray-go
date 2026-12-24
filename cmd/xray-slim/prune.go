@@ -37,6 +37,10 @@ type pruneOps struct {
 	// Key removes composite-literal key: value elements whose key text equals
 	// the needle exactly, quotes included (`"vmess"`).
 	Key []string
+	// Elem removes composite-literal elements whose FIRST source line contains
+	// the needle: for a key that two tables of the file have, one of which keeps
+	// its entry.
+	Elem []string
 	// Import removes imports by path.
 	Import []string
 	// Rename gives a top-level func ("Name") or method ("Type.Method") another
@@ -46,7 +50,7 @@ type pruneOps struct {
 }
 
 func (o pruneOps) size() int {
-	return len(o.Decl) + len(o.Field) + len(o.If) + len(o.Else) + len(o.Stmt) + len(o.Case) + len(o.Key) + len(o.Import) + len(o.Rename)
+	return len(o.Decl) + len(o.Field) + len(o.If) + len(o.Else) + len(o.Stmt) + len(o.Case) + len(o.Key) + len(o.Elem) + len(o.Import) + len(o.Rename)
 }
 
 type span struct{ pos, end token.Pos }
@@ -72,6 +76,11 @@ func (p *pruner) text(n ast.Node) string {
 	var b bytes.Buffer
 	_ = printer.Fprint(&b, p.fset, n) // only fails on an unwritable buffer
 	return b.String()
+}
+
+func (p *pruner) firstLine(n ast.Node) string {
+	first, _, _ := strings.Cut(p.text(n), "\n")
+	return first
 }
 
 // pruneSource applies ops to one file and returns the new (gofmt'd) source.
@@ -111,6 +120,7 @@ func pruneSource(filename string, src []byte, ops pruneOps) (out []byte, unmatch
 	check("stmt", ops.Stmt)
 	check("case", ops.Case)
 	check("key", ops.Key)
+	check("elem", ops.Elem)
 	check("import", ops.Import)
 	check("rename", slices.Sorted(maps.Keys(ops.Rename)))
 	return buf.Bytes(), unmatched, nil
@@ -312,10 +322,7 @@ func (p *pruner) stmts(in []ast.Stmt) []ast.Stmt {
 			}
 		}
 		if len(p.ops.Stmt) > 0 {
-			first := p.text(s)
-			if i := strings.IndexByte(first, '\n'); i >= 0 {
-				first = first[:i]
-			}
+			first := p.firstLine(s)
 			for _, w := range p.ops.Stmt {
 				if strings.Contains(first, w) {
 					p.hit("stmt", w)
@@ -381,7 +388,7 @@ func (p *pruner) clauses(in []ast.Stmt) []ast.Stmt {
 }
 
 func (p *pruner) elements(in []ast.Expr) []ast.Expr {
-	if len(p.ops.Key) == 0 {
+	if len(p.ops.Key)+len(p.ops.Elem) == 0 {
 		return in
 	}
 	var out []ast.Expr
@@ -392,6 +399,15 @@ func (p *pruner) elements(in []ast.Expr) []ast.Expr {
 			for _, w := range p.ops.Key {
 				if k == w {
 					p.hit("key", w)
+					gone = true
+				}
+			}
+		}
+		if len(p.ops.Elem) > 0 {
+			first := p.firstLine(e)
+			for _, w := range p.ops.Elem {
+				if strings.Contains(first, w) {
+					p.hit("elem", w)
 					gone = true
 				}
 			}

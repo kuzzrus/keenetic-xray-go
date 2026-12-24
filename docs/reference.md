@@ -37,17 +37,19 @@ Full/Mini, [`docs/bot-control-design.md`](bot-control-design.md)
 |---|---|---|---|
 | полная (`full`) | 11,0 / 36,0 | 7,6 / 31,2 | всё; ставится по умолчанию |
 | облегчённая (`lite`) | 6,7 / 20,8 | 4,6 / 18,0 | всё, что использует keenetic-xray: VLESS (tcp, ws, gRPC, XHTTP; REALITY, TLS, Vision), NaiveProxy, AmneziaWG, WG- и TUN-транспорт |
-| супер-лёгкая (`superlite`) | 5,0 / 15,2 | 3,4 / 13,1 | VLESS по tcp и XHTTP (HTTP/1.1 и HTTP/2; REALITY, TLS, Vision) и NaiveProxy; без ws, gRPC, XHTTP поверх HTTP/3, AmneziaWG, WG- и TUN-транспорта, поиска ключа ECH в DNS |
+| супер-лёгкая (`superlite`) | 5,2 / 16,0 | 3,6 / 13,8 | VLESS по tcp и XHTTP (HTTP/1.1 и HTTP/2; REALITY, TLS, Vision), NaiveProxy и WG-транспорт; без ws, gRPC, XHTTP поверх HTTP/3, AmneziaWG, TUN-транспорта, поиска ключа ECH в DNS |
 
 Включение: `install.sh --lite` / `--superlite`, `keenetic-xray internal
 ensure-xray-core --flavor=lite` (`superlite`, `full`; `auto` снимает выбор),
 кнопки `🧱 Полное` / `🪶 Облегчённое` / `🎈 Супер-лёгкое`, в боте ещё
 `/update_core <роутер> [vX.Y.Z|stable] [full|lite|superlite|auto]`.
 `/status` пишет, какая сборка стоит. Супер-лёгкую роутеру, которому её не
-хватит (профиль с ws, включённый WG-транспорт), поставить нельзя, а на
+хватит (профиль с ws, включённый TUN-транспорт), поставить нельзя, а на
 роутере с ней нельзя включить то, чего в ней нет, — сначала смените ядро.
 Если такое принесла подписка, об этом скажут бот и `keenetic-xray doctor`, а
 при следующем обновлении пакета вместо супер-лёгкой сама встанет облегчённая.
+WG-транспорта не было в самой первой супер-лёгкой сборке, которую ставил
+`v0.32.127`: с `v0.32.128` роутер при обновлении сам скачает новую.
 Небольшие сборки лежат в отдельных релизах, `xray-core-lite/<тег>` (для тегов
 с патчем AmneziaWG) и `xray-core-superlite/<тег>` (с `v26.12.22`); нет сборки
 — ядро не трогается, и на `opkg` (там только полное) оно не откатывается.

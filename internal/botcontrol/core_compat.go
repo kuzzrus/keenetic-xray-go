@@ -1,6 +1,7 @@
 package botcontrol
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
@@ -23,6 +24,10 @@ const (
 // v26.12.22 for its default core. For an older one the previous default,
 // v26.11.9, still is "stable", so a router cannot be kept on it from here.
 const coreChoiceAgent = "v0.32.127"
+
+// superliteWGAgent is the first agent that lets the superlite core run the
+// WireGuard transport and replaces the build that could not.
+const superliteWGAgent = "v0.32.128"
 
 // agentVersion is the version the router reported last, "" when that is not
 // known or not a release (never heard from, a dev build).
@@ -102,7 +107,7 @@ func SuperliteObstacle(cfg *config.Config, tag string) string {
 	switch lacks {
 	case "":
 		return ""
-	case config.SuperliteNoWG, config.SuperliteNoTun:
+	case config.SuperliteNoTun:
 		return fmt.Sprintf("в супер-лёгком ядре нет %s, а здесь он включён", lacksName(lacks))
 	}
 	return fmt.Sprintf("в супер-лёгком ядре нет %s, а это нужно активному профилю «%s»", lacksName(lacks), profile)
@@ -115,7 +120,15 @@ func SuperliteRefuses(bin, lacks string) error {
 	if lacks == "" || !isSuperlite(bin) {
 		return nil
 	}
-	return fmt.Errorf("на роутере супер-лёгкое ядро xray, а в нём нет %s. Сначала %s", lacksName(lacks), leaveSuperlite)
+	if lacks != config.SuperliteNoWG {
+		return fmt.Errorf("на роутере супер-лёгкое ядро xray, а в нём нет %s. Сначала %s", lacksName(lacks), leaveSuperlite)
+	}
+	// Every update of this program replaces the build that has none
+	// (xraycore.Ensure), so where it is still in place the download has failed.
+	if line, err := xraycore.CachedVersion(bin); err == nil && xraycore.FirstSuperlite(line) {
+		return errors.New("на роутере первая сборка супер-лёгкого ядра xray, в ней ещё не было WG-транспорта. Сначала обновите ядро: 🧩 Ядро xray → 🎈 Супер-лёгкое в боте или keenetic-xray internal ensure-xray-core --flavor=superlite")
+	}
+	return nil
 }
 
 // SuperliteTrouble says that the core at bin is superlite and cannot run cfg any
@@ -138,8 +151,6 @@ func isSuperlite(bin string) bool {
 
 func lacksName(lacks string) string {
 	switch lacks {
-	case config.SuperliteNoWG:
-		return "WG-транспорта"
 	case config.SuperliteNoTun:
 		return "TUN-транспорта"
 	case config.SuperliteNoECH:

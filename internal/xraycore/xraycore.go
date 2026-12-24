@@ -175,6 +175,14 @@ func FlavorOf(line string) string {
 	}
 }
 
+// FirstSuperlite reports whether an `xray version` line is that of the first
+// superlite build of v26.12.22, which had no WireGuard inbound. The tag was
+// published again with one, and since then the marker ends in a revision
+// ("superlite-cb0b20e.2").
+func FirstSuperlite(line string) bool {
+	return FlavorOf(line) == FlavorSuperlite && !strings.Contains(BuildOf(line), ".")
+}
+
 // maxAssetBytes caps the vendored-binary download. The unpacked xray-core
 // is ~35 MB; the packed asset is far smaller, but bound it generously
 // against a broken or hostile endpoint.
@@ -265,7 +273,8 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 			want = DefaultTag
 		}
 		// An explicit flavor is held to the same standard as the tag: an
-		// installed core of another flavor is replaced. "" accepts any.
+		// installed core of another flavor is replaced. "" accepts any, but for
+		// the first superlite.
 		if opts.Prefer == "entware" || (!coreVersionKnownWrong(opts, dest, want) && !coreFlavorKnownWrong(opts, dest)) {
 			return "existing", nil
 		}
@@ -352,10 +361,11 @@ func effectiveFlavor(opts Options, dest string, running bool) string {
 	return opts.Flavor
 }
 
-// coreFlavorKnownWrong reports whether the core at dest is *definitely* of
-// another flavor than opts.Flavor. No flavor wanted, an unreadable version
-// line or one in a shape we don't know all answer false -- like
-// coreVersionKnownWrong, a reinstall is never gambled on a guess.
+// coreFlavorKnownWrong reports whether the core at dest is *definitely* not what
+// opts.Flavor stands for: another flavor, or the superlite build that has been
+// published anew since. No flavor wanted, an unreadable version line or one in a
+// shape we don't know all answer false -- like coreVersionKnownWrong, a
+// reinstall is never gambled on a guess.
 func coreFlavorKnownWrong(opts Options, dest string) bool {
 	if opts.Flavor == "" {
 		return false
@@ -369,7 +379,7 @@ func coreFlavorKnownWrong(opts Options, dest string) bool {
 		return false
 	}
 	got := FlavorOf(line)
-	return got != "" && got != opts.Flavor
+	return got != "" && got != opts.Flavor || FirstSuperlite(line)
 }
 
 // Version runs `<binary> version` and returns its first line, e.g.

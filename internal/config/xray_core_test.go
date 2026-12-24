@@ -111,20 +111,19 @@ func coreCheckConfigs(t *testing.T) []coreCheckConfig {
 	}
 }
 
-// superliteCheckConfigs is the same list for the superlite build, which has
-// neither the wireguard nor the tun inbound: every shape without the two, each
-// of them on its own, and what SuperliteLacks says must be refused.
+// superliteCheckConfigs is the same list for the superlite build, which has no
+// tun inbound: every shape without it, where what SuperliteLacks says must be
+// refused, and one with it that must be too.
 func superliteCheckConfigs(all []coreCheckConfig) []coreCheckConfig {
 	var out []coreCheckConfig
 	for _, c := range all {
-		c.opts.WG, c.opts.Tun = nil, nil
+		c.opts.Tun = nil
 		c.lacks = c.opts.Outbound.SuperliteLacks()
 		out = append(out, c)
 	}
-	wg, tun := all[0], all[0] // tcp-none, which it does run
-	wg.name, wg.lacks, wg.opts.Tun = "wireguard-inbound", "the WireGuard transport", nil
-	tun.name, tun.lacks, tun.opts.WG = "tun-inbound", "the TUN transport", nil
-	return append(out, wg, tun)
+	tun := all[0] // tcp-none, which it does run
+	tun.name, tun.lacks = "tun-inbound", "the TUN transport"
+	return append(out, tun)
 }
 
 // TestGeneratedConfigsPassCoreTest runs every shape of config we generate
@@ -259,10 +258,10 @@ func TestSuperliteBlocker(t *testing.T) {
 	check("a ws backup", "WebSocket", "cdn")
 	cfg.PrimaryIndex, cfg.BackupIndex = -1, -1
 	check("nothing configured", "", "")
+	cfg.WGTransport.Enabled = true
+	check("the WireGuard transport", "", "")
 	cfg.TunTransport.Enabled = true
 	check("the TUN transport", SuperliteNoTun, "")
-	cfg.TunTransport.Enabled, cfg.WGTransport.Enabled = false, true
-	check("the WireGuard transport", SuperliteNoWG, "")
 }
 
 // parseCoreSkip reads the KEENETIC_XRAY_CORE_SKIP list and checks every name

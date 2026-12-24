@@ -189,7 +189,7 @@ func TestPromptXrayCore_InstallerFlagsAreTheAnswer(t *testing.T) {
 // choice that the install put into the file.
 func TestRunSetupInteractive_TheCoreChoiceSurvivesTheWizard(t *testing.T) {
 	needsScripts(t)
-	core := fakeCore(strings.TrimPrefix(xraycore.DefaultTag, "v"), "superlite-676eaf6", true)
+	core := fakeCore(strings.TrimPrefix(xraycore.DefaultTag, "v"), "superlite-676eaf6.2", true)
 	load := wizardEnv(t, config.Default(), fakeRelease(t, xraycore.DefaultTag, core))
 	useInstallCore(t, realInstallCore)
 	out := captureStdout(t, func() {

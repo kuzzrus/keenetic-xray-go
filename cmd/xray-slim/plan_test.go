@@ -49,7 +49,7 @@ func checkPlanShape(t *testing.T, plan []step) {
 			}
 			for kind, needles := range map[string][]string{
 				"decl": fp.Ops.Decl, "field": fp.Ops.Field, "if": fp.Ops.If, "else": fp.Ops.Else, "stmt": fp.Ops.Stmt,
-				"case": fp.Ops.Case, "key": fp.Ops.Key, "import": fp.Ops.Import, "rename": slices.Sorted(maps.Keys(fp.Ops.Rename)),
+				"case": fp.Ops.Case, "key": fp.Ops.Key, "elem": fp.Ops.Elem, "import": fp.Ops.Import, "rename": slices.Sorted(maps.Keys(fp.Ops.Rename)),
 			} {
 				seen := map[string]bool{}
 				for _, n := range needles {

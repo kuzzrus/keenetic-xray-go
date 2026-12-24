@@ -337,8 +337,13 @@ func coreScreenText(id, pre, agent string) string {
 		"🪶 Облегчённое — умеет то же самое, но на две пятых меньше по флеш-памяти и оперативке."
 	if !older {
 		s += "\n🎈 Супер-лёгкое — вдвое с лишним меньше полного, но только VLESS (TCP и XHTTP, с REALITY, TLS или без) " +
-			"и NaiveProxy: без WebSocket, gRPC, AmneziaWG, WG- и TUN-транспорта. Есть начиная с " + xraycore.SuperliteSince +
-			"; роутеру, которому не подойдёт, не поставится."
+			"и NaiveProxy: без WebSocket, gRPC, AmneziaWG и TUN-транспорта. Есть начиная с " + xraycore.SuperliteSince +
+			"; роутеру, которому не подойдёт, не поставится. "
+		if olderAgent(agent, superliteWGAgent) {
+			s += "WG-транспорт на нём работает с keenetic-xray " + superliteWGAgent + ", а на роутере " + agent + ": сначала обновите программу."
+		} else {
+			s += "WG-транспорт на нём работает."
+		}
 	}
 	return s
 }

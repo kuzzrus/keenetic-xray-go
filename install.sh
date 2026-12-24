@@ -46,8 +46,8 @@
 #   --superlite            run the superlite build: less than half of the full
 #                          one, but it only does VLESS over TCP and XHTTP (plain,
 #                          TLS, REALITY) and NaiveProxy -- no WebSocket, gRPC,
-#                          AmneziaWG, WG or TUN transport. A router whose links
-#                          need more gets the lite build instead.
+#                          AmneziaWG or TUN transport. A router whose links need
+#                          more gets the lite build instead.
 #   (default: try vendored, fall back to Entware; Proxy0 on for a Keenetic.
 #    The setup wizard asks about the core unless one of these flags did.)
 set -eu

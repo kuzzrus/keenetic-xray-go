@@ -5,10 +5,11 @@ name: Xray-core lite check
 # superlite, cut down by cmd/xray-slim -- and holds each of them against our own
 # config generator. Every config it can emit has to pass `xray run -test` and to
 # move traffic both ways through a server of the matching kind; what a flavor
-# has no code for, it has to refuse. AmneziaWG is checked against the reference
-# implementation (packaging/xray-core/awgloop), on 64 and on 32 bits: upstream's
-# wireguard outbound crashes on 32-bit platforms (v26.11.9 and v26.12.22 both),
-# which is what a mipsle router is, unless our patch repairs it.
+# has no code for, it has to refuse. AmneziaWG and the in-router WireGuard
+# transport are checked against the reference implementation
+# (packaging/xray-core/awgloop), on 64 and on 32 bits: upstream's wireguard
+# outbound crashes on 32-bit platforms (v26.11.9 and v26.12.22 both), which is
+# what a mipsle router is, unless our patch repairs it.
 #
 # Runs on the pull requests that touch the pin, the plans, the patches, the
 # build script or the generator, so a plan that no longer fits the pinned tag, or
@@ -175,7 +176,8 @@ jobs:
           set -eu
           line="$("$RUNNER_TEMP/bin/xray-$FLAVOR-amd64" version | head -n1)"
           echo "$line"
-          echo "$line" | grep -Eq "\) $FLAVOR-[0-9a-f]{7} \("
+          marker="$(sh packaging/xray-core/build-lite.sh marker "$FLAVOR" xray-core)"
+          echo "$line" | grep -Fq ") $marker ("
 
       - name: Every config we generate passes `xray run -test`, or is refused
         env:
@@ -190,13 +192,15 @@ jobs:
           KEENETIC_XRAY_SERVER_BIN: ${{ runner.temp }}/bin/xray-full-amd64
         run: go test -count=1 -v -run TestGeneratedConfigsCarryTraffic ./internal/config
 
-      - name: AmneziaWG against the reference implementation, 64 and 32 bits
-        if: ${{ matrix.flavor == 'lite' }} # superlite has none
+      - name: AmneziaWG and WireGuard against the reference implementation, 64 and 32 bits
+        env:
+          # superlite has the inbound only
+          ONLY: ${{ matrix.flavor == 'superlite' && 'WireGuard transport' || '' }}
         run: |
           set -eu
           for arch in amd64 386; do
             echo "== $arch"
-            "$RUNNER_TEMP/bin/awgloop" -xray "$RUNNER_TEMP/bin/xray-lite-$arch"
+            "$RUNNER_TEMP/bin/awgloop" -xray "$RUNNER_TEMP/bin/xray-$FLAVOR-$arch" -only "$ONLY"
           done
 
       - name: Sizes

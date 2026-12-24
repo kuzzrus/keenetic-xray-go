@@ -385,6 +385,37 @@ var s = []int{1, 2}
 	mustLack(t, out, `"gone"`, `"also"`)
 }
 
+const elemSrc = `package p
+
+var in = map[string]func() any{
+	"a": func() any { return &A{Client: false} },
+	"b": func() any { return &B{} },
+}
+
+var out = map[string]func() any{
+	"a": func() any { return &A{Client: true} },
+	"b": creator(func() any {
+		return newB(Client)
+	}),
+}
+`
+
+func TestPrune_ElemTakesOneOfTwoTablesWithTheSameKey(t *testing.T) {
+	out, un := prune(t, elemSrc, pruneOps{Elem: []string{"A{Client: true}"}})
+	if len(un) != 0 {
+		t.Fatalf("unmatched: %v", un)
+	}
+	mustLack(t, out, "Client: true")
+	mustHave(t, out, `"a": func() any { return &A{Client: false} }`, `"b": func() any { return &B{} }`, "return newB(Client)")
+}
+
+func TestPrune_ElemMatchesTheFirstLineOnly(t *testing.T) {
+	_, un := prune(t, elemSrc, pruneOps{Elem: []string{"newB("}})
+	if want := []string{`elem "newB("`}; !reflect.DeepEqual(un, want) {
+		t.Errorf("unmatched = %q, want %q", un, want)
+	}
+}
+
 func TestPrune_Import(t *testing.T) {
 	src := `package p
 

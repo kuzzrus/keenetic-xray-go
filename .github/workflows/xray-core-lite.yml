@@ -6,8 +6,8 @@ name: Xray-core lite build
 #   lite       everything keenetic-xray uses, about two fifths smaller (the plan
 #              and the reasons are in cmd/xray-slim/lite.go)
 #   superlite  VLESS over TCP and XHTTP only, less than half the size: no
-#              AmneziaWG, no WireGuard or TUN transport, no gRPC, WebSocket or
-#              XHTTP/3 (cmd/xray-slim/superlite.go)
+#              AmneziaWG, no TUN transport, no gRPC, WebSocket or XHTTP/3
+#              (cmd/xray-slim/superlite.go)
 # Per flavor and arch it produces:
 #   xray-<tag>-linux-<goarch>          UPX-packed, runs directly
 #   xray-<tag>-linux-<goarch>.xz       plain xz of the unpacked binary (fallback if UPX won't exec on a given router)
@@ -26,6 +26,11 @@ on:
       xray_version:
         description: "XTLS/Xray-core tag to build (e.g. v26.12.22). Only AmneziaWG-confirmed tags (AWG_CONFIRMED_TAGS in xray-core.yml) are accepted: a lite core always carries the patch."
         required: true
+      publish:
+        description: "Which release to create or update. Both flavors are built and checked either way; one alone is for a change that does not concern the other."
+        type: choice
+        options: [both, lite, superlite]
+        default: both
 
 permissions:
   contents: write
@@ -137,6 +142,7 @@ jobs:
 
           sha256sum "$base" "${base}.xz" > "${base}.sha256"
 
+          marker="$(sh "$GITHUB_WORKSPACE/packaging/xray-core/build-lite.sh" marker "$FLAVOR" "$GITHUB_WORKSPACE/xray-core")"
           go_ver="$(cd "$GITHUB_WORKSPACE/xray-core" && awk '/^go /{print $2; exit}' go.mod)"
           commit="$(cd "$GITHUB_WORKSPACE/xray-core" && git rev-parse HEAD)"
           {
@@ -145,7 +151,7 @@ jobs:
             echo "commit:          ${commit}"
             echo "patches:         packaging/xray-core/amneziawg-${VER}.patch, then cmd/xray-slim -flavor ${FLAVOR} from keenetic-xray-go ${GITHUB_SHA}"
             echo "build:           GOOS=linux GOARCH=${GOARCH_OUT} GOMIPS=$([ "$GOARCH_OUT" = mipsle ] && echo softfloat) CGO_ENABLED=0 GOFLAGS=-trimpath, packaging/xray-core/build-lite.sh build"
-            echo "ldflags:         -s -w -buildid= -X github.com/xtls/xray-core/core.build=${FLAVOR}-$(echo "$commit" | cut -c1-7)"
+            echo "ldflags:         -s -w -buildid= -X github.com/xtls/xray-core/core.build=${marker}"
             echo "go:              go.mod declares ${go_ver}; built with $(go version | awk '{print $3}')"
             echo "pack:            $(upx --version | head -n1) -9 ${UPX_FLAGS}"
             echo "size unpacked:   ${size_unpacked}"
@@ -176,15 +182,18 @@ jobs:
           packed="$RUNNER_TEMP/xray-${VER}-linux-${GOARCH_OUT}"
           echo "== unpacked =="; "$Q" "$RUNNER_TEMP/xray" version
           echo "== packed ==";   "$Q" "$packed" version | tee "$RUNNER_TEMP/packed-version.txt"
-          grep -Eq "\) $FLAVOR-[0-9a-f]{7} \(" "$RUNNER_TEMP/packed-version.txt"
+          marker="$(sh packaging/xray-core/build-lite.sh marker "$FLAVOR" xray-core)"
+          grep -Fq ") $marker (" "$RUNNER_TEMP/packed-version.txt"
 
           export KEENETIC_XRAY_CORE_BIN="$packed" KEENETIC_XRAY_CORE_RUNNER="$Q" KEENETIC_XRAY_CORE_FLAVOR="$FLAVOR"
           go test -count=1 -v -run TestGeneratedConfigsPassCoreTest ./internal/config
           KEENETIC_XRAY_SERVER_BIN="$RUNNER_TEMP/bin/xray-full-amd64" KEENETIC_XRAY_TRAFFIC_KB=256 \
             go test -count=1 -v -run TestGeneratedConfigsCarryTraffic -timeout 30m ./internal/config
 
-      - name: AmneziaWG against the reference implementation, under QEMU
-        if: ${{ matrix.flavor == 'lite' }} # superlite has none
+      - name: AmneziaWG and WireGuard against the reference implementation, under QEMU
+        env:
+          # superlite has the inbound only
+          ONLY: ${{ matrix.flavor == 'superlite' && 'WireGuard transport' || '' }}
         run: |
           set -eu
           case "$GOARCH_OUT" in
@@ -193,7 +202,7 @@ jobs:
           esac
           printf '#!/bin/sh\nexec %s %s "$@"\n' "$Q" "$RUNNER_TEMP/xray-${VER}-linux-${GOARCH_OUT}" > "$RUNNER_TEMP/xray-emulated"
           chmod +x "$RUNNER_TEMP/xray-emulated"
-          "$RUNNER_TEMP/bin/awgloop" -xray "$RUNNER_TEMP/xray-emulated"
+          "$RUNNER_TEMP/bin/awgloop" -xray "$RUNNER_TEMP/xray-emulated" -only "$ONLY"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -221,10 +230,11 @@ jobs:
           merge-multiple: true
           path: superlite
 
-      - name: Create or update the two releases and upload
+      - name: Create or update the releases and upload
         env:
           GH_TOKEN: ${{ github.token }}
           VER: ${{ inputs.xray_version }}
+          WANTED: ${{ inputs.publish }}
         run: |
           set -eu
           ls -l lite superlite
@@ -233,6 +243,10 @@ jobs:
           done
 
           publish() { # <flavor> <release tag> <what it is> <how to get it>
+            case $WANTED in
+              both | "$1") ;;
+              *) echo "$1: not asked for, $2 stays as it is"; return ;;
+            esac
             tag="$2"
             title="Xray-core $VER $1 (vendored)"
             notes="$3 Built for keenetic-xray's router targets from the same upstream tag as the regular xray-core/$VER release. Opt-in: $4 Upstream: https://github.com/XTLS/Xray-core/releases/tag/$VER — MPL-2.0. See each asset's .provenance.txt."
@@ -248,5 +262,5 @@ jobs:
             "Lite build of Xray-core $VER, with the AmneziaWG patch, cut down by cmd/xray-slim to what keenetic-xray uses: about two fifths smaller on flash and in RAM, nothing missing that keenetic-xray can ask for." \
             "install.sh --lite, the bot's lite button, or keenetic-xray internal ensure-xray-core --flavor=lite."
           publish superlite "xray-core-superlite/$VER" \
-            "Superlite build of Xray-core $VER: VLESS over TCP and XHTTP, with TLS or REALITY, and nothing else -- less than half of the full core. NO AmneziaWG, no WireGuard or TUN transport, no gRPC, WebSocket or XHTTP over HTTP/3." \
+            "Superlite build of Xray-core $VER: VLESS over TCP and XHTTP, with TLS or REALITY, and the in-router WireGuard transport -- less than half of the full core. NO AmneziaWG, no TUN transport, no gRPC, WebSocket or XHTTP over HTTP/3." \
             "install.sh --superlite, the bot's superlite button, or keenetic-xray internal ensure-xray-core --flavor=superlite."

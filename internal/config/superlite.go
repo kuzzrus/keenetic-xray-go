@@ -6,11 +6,12 @@ import (
 )
 
 // What the superlite core lacks where its plain name is not enough for every
-// language (the bot words these itself): the two transports SuperliteBlocker
-// reports, and one of SuperliteLacks.
+// language (the bot words these itself): a transport SuperliteBlocker reports,
+// one that only the first build did not have (xraycore.FirstSuperlite), and one
+// of SuperliteLacks.
 const (
-	SuperliteNoWG  = "WireGuard transport"
 	SuperliteNoTun = "TUN transport"
+	SuperliteNoWG  = "WireGuard transport"
 	SuperliteNoECH = "ECH look-up in DNS"
 )
 
@@ -27,10 +28,7 @@ func (c *Config) SuperliteBlocker() (lacks, profile string) {
 			}
 		}
 	}
-	switch {
-	case c.WGTransport.Enabled:
-		return SuperliteNoWG, ""
-	case c.TunTransport.Enabled:
+	if c.TunTransport.Enabled {
 		return SuperliteNoTun, ""
 	}
 	return "", ""

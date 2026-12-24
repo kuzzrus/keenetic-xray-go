@@ -2186,7 +2186,7 @@ func TestCoreVersionLabel(t *testing.T) {
 	for _, tc := range []struct{ line, want string }{
 		{"Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.4 linux/mipsle)", "Xray 26.11.9"},
 		{"Xray 26.11.9 (Xray, Penetrates Everything.) lite-676eaf6 (go1.27.4 linux/mipsle)", "Xray 26.11.9 (облегчённое)"},
-		{"Xray 26.12.22 (Xray, Penetrates Everything.) superlite-676eaf6 (go1.27.5 linux/mipsle)", "Xray 26.12.22 (супер-лёгкое)"},
+		{"Xray 26.12.22 (Xray, Penetrates Everything.) superlite-676eaf6.2 (go1.27.5 linux/mipsle)", "Xray 26.12.22 (супер-лёгкое)"},
 		{"Xray 26.3.27", "Xray 26.3.27"},
 		{"", ""},
 	} {

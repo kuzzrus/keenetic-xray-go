@@ -6,14 +6,16 @@
 #       its protobuf, then cut the tree down with cmd/xray-slim and tidy imports
 #   build-lite.sh build <flavor> <xray-core-checkout> <goarch> <out-binary>
 #       build the prepared tree the way the regular core is built (CGO off,
-#       -trimpath, -s -w), marking the `xray version` banner "<flavor>-<commit>"
+#       -trimpath, -s -w), with the marker below in the `xray version` banner
+#   build-lite.sh marker <flavor> <xray-core-checkout>
+#       print that marker: "<flavor>-<commit>", with ".<revision>" for superlite
 #
 # <flavor> is "lite" (everything keenetic-xray uses) or "superlite" (VLESS over
 # TCP and XHTTP only); see cmd/xray-slim.
 #
-# Two commands so one prepared checkout can be built for several
-# architectures. Needs go, git, gofmt, goimports, protoc and protoc-gen-go on
-# PATH. Used by .github/workflows/xray-core-lite.yml and
+# prepare and build are two commands so one prepared checkout can be built for
+# several architectures. Needs go, git, gofmt, goimports, protoc and
+# protoc-gen-go on PATH. Used by .github/workflows/xray-core-lite.yml and
 # xray-core-lite-check.yml; the same commands work locally.
 set -eu
 
@@ -23,7 +25,7 @@ die() {
 }
 
 usage() {
-	die "usage: $0 prepare lite|superlite <xray-core-checkout> <tag> | build lite|superlite <xray-core-checkout> <goarch> <out-binary>"
+	die "usage: $0 prepare lite|superlite <xray-core-checkout> <tag> | build lite|superlite <xray-core-checkout> <goarch> <out-binary> | marker lite|superlite <xray-core-checkout>"
 }
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -33,15 +35,20 @@ repo=$(CDPATH= cd -- "$here/../.." && pwd)
 # tells the flavors apart by these prefixes (a test keeps the two in sync).
 LITE_PREFIX="lite-"
 SUPERLITE_PREFIX="superlite-"
+# Goes up when superlite changes and the tag is published over, so that a router
+# can tell which build of it it has: see xraycore.FirstSuperlite, about the one
+# that had no number yet. 2: with the wireguard inbound.
+SUPERLITE_REVISION=2
 
 # google.golang.org/grpc uses golang.org/x/net/trace without it, and that uses
 # text/template (see check_no_templates).
 TAGS=grpcnotrace
 
-banner_prefix() {
+marker() { # <flavor> <xray-core-checkout>
+	commit=$(git -C "$2" rev-parse --short=7 HEAD) || exit 1
 	case $1 in
-	lite) echo "$LITE_PREFIX" ;;
-	superlite) echo "$SUPERLITE_PREFIX" ;;
+	lite) echo "$LITE_PREFIX$commit" ;;
+	superlite) echo "$SUPERLITE_PREFIX$commit.$SUPERLITE_REVISION" ;;
 	*) usage ;;
 	esac
 }
@@ -87,7 +94,7 @@ check_no_templates() {
 }
 
 build() {
-	prefix=$(banner_prefix "$1")
+	mark=$(marker "$1" "$2")
 	xray=$(CDPATH= cd -- "$2" && pwd)
 	goarch=$3
 	out=$4
@@ -97,13 +104,12 @@ build() {
 	esac
 
 	cd "$xray"
-	rev=$(git rev-parse --short=7 HEAD)
 	mips=
 	if [ "$goarch" = mipsle ]; then
 		mips=softfloat
 	fi
 	CGO_ENABLED=0 GOOS=linux GOARCH=$goarch GOMIPS=$mips GOFLAGS=-trimpath \
-		go build -tags "$TAGS" -ldflags "-s -w -buildid= -X github.com/xtls/xray-core/core.build=${prefix}${rev}" -o "$out" ./main
+		go build -tags "$TAGS" -ldflags "-s -w -buildid= -X github.com/xtls/xray-core/core.build=${mark}" -o "$out" ./main
 	check_no_templates "$out"
 	ls -l "$out"
 }
@@ -111,12 +117,16 @@ build() {
 case ${1:-} in
 prepare)
 	[ $# -eq 4 ] || usage
-	banner_prefix "$2" >/dev/null
+	marker "$2" "$3" >/dev/null # refuses an unknown flavor before anything is touched
 	prepare "$2" "$3" "$4"
 	;;
 build)
 	[ $# -eq 5 ] || usage
 	build "$2" "$3" "$4" "$5"
+	;;
+marker)
+	[ $# -eq 3 ] || usage
+	marker "$2" "$3"
 	;;
 *)
 	usage

@@ -23,9 +23,11 @@ func TestCoreScreen_OffersWhatTheRouterCanTake(t *testing.T) {
 		not         []string
 	}{
 		{"never heard from", "", append([]string{"coreprev:r1", "coresuper:r1"}, always...), "✅ Стабильное " + xraycore.DefaultTag,
-			[]string{"Облегчённое", "Супер-лёгкое", xraycore.PreviousTag}, []string{"обновите программу"}},
+			[]string{"Облегчённое", "Супер-лёгкое", "WG-транспорт на нём работает.", xraycore.PreviousTag}, []string{"обновите программу"}},
 		{"the first that knows", coreChoiceAgent, append([]string{"coreprev:r1", "coresuper:r1"}, always...), "✅ Стабильное " + xraycore.DefaultTag,
-			[]string{"Облегчённое", "Супер-лёгкое", xraycore.PreviousTag}, []string{"обновите программу"}},
+			[]string{"Облегчённое", "Супер-лёгкое", "WG-транспорт на нём работает с keenetic-xray " + superliteWGAgent, xraycore.PreviousTag}, nil},
+		{"the first with the WireGuard transport on superlite", superliteWGAgent, append([]string{"coreprev:r1", "coresuper:r1"}, always...), "✅ Стабильное " + xraycore.DefaultTag,
+			[]string{"WG-транспорт на нём работает."}, []string{"обновите программу"}},
 		{"an older one", "v0.32.126", always, "✅ Стабильное",
 			[]string{"Облегчённое", "v0.32.126", "обновите программу"}, []string{"🎈", xraycore.PreviousTag}},
 	} {

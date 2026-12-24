@@ -191,7 +191,7 @@ func TestCmdEnsureXrayCore_AnUnpinnedSuperliteGivesWayToo(t *testing.T) {
 	for _, args := range [][]string{nil, {"--flavor=auto"}} {
 		lite := fakeCore(strings.TrimPrefix(xraycore.DefaultTag, "v"), "lite-676eaf6", true)
 		bin, load := coreChoiceEnv(t, withActive("ws"), fakeRelease(t, xraycore.DefaultTag, lite))
-		installedCore(t, strings.TrimPrefix(xraycore.DefaultTag, "v"), "superlite-676eaf6")
+		installedCore(t, strings.TrimPrefix(xraycore.DefaultTag, "v"), "superlite-676eaf6.2")
 		if err := run(append([]string{"internal", "ensure-xray-core"}, args...)); err != nil {
 			t.Fatal(err)
 		}
@@ -253,7 +253,7 @@ func superliteRouter(t *testing.T) (load func() *config.Config) {
 	ws.UUID, ws.Network, ws.Remark = "b", "ws", "веб"
 	cfg.Profiles = append(cfg.Profiles, ws)
 	load = wizardEnv(t, cfg, "")
-	installedCore(t, "26.12.22", "superlite-676eaf6")
+	installedCore(t, "26.12.22", "superlite-676eaf6.2")
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "ndmc"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
@@ -275,7 +275,6 @@ func TestSuperliteCore_RefusesWhatItCannotRun(t *testing.T) {
 		{"subscription set-primary", func() error { return run([]string{"subscription", "set-primary", "1"}) }, "WebSocket"},
 		{"subscription set-backup", func() error { return run([]string{"subscription", "set-backup", "1"}) }, "WebSocket"},
 		{"setup --from", func() error { return run([]string{"setup", "--yes", "--no-proxy0", "--from", wsVLESSURI}) }, "WebSocket"},
-		{"the WireGuard transport", func() error { return run([]string{"transport", "wg", "on"}) }, "WG-транспорта"},
 		{"the TUN transport", func() error { return run([]string{"transport", "tun", "on"}) }, "TUN-транспорта"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -304,6 +303,22 @@ func TestSuperliteCore_RefusesWhatItCannotRun(t *testing.T) {
 	})
 }
 
+// The WireGuard transport is missing in the first superlite build only, and the
+// way out of there is the build that took its place, not another flavor.
+func TestSuperliteCore_OnlyTheFirstBuildRefusesTheWireGuardTransport(t *testing.T) {
+	for build, refuses := range map[string]bool{"superlite-676eaf6": true, "superlite-676eaf6.2": false} {
+		load := superliteRouter(t)
+		installedCore(t, "26.12.22", build)
+		err := run([]string{"transport", "wg", "on"}) // where the core allows it, ndmc fails
+		if err == nil || strings.Contains(err.Error(), "--flavor=superlite") != refuses {
+			t.Errorf("%s: err = %v, want the core named as the reason: %v", build, err, refuses)
+		}
+		if load().WGTransport.Enabled {
+			t.Errorf("%s: the transport was switched on", build)
+		}
+	}
+}
+
 func TestSuperliteCore_TheEditorAndTheTransportMenuRefuseToo(t *testing.T) {
 	for _, item := range []string{"1", "2"} {
 		t.Run("slot "+item, func(t *testing.T) {
@@ -324,11 +339,12 @@ func TestSuperliteCore_TheEditorAndTheTransportMenuRefuseToo(t *testing.T) {
 
 	t.Run("transport", func(t *testing.T) {
 		load := superliteRouter(t)
+		installedCore(t, "26.12.22", "superlite-676eaf6") // the build that has neither
 		cfg := load()
 		out := captureStdout(t, func() {
 			promptTransport(bufio.NewReader(strings.NewReader("3\n5\n4\n")), cfg, setupOpts{})
 		})
-		for _, want := range []string{"нет WG-транспорта", "нет TUN-транспорта"} {
+		for _, want := range []string{"не было WG-транспорта", "нет TUN-транспорта"} {
 			if !strings.Contains(out, want) {
 				t.Errorf("the output lacks %q:\n%s", want, out)
 			}

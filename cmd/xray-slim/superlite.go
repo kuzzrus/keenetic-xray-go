@@ -10,8 +10,13 @@ package main
 // internal/config holds the matching list of what must be refused.
 //
 // What stays besides VLESS: the socks, http and dokodemo-door inbounds, the
-// socks outbound (a NaiveProxy profile is one, with the naive process behind
+// wireguard one (the router's own WireGuard interface, see internal/keenetic),
+// the socks outbound (a NaiveProxy profile is one, with the naive process behind
 // it) and freedom.
+//
+// A router that has the tag already does not fetch it again. For a change here to
+// reach it, raise SUPERLITE_REVISION in packaging/xray-core/build-lite.sh and have
+// internal/xraycore replace the builds before (FirstSuperlite is such a rule).
 
 // streamConfigStub wraps StreamConfig.Build of infra/conf.
 const streamConfigStub = `package conf
@@ -70,13 +75,12 @@ func ApplyECH(c *Config, config *tls.Config) error {
 
 var superliteCuts = []step{
 	{
-		Name: "wireguard",
-		Why:  "no AmneziaWG profiles and no in-router WireGuard transport",
+		Name: "wireguard outbound",
+		Why:  "no AmneziaWG profiles; the inbound is the in-router WireGuard transport and stays",
 		Prune: []filePrune{
-			{File: "core/creators.go", Ops: pruneOps{Key: creatorKeys("wireguard.DeviceConfig")}},
-			{File: "infra/conf/xray.go", Ops: pruneOps{Key: []string{`"wireguard"`}}},
+			{File: "core/creators.go", Ops: pruneOps{Elem: []string{"(*wireguard.Handler, error)"}}},
+			{File: "infra/conf/xray.go", Ops: pruneOps{Elem: []string{"WireGuardConfig{IsClient: true}"}}},
 		},
-		Remove: []string{"infra/conf/wireguard.go"},
 	},
 	{
 		Name: "tun",

@@ -183,6 +183,27 @@ func TestCmdEnsureXrayCore_ARefusedChoiceIsTakenBack(t *testing.T) {
 	}
 }
 
+// With no choice stored, a superlite core stays only for as long as it can serve.
+// Otherwise neither an update nor picking lite in the wizard, which shows it as
+// what the router is set to, would ever replace it.
+func TestCmdEnsureXrayCore_AnUnpinnedSuperliteGivesWayToo(t *testing.T) {
+	needsScripts(t)
+	for _, args := range [][]string{nil, {"--flavor=auto"}} {
+		lite := fakeCore(strings.TrimPrefix(xraycore.DefaultTag, "v"), "lite-676eaf6", true)
+		bin, load := coreChoiceEnv(t, withActive("ws"), fakeRelease(t, xraycore.DefaultTag, lite))
+		installedCore(t, strings.TrimPrefix(xraycore.DefaultTag, "v"), "superlite-676eaf6")
+		if err := run(append([]string{"internal", "ensure-xray-core"}, args...)); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(bin); string(got) != lite {
+			t.Errorf("%v: installed core = %q, want lite", args, got)
+		}
+		if got := load().XrayCoreFlavor; got != "" {
+			t.Errorf("%v: stored flavor = %q, want none", args, got)
+		}
+	}
+}
+
 // A core that does not take this router's config is installed all the same when
 // there is no better one, and whoever runs the command hears about it.
 func TestCmdEnsureXrayCore_SaysThatTheNewCoreRefusesTheConfig(t *testing.T) {

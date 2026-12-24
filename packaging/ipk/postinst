@@ -126,11 +126,15 @@ wizard)
         _limit="timeout 900"
         timeout --foreground 9 true 2>/dev/null && _limit="timeout --foreground 900"
     fi
+    # The wizard fetches the core it asks about. Cut short, it may not have got
+    # to that, and a core that was here before can be too old for this version.
     # shellcheck disable=SC2086 # both are "" or plain words, deliberately unquoted
-    $_limit /opt/sbin/keenetic-xray setup $_setup_args </dev/tty \
-        || echo "keenetic-xray: setup wizard failed, was cancelled, or timed out waiting for input -- run 'keenetic-xray setup' by hand"
-    # The wizard has fetched the core it asked about, unless it was cut short.
-    /opt/sbin/xray version >/dev/null 2>&1 || ensure_core
+    if ! $_limit /opt/sbin/keenetic-xray setup $_setup_args </dev/tty; then
+        echo "keenetic-xray: setup wizard failed, was cancelled, or timed out waiting for input -- run 'keenetic-xray setup' by hand"
+        ensure_core
+    elif ! /opt/sbin/xray version >/dev/null 2>&1; then
+        ensure_core
+    fi
     _action=restart
     ;;
 none)

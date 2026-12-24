@@ -159,15 +159,12 @@ func ensureXrayCore(args []string) (src string, err error) {
 	// Superlite does not exist for every tag and does not run every config. A
 	// stored preference is applied on every update, and would keep the router from
 	// ever getting another core if it did not give way.
-	fetch := flavor
-	if flavor == xraycore.FlavorSuperlite {
-		if why := botcontrol.SuperliteObstacle(cfg, tag); why != "" {
-			if strict {
-				return "", fmt.Errorf("--flavor=superlite: %s; подойдёт --flavor=lite", why)
-			}
-			fetch = xraycore.FlavorLite
-			fmt.Printf("выбрано супер-лёгкое ядро, но %s: беру облегчённое\n", why)
+	fetch, why := botcontrol.FlavorToFetch(cfg, xrayBinaryPath(), tag, flavor)
+	if why != "" {
+		if strict && flavor == xraycore.FlavorSuperlite {
+			return "", fmt.Errorf("--flavor=superlite: %s; подойдёт --flavor=lite", why)
 		}
+		fmt.Printf("супер-лёгкое ядро не подойдёт, %s: беру облегчённое\n", why)
 	}
 
 	prevTag, prevFlavor := cfg.XrayCoreTag, cfg.XrayCoreFlavor

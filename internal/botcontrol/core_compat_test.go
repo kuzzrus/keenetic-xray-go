@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -124,6 +126,30 @@ func TestUpdateCore_SuperliteThatCannotServeIsRefused(t *testing.T) {
 	}
 	if got.Flavor != xraycore.FlavorSuperlite || h.Config.XrayCoreFlavor != xraycore.FlavorSuperlite || h.Config.XrayCoreTag != "" {
 		t.Errorf("fetched %q, stored flavor %q and tag %q, want superlite of the default", got.Flavor, h.Config.XrayCoreFlavor, h.Config.XrayCoreTag)
+	}
+}
+
+// A superlite core that nobody pinned gives way too: "auto" on such a router
+// means whatever runs it.
+func TestUpdateCore_AnUnpinnedSuperliteGivesWayToLite(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a shell script for a core")
+	}
+	for _, tc := range []struct{ network, want string }{{"ws", xraycore.FlavorLite}, {"tcp", ""}} {
+		h, got, _ := updateCoreHandler(t, "vendored")
+		h.Config.Profiles = []config.Profile{{Remark: "дом", UUID: "a", Address: "x.example", Port: 443, Encryption: "none", Network: tc.network, Security: "none"}}
+		h.Config.PrimaryIndex = 0
+		core := "#!/bin/sh\necho 'Xray 26.12.22 (Xray, Penetrates Everything.) superlite-676eaf6 (go1.27.5 linux/arm64)'\n"
+		if err := os.WriteFile(h.XrayBinary, []byte(core), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		out, err := h.Handle(context.Background(), Command{Action: ActionUpdateCore, Args: []string{"auto"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Flavor != tc.want || strings.Contains(out, "Вместо супер-лёгкого") != (tc.want != "") {
+			t.Errorf("%s: fetched flavor %q, want %q; answer %q", tc.network, got.Flavor, tc.want, out)
+		}
 	}
 }
 

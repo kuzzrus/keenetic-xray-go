@@ -66,17 +66,27 @@ func coreRefusedMessage(e *xraycore.ConfigRefusedError) error {
 	return fmt.Errorf("ядро %s не принимает конфиг, который пишет эта версия keenetic-xray, поэтому я его не поставил — прежнее ядро на месте. Возможно, сначала нужно обновить программу на роутере. Ответ ядра: %w", e.Core, e.Err)
 }
 
-// coreFlavor is the build of tag ("" = the default) to fetch for a router that
-// prefers flavor: that one, or lite where superlite cannot serve -- note then
-// says why, as a line to end the answer with. Holding on to superlite there
-// would leave the router without core updates: a build that does not exist
-// cannot be fetched, and one that refuses the config is not kept.
+// coreFlavor is FlavorToFetch for this router; note is the reason as a line to
+// end the answer with.
 func (h *RouterHandler) coreFlavor(tag, flavor string) (fetch, note string) {
-	if flavor != xraycore.FlavorSuperlite {
-		return flavor, ""
+	fetch, why := FlavorToFetch(h.Config, h.XrayBinary, tag, flavor)
+	if why != "" {
+		note = "\n⚠️ Вместо супер-лёгкого ядра — облегчённое: " + why
 	}
-	if why := SuperliteObstacle(h.Config, tag); why != "" {
-		return xraycore.FlavorLite, "\n⚠️ Вместо супер-лёгкого ядра — облегчённое: " + why
+	return fetch, note
+}
+
+// FlavorToFetch is the build of tag ("" = the default) for a router that prefers
+// flavor and has the core at bin: that one, or lite where superlite cannot
+// serve, and then why. Holding on to superlite there would leave the router
+// without core updates: a build that does not exist cannot be fetched, and one
+// that refuses the config is not kept. No preference means that a small core
+// stays small (xraycore.Ensure), so there it is the installed one that counts.
+func FlavorToFetch(cfg *config.Config, bin, tag, flavor string) (fetch, why string) {
+	if flavor == xraycore.FlavorSuperlite || (flavor == "" && isSuperlite(bin)) {
+		if why := SuperliteObstacle(cfg, tag); why != "" {
+			return xraycore.FlavorLite, why
+		}
 	}
 	return flavor, ""
 }

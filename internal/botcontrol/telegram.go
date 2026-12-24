@@ -814,7 +814,7 @@ const helpText = `/menu — меню с кнопками (проще всего)
 /proxy0 <router> tun on|off|show — TUN-транспорт (экспериментальный): интерфейс OpkgTun на роутере, к которому xray подключается tun-инбаундом
 /restart <router> — перезапустить демон
 /ensure_core <router> — доустановить ядро xray, если его нет
-/update_core <router> [vX.Y.Z|stable] [lite|full|auto] — обновить/переключить ядро xray (перезапустит xray); lite — облегчённая сборка для роутеров с малой флеш-памятью
+/update_core <router> [vX.Y.Z|stable] [full|lite|superlite|auto] — обновить/переключить ядро xray (перезапустит xray); lite — облегчённая сборка для роутеров, где мало памяти, superlite — ещё меньше, но только VLESS TCP/XHTTP и Naive
 /update <router> — обновить агент (переустановить .ipk)
 /failover <router> show — текущие пороги health-check
 /failover <router> set <ключ> <значение> — подстроить их (перезапустит демон)
@@ -881,7 +881,7 @@ func (b *TelegramBot) dispatch(ctx context.Context, text string) string {
 		return b.runRouterCommand(ctx, args, ActionEnsureCore, nil)
 	case "/update_core":
 		if len(args) < 1 {
-			return "формат: /update_core <роутер> [vX.Y.Z|stable] [lite|full|auto]"
+			return "формат: /update_core <роутер> [vX.Y.Z|stable] [full|lite|superlite|auto]"
 		}
 		if why := b.agentTooOldForCore(args[0], args[1:]); why != "" {
 			return args[0] + ": " + why

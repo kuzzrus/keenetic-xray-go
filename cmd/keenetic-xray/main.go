@@ -148,6 +148,7 @@ commands:
 }
 
 func cmdDaemon(args []string) (err error) {
+	dropInstallEnv()
 	// The daemon keeps its own rolling log (and xray-core's stderr) so
 	// `keenetic-xray logs` / the bot's 📜 Логи can show recent activity
 	// without SSH. Best-effort: a directory it can't create just means

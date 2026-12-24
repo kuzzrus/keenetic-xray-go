@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/botcontrol"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/keenetic"
 	"github.com/kuzzrus/keenetic-xray-go/internal/xrayctl"
@@ -127,6 +128,9 @@ func tunTransportOn(cfg *config.Config) error {
 func tunTransportApply(cfg *config.Config) error {
 	if !keenetic.Available() {
 		return fmt.Errorf("ndmc не найден — TUN-транспорт работает только на роутере Keenetic")
+	}
+	if err := botcontrol.SuperliteRefuses(xrayBinaryPath(), config.SuperliteNoTun); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()

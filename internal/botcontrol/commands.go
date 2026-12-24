@@ -454,7 +454,7 @@ func (h *RouterHandler) status(ctx context.Context) string {
 	fmt.Fprintf(&b, "variant: %s\n", h.Config.Variant)
 	if h.XrayBinary != "" {
 		if v, err := xraycore.CachedVersion(h.XrayBinary); err == nil {
-			fmt.Fprintf(&b, "xray-core: %s\n", coreVersionLabel(v))
+			fmt.Fprintf(&b, "xray-core: %s\n", CoreVersionLabel(v))
 		}
 	}
 
@@ -668,6 +668,9 @@ func (h *RouterHandler) doctor(ctx context.Context) string {
 			check(false, "xray-core запускается: "+err.Error())
 		} else {
 			check(true, v)
+		}
+		if why := SuperliteTrouble(h.Config, h.XrayBinary); why != "" {
+			check(false, why)
 		}
 	}
 
@@ -1135,6 +1138,9 @@ func (h *RouterHandler) wgTransportOn(ctx context.Context) (string, error) {
 	if !keenetic.Available() {
 		return "", fmt.Errorf("ndmc не найден — работает только на роутере Keenetic")
 	}
+	if err := SuperliteRefuses(h.XrayBinary, config.SuperliteNoWG); err != nil {
+		return "", err
+	}
 	if _, err := h.Config.WGTransport.EnsureKeys(); err != nil {
 		return "", err
 	}
@@ -1227,6 +1233,9 @@ func (h *RouterHandler) tunTransportOn(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("ndmc не найден — работает только на роутере Keenetic")
 	}
 	if h.XrayBinary != "" {
+		if err := SuperliteRefuses(h.XrayBinary, config.SuperliteNoTun); err != nil {
+			return "", err
+		}
 		if err := xrayctl.CheckTunSupport(ctx, h.XrayBinary, h.Config.TunTransport.TunMTU()); err != nil {
 			return "", fmt.Errorf("установленный xray-core не принимает tun-inbound (нужна свежая сборка, v26.x): %w", err)
 		}
@@ -1738,10 +1747,11 @@ func (h *RouterHandler) xrayCoreTag() string {
 	return xraycore.DefaultTag
 }
 
-// coreVersionLabel shortens an `xray version` line for the status report --
+// CoreVersionLabel shortens an `xray version` line for the status report and
+// the setup wizard --
 // "Xray 26.3.27 (Xray, ...) 676eaf6 (go1.27 linux/arm64)" -> "Xray 26.3.27" --
 // and says so when the running core is one of the small builds.
-func coreVersionLabel(line string) string {
+func CoreVersionLabel(line string) string {
 	flavor := xraycore.FlavorOf(line)
 	if i := strings.Index(line, " ("); i > 0 {
 		line = line[:i]
@@ -1770,9 +1780,10 @@ func flavorLabel(flavor string) string {
 // arguments, in any order: nothing (or "") reinstalls the currently pinned
 // tag; "stable" clears the pin back to xraycore.DefaultTag; a "vN.N.N" tag
 // switches this router onto it (persisted in config.XrayCoreTag so a later
-// self_update keeps it); "lite" / "full" pick the flavor of the build and
-// "auto" drops the preference (config.XrayCoreFlavor, persisted the same
-// way). Flavor words alone only switch what is not already there -- pressing
+// self_update keeps it); "lite" / "superlite" / "full" pick the flavor of the
+// build and "auto" drops the preference (config.XrayCoreFlavor, persisted the
+// same way). A superlite that cannot run this router is refused when asked for.
+// Flavor words alone only switch what is not already there -- pressing
 // "lite" on a lite core downloads nothing -- while a tag, or no argument at
 // all, is an explicit reinstall. Vendored-only -- a missing asset errors rather
 // than silently substituting whatever xray-core the Entware feed has; and
@@ -1787,7 +1798,7 @@ func (h *RouterHandler) updateCore(ctx context.Context, args []string) (string, 
 	for _, raw := range args {
 		switch a := strings.TrimSpace(raw); a {
 		case "":
-		case xraycore.FlavorLite, xraycore.FlavorFull:
+		case xraycore.FlavorLite, xraycore.FlavorSuperlite, xraycore.FlavorFull:
 			wantFlavor, sawFlavor = a, true
 		case "auto":
 			wantFlavor, sawFlavor = "", true
@@ -1795,9 +1806,14 @@ func (h *RouterHandler) updateCore(ctx context.Context, args []string) (string, 
 			want, sawTag = "", true
 		default:
 			if !config.ValidXrayCoreTag(a) {
-				return "", fmt.Errorf("аргумент %q: нужен тег вида v26.9.8 или \"stable\", либо вариант ядра lite / full / auto", raw)
+				return "", fmt.Errorf("аргумент %q: нужен тег вида v26.9.8 или \"stable\", либо вариант ядра lite / superlite / full / auto", raw)
 			}
 			want, sawTag = a, true
+		}
+	}
+	if sawFlavor && wantFlavor == xraycore.FlavorSuperlite {
+		if why := SuperliteObstacle(h.Config, want); why != "" {
+			return "", fmt.Errorf("супер-лёгкое ядро сюда не подойдёт: %s. Подойдёт облегчённое", why)
 		}
 	}
 
@@ -1876,6 +1892,9 @@ func (h *RouterHandler) setSlotSource(ctx context.Context, primary bool, args []
 
 	prof, err := subscription.ResolveSource(ctx, src, selector)
 	if err != nil {
+		return "", err
+	}
+	if err := SuperliteRefuses(h.XrayBinary, prof.SuperliteLacks()); err != nil {
 		return "", err
 	}
 	idx := h.Config.UpsertProfile(prof)
@@ -1990,6 +2009,9 @@ func (h *RouterHandler) subRefresh(ctx context.Context) (string, error) {
 		return "", err
 	}
 	h.rebindXray(ctx) // profiles may have changed -- restart xray on them now
+	if why := SuperliteTrouble(h.Config, h.XrayBinary); why != "" {
+		fmt.Fprintf(&b, "⚠️ %s\n", why)
+	}
 
 	if b.Len() == 0 {
 		return "нечего обновлять", nil
@@ -2031,6 +2053,9 @@ func (h *RouterHandler) subSetRole(ctx context.Context, args []string, primary b
 	}
 	if idx < 0 || idx >= len(h.Config.Profiles) {
 		return "", fmt.Errorf("index %d out of range (%d profiles)", idx, len(h.Config.Profiles))
+	}
+	if err := SuperliteRefuses(h.XrayBinary, h.Config.Profiles[idx].SuperliteLacks()); err != nil {
+		return "", err
 	}
 
 	if primary {

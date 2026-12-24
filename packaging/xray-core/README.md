@@ -28,7 +28,8 @@ the default is already upstream's latest, and the bot also offers the
 newest mirrored tag live when one is newer than the default). A router
 runs such a tag, or an older one, only if asked:
 
-- at install: `curl … | sh -s -- --xray-core-tag=vX.Y.Z`
+- at install: `curl … | sh -s -- --xray-core-tag=vX.Y.Z`, or in the setup
+  wizard, which offers the previous default
 - later, over SSH: `keenetic-xray internal ensure-xray-core --tag=vX.Y.Z`
 - from the bot: `🧩 Ядро xray` on the router card, or `/update_core
   <router> vX.Y.Z`
@@ -135,11 +136,11 @@ for it.
 
 Both are **opt-in**; the full core stays the default. A router takes one with
 `keenetic-xray internal ensure-xray-core --flavor=lite|superlite`,
-`install.sh --lite` or the bot's `🧩 Ядро xray` (`--flavor=auto|full` and
-`🧱 Полное` go back); the choice is stored as `config.xray_core_flavor` and
-survives self-updates. `xray version` of a small core prints
-`lite-<upstream commit>` or `superlite-<upstream commit>` where a full one
-prints the bare commit, which is how the agent tells them apart
+`install.sh --lite|--superlite`, the setup wizard or the bot's `🧩 Ядро xray`
+(`--flavor=auto|full` and `🧱 Полное` go back); the choice is stored as
+`config.xray_core_flavor` and survives self-updates. `xray version` of a small
+core prints `lite-<upstream commit>` or `superlite-<upstream commit>` where a
+full one prints the bare commit, which is how the agent tells them apart
 (`xraycore.FlavorOf`).
 
 ### Building them

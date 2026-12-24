@@ -19,24 +19,43 @@ const (
 	flatConfigAgent = "v0.32.123"
 )
 
-// agentTooOldForCore is what to tell the operator instead of sending the router
-// onto one of the tags in args, or "" when nothing is known to be wrong with
-// it. An agent whose version is not a release tag (never heard from, a dev
-// build) is given the benefit of the doubt.
-func (b *TelegramBot) agentTooOldForCore(routerID string, args []string) string {
-	agent := ""
+// coreChoiceAgent is the first agent that knows the superlite flavor and has
+// v26.12.22 for its default core. For an older one the previous default,
+// v26.11.9, still is "stable", so a router cannot be kept on it from here.
+const coreChoiceAgent = "v0.32.127"
+
+// agentVersion is the version the router reported last, "" when that is not
+// known or not a release (never heard from, a dev build).
+func (b *TelegramBot) agentVersion(routerID string) string {
 	for _, r := range b.Store.Routers() {
 		if r.ID == routerID {
-			agent = agentVersionFromStatus(r.LastStatus)
+			if v := agentVersionFromStatus(r.LastStatus); updatecheck.IsVersion(v) {
+				return v
+			}
 		}
 	}
-	if !updatecheck.IsVersion(agent) || updatecheck.CompareVersions(agent, flatConfigAgent) >= 0 {
-		return ""
-	}
-	for _, tag := range args {
-		if updatecheck.IsVersion(tag) && updatecheck.CompareVersions(tag, flatOnlyCore) >= 0 {
+	return ""
+}
+
+// olderAgent reports whether agent is known to be older than version. One that
+// is not known is given the benefit of the doubt.
+func olderAgent(agent, version string) bool {
+	return agent != "" && updatecheck.CompareVersions(agent, version) < 0
+}
+
+// agentTooOldForCore is what to tell the operator instead of sending the router
+// the update_core command with args, or "" when nothing is known to be wrong
+// with it.
+func (b *TelegramBot) agentTooOldForCore(routerID string, args []string) string {
+	agent := b.agentVersion(routerID)
+	for _, a := range args {
+		switch {
+		case a == xraycore.FlavorSuperlite && olderAgent(agent, coreChoiceAgent):
+			return fmt.Sprintf("супер-лёгкое ядро знает только keenetic-xray %s и новее, а на роутере %s. Сначала обновите программу на роутере, потом ядро.",
+				coreChoiceAgent, agent)
+		case updatecheck.IsVersion(a) && updatecheck.CompareVersions(a, flatOnlyCore) >= 0 && olderAgent(agent, flatConfigAgent):
 			return fmt.Sprintf("ядру xray %s нужен keenetic-xray %s или новее, а на роутере %s: со старой программой туннель на этом ядре не поднимется. Сначала обновите программу на роутере, потом ядро.",
-				tag, flatConfigAgent, agent)
+				a, flatConfigAgent, agent)
 		}
 	}
 	return ""
@@ -56,28 +75,65 @@ func (h *RouterHandler) coreFlavor(tag, flavor string) (fetch, note string) {
 	if flavor != xraycore.FlavorSuperlite {
 		return flavor, ""
 	}
-	if why := h.superliteObstacle(tag); why != "" {
+	if why := SuperliteObstacle(h.Config, tag); why != "" {
 		return xraycore.FlavorLite, "\n⚠️ Вместо супер-лёгкого ядра — облегчённое: " + why
 	}
 	return flavor, ""
 }
 
-// superliteObstacle says why the superlite build of tag cannot serve this
-// router, or "" when it can.
-func (h *RouterHandler) superliteObstacle(tag string) string {
+// SuperliteObstacle says why the superlite build of tag ("" = the default)
+// cannot run cfg, or "" when it can. Like the rest of this file it is shared
+// with the CLI and the setup wizard, which say the same things.
+func SuperliteObstacle(cfg *config.Config, tag string) string {
 	if xraycore.NearestFlavor(tag, xraycore.FlavorSuperlite) != xraycore.FlavorSuperlite {
 		return fmt.Sprintf("супер-лёгкой сборки %s нет, они есть начиная с %s", tag, xraycore.SuperliteSince)
 	}
-	lacks, profile := h.Config.SuperliteBlocker()
+	lacks, profile := cfg.SuperliteBlocker()
 	switch lacks {
 	case "":
 		return ""
-	case config.SuperliteNoWG:
-		return "в супер-лёгком нет WG-транспорта, а здесь он включён"
-	case config.SuperliteNoTun:
-		return "в супер-лёгком нет TUN-транспорта, а здесь он включён"
-	case config.SuperliteNoECH:
-		lacks = "поиска ключа ECH в DNS"
+	case config.SuperliteNoWG, config.SuperliteNoTun:
+		return fmt.Sprintf("в супер-лёгком ядре нет %s, а здесь он включён", lacksName(lacks))
 	}
-	return fmt.Sprintf("в супер-лёгком нет %s, а это нужно активному профилю «%s»", lacks, profile)
+	return fmt.Sprintf("в супер-лёгком ядре нет %s, а это нужно активному профилю «%s»", lacksName(lacks), profile)
+}
+
+// SuperliteRefuses is the reason not to switch on something the superlite core
+// has no code for, when that is the core at bin. lacks names it the way
+// config.Profile.SuperliteLacks does; "" is nothing to object to.
+func SuperliteRefuses(bin, lacks string) error {
+	if lacks == "" || !isSuperlite(bin) {
+		return nil
+	}
+	return fmt.Errorf("на роутере супер-лёгкое ядро xray, а в нём нет %s. Сначала %s", lacksName(lacks), leaveSuperlite)
+}
+
+// SuperliteTrouble says that the core at bin is superlite and cannot run cfg any
+// more, or "": a subscription refresh changes what a server needs without
+// asking anybody.
+func SuperliteTrouble(cfg *config.Config, bin string) string {
+	why := SuperliteObstacle(cfg, "")
+	if why == "" || !isSuperlite(bin) {
+		return ""
+	}
+	return why + ". Туннель на нём не поднимется, " + leaveSuperlite
+}
+
+const leaveSuperlite = "смените ядро на облегчённое: 🧩 Ядро xray → 🪶 Облегчённое в боте или keenetic-xray internal ensure-xray-core --flavor=lite"
+
+func isSuperlite(bin string) bool {
+	line, err := xraycore.CachedVersion(bin)
+	return err == nil && xraycore.FlavorOf(line) == xraycore.FlavorSuperlite
+}
+
+func lacksName(lacks string) string {
+	switch lacks {
+	case config.SuperliteNoWG:
+		return "WG-транспорта"
+	case config.SuperliteNoTun:
+		return "TUN-транспорта"
+	case config.SuperliteNoECH:
+		return "поиска ключа ECH в DNS"
+	}
+	return lacks
 }

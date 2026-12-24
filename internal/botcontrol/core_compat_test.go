@@ -18,17 +18,21 @@ func TestAgentTooOldForCore(t *testing.T) {
 	for i, c := range []struct {
 		name, status string
 		args         []string
-		blocked      bool
+		needs        string // the agent version the answer asks for, "" when there is none
 	}{
-		{"an agent that writes the nested form", "agent: v0.32.122 (abc1234)\nproxy0: up", []string{"v26.12.22"}, true},
-		{"any later core as well", "agent: v0.32.122 (abc1234)\n", []string{"v27.1.5"}, true},
-		{"the tag is found next to a flavor", "agent: v0.30.0 (abc1234)\n", []string{"lite", "v26.12.22"}, true},
-		{"the last core that still took it", "agent: v0.32.122 (abc1234)\n", []string{"v26.11.9"}, false},
-		{"the first agent that writes the flat form", "agent: v0.32.123 (abc1234)\n", []string{"v26.12.22"}, false},
-		{"its own stable core", "agent: v0.32.122 (abc1234)\n", []string{"stable"}, false},
-		{"a reinstall of the pin", "agent: v0.32.122 (abc1234)\n", nil, false},
-		{"a dev build", "agent: dev (none)\n", []string{"v26.12.22"}, false},
-		{"never heard from", "", []string{"v26.12.22"}, false},
+		{"an agent that writes the nested form", "agent: v0.32.122 (abc1234)\nproxy0: up", []string{"v26.12.22"}, flatConfigAgent},
+		{"any later core as well", "agent: v0.32.122 (abc1234)\n", []string{"v27.1.5"}, flatConfigAgent},
+		{"the tag is found next to a flavor", "agent: v0.30.0 (abc1234)\n", []string{"lite", "v26.12.22"}, flatConfigAgent},
+		{"the last core that still took it", "agent: v0.32.122 (abc1234)\n", []string{"v26.11.9"}, ""},
+		{"the first agent that writes the flat form", "agent: v0.32.123 (abc1234)\n", []string{"v26.12.22"}, ""},
+		{"its own stable core", "agent: v0.32.122 (abc1234)\n", []string{"stable"}, ""},
+		{"a reinstall of the pin", "agent: v0.32.122 (abc1234)\n", nil, ""},
+		{"a dev build", "agent: dev (none)\n", []string{"v26.12.22", "superlite"}, ""},
+		{"never heard from", "", []string{"v26.12.22", "superlite"}, ""},
+		{"an agent that does not know superlite", "agent: v0.32.126 (abc1234)\n", []string{"superlite"}, coreChoiceAgent},
+		{"with a tag it does know", "agent: v0.32.126 (abc1234)\n", []string{"v26.12.22", "superlite"}, coreChoiceAgent},
+		{"the other flavors are older", "agent: v0.32.126 (abc1234)\n", []string{"lite"}, ""},
+		{"the first agent that does", "agent: v0.32.127 (abc1234)\n", []string{"superlite"}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			id := fmt.Sprintf("r%d", i)
@@ -39,8 +43,8 @@ func TestAgentTooOldForCore(t *testing.T) {
 				}
 			}
 			why := bot.agentTooOldForCore(id, c.args)
-			if (why != "") != c.blocked {
-				t.Errorf("answer = %q, want blocked=%v", why, c.blocked)
+			if (why != "") != (c.needs != "") || !strings.Contains(why, c.needs) {
+				t.Errorf("answer = %q, want one that asks for %q", why, c.needs)
 			}
 		})
 	}
@@ -49,8 +53,8 @@ func TestAgentTooOldForCore(t *testing.T) {
 	}
 }
 
-// Both ways to send a core tag -- the button and /update_core -- have to stop
-// before anything is queued.
+// Every way to ask for a core -- a button, maybe of a screen drawn before the
+// router reported in, and /update_core -- has to stop before anything is queued.
 func TestTelegramBot_AnOldAgentIsNotSentOntoAFlatOnlyCore(t *testing.T) {
 	srv, fake := newFakeTelegram(t)
 	store := newBotStore(t)
@@ -67,12 +71,59 @@ func TestTelegramBot_AnOldAgentIsNotSentOntoAFlatOnlyCore(t *testing.T) {
 	if edit := fake.waitForEditContaining(t, 3*time.Second, "Сначала обновите программу"); !strings.Contains(edit, "v0.32.123") {
 		t.Errorf("the answer does not say which version is needed:\n%s", edit)
 	}
+	fake.pushCallback(1, fake.lastSent(t).MessageID, "coresuper:r1")
+	fake.waitForEditContaining(t, 3*time.Second, "супер-лёгкое ядро знает только keenetic-xray "+coreChoiceAgent)
 
-	if got := bot.dispatch(context.Background(), "/update_core r1 v26.12.22 lite"); !strings.Contains(got, "Сначала обновите программу") {
-		t.Errorf("/update_core answered %q", got)
+	for _, args := range []string{"v26.12.22 lite", "superlite"} {
+		if got := bot.dispatch(context.Background(), "/update_core r1 "+args); !strings.Contains(got, "Сначала обновите программу") {
+			t.Errorf("/update_core %s answered %q", args, got)
+		}
 	}
 	if cmd, _ := store.Dequeue("r1"); cmd != nil {
 		t.Errorf("queued %q %v anyway", cmd.Action, cmd.Args)
+	}
+}
+
+// Asked for by name, superlite is refused where it cannot serve, before anything
+// is downloaded or stored: "lite instead" would not be what was asked for.
+func TestUpdateCore_SuperliteThatCannotServeIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  func(*config.Config)
+		args []string
+		says string
+	}{
+		{"a profile it cannot carry", func(c *config.Config) {
+			c.Profiles = []config.Profile{{Remark: "дом", UUID: "a", Address: "x.example", Port: 443, Encryption: "none", Network: "grpc", Security: "tls", SNI: "x.example"}}
+			c.PrimaryIndex = 0
+		}, []string{"superlite"}, "«дом»"},
+		{"a pin from before it", func(c *config.Config) { c.XrayCoreTag = "v26.11.9" }, []string{"superlite"}, xraycore.SuperliteSince},
+		{"a tag from before it", func(*config.Config) {}, []string{"superlite", "v26.11.9"}, xraycore.SuperliteSince},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, got, _ := updateCoreHandler(t, "vendored")
+			tc.cfg(h.Config)
+			before := h.Config.XrayCoreTag
+			_, err := h.Handle(context.Background(), Command{Action: ActionUpdateCore, Args: tc.args})
+			if err == nil || !strings.Contains(err.Error(), tc.says) || !strings.Contains(err.Error(), "Подойдёт облегчённое") {
+				t.Errorf("err = %v, want one with %q and what to take instead", err, tc.says)
+			}
+			if got.Flavor != "" || got.Tag != "" {
+				t.Errorf("fetched %+v anyway", *got)
+			}
+			if h.Config.XrayCoreFlavor != "" || h.Config.XrayCoreTag != before {
+				t.Errorf("stored flavor %q, tag %q", h.Config.XrayCoreFlavor, h.Config.XrayCoreTag)
+			}
+		})
+	}
+
+	h, got, _ := updateCoreHandler(t, "vendored")
+	h.Config.XrayCoreTag = "v26.11.9"
+	if _, err := h.Handle(context.Background(), Command{Action: ActionUpdateCore, Args: []string{"stable", "superlite"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got.Flavor != xraycore.FlavorSuperlite || h.Config.XrayCoreFlavor != xraycore.FlavorSuperlite || h.Config.XrayCoreTag != "" {
+		t.Errorf("fetched %q, stored flavor %q and tag %q, want superlite of the default", got.Flavor, h.Config.XrayCoreFlavor, h.Config.XrayCoreTag)
 	}
 }
 

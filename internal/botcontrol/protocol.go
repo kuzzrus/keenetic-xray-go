@@ -50,8 +50,9 @@ const (
 	ActionEnsureCore    = "ensure_core"
 	// ActionUpdateCore: args, in any order: none or "" (reinstall the pinned
 	// tag), a "vN.N.N" tag to switch this router onto, "stable" to clear
-	// the pin, and the flavor words "lite" / "full" (the build of the tag to
-	// run) or "auto" (no preference). Unlike ensure_core it force-replaces a
+	// the pin, and the flavor words "lite" / "superlite" / "full" (the build of
+	// the tag to run; superlite only to agents from coreChoiceAgent on) or
+	// "auto" (no preference). Unlike ensure_core it force-replaces a
 	// working-but-older core and then rebinds xray onto the new binary; a
 	// flavor word on its own replaces the core only when the flavor differs.
 	ActionUpdateCore      = "update_core"

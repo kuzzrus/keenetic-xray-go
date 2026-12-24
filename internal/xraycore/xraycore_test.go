@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -249,6 +250,46 @@ func TestEnsure_ForceKeepsWorkingCoreWhenDownloadFails(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(dest); string(got) != "STILL-GOOD" {
 		t.Errorf("dest = %q, want the original binary untouched after a failed forced upgrade", got)
+	}
+}
+
+// A download that was killed leaves its file next to the core, up to 11 MB of
+// flash. The next install clears it away, but not one that is still running.
+func TestEnsure_ClearsAwayKilledDownloads(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "xray")
+	files := map[string]time.Duration{ // age
+		"xray.123456.tmp": staleDownload + time.Minute,
+		"xray.777.tmp":    time.Minute,
+		"xray.json":       staleDownload + time.Minute,
+	}
+	for name, age := range files {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte("half a core"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		when := time.Now().Add(-age)
+		if err := os.Chtimes(path, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base, _ := fakeRelease(t, DefaultTag, "PACKED-XRAY-BINARY")
+	if _, err := Ensure(context.Background(), Options{
+		Dest: dest, BaseURL: base, Force: true,
+		smoke: func(string) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range entries {
+		got = append(got, e.Name())
+	}
+	if want := []string{"xray", "xray.777.tmp", "xray.json"}; !slices.Equal(got, want) {
+		t.Errorf("left in the directory: %q, want %q", got, want)
 	}
 }
 

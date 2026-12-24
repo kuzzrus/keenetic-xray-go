@@ -13,11 +13,12 @@
 #  opkg update && opkg install curl if it's missing.)
 # On a fresh install, with no --sub=/--vless=, this drops straight into
 # the interactive setup wizard (primary link, backup link, SOCKS/HTTP
-# ports, Proxy0) -- it reads from /dev/tty rather than this script's own
-# stdin, so it works even piped through `curl | sh` like the command
-# above. Re-running this on an already-configured router (an update,
-# including the bot's own "🔁 Обновить агент" button) skips setup
-# entirely and keeps the existing config, --sub=/--vless= or not.
+# ports, xray core, Proxy0) -- it reads from /dev/tty rather than this
+# script's own stdin, so it works even piped through `curl | sh` like the
+# command above. Re-running this on an already-configured router (an
+# update, including the bot's own "🔁 Обновить агент" button) skips setup
+# and keeps the existing config -- unless given --sub=/--vless=, which
+# set the router up again from that link.
 #
 # One-shot -- pass a link and the install configures itself, no follow-up:
 #   ... | sh -s -- --sub="https://provider.example/sub/token"
@@ -32,16 +33,33 @@
 #                          features are identical either way.
 #   --xray-core=vendored   force this project's size-optimised xray-core build
 #   --xray-core=entware    force `opkg install xray-core` instead
-#   --xray-core-tag=vX.Y.Z opt this router onto a specific vendored core tag
-#                          (e.g. a vetted pre-release); persisted, so a later
-#                          self-update keeps it. "stable" clears it.
+#   --xray-core-tag=vX.Y.Z opt this router onto a specific vendored core tag:
+#                          v26.11.9, the previous default, for an old link
+#                          that the current core does not get along with, or a
+#                          pre-release. Persisted, so a later self-update keeps
+#                          it. "stable" clears it.
 #   --lite                 run the lite xray-core build: the same core cut down
 #                          to what keenetic-xray uses, about two fifths smaller
 #                          (flash and RAM) -- for a router with little of
 #                          either. Vendored-only; persisted. Same as
 #                          --xray-core-flavor=lite ("full" / "auto" also work).
-#   (default: try vendored, fall back to Entware; Proxy0 on for a Keenetic)
+#   --superlite            run the superlite build: less than half of the full
+#                          one, but it only does VLESS over TCP and XHTTP (plain,
+#                          TLS, REALITY) and NaiveProxy -- no WebSocket, gRPC,
+#                          AmneziaWG, WG or TUN transport. A router whose links
+#                          need more gets the lite build instead.
+#   (default: try vendored, fall back to Entware; Proxy0 on for a Keenetic.
+#    The setup wizard asks about the core unless one of these flags did.)
 set -eu
+
+# The daemon hands its environment down to the self-update that runs this script,
+# and one from before v0.32.127 still has what postinst started it with: the flags
+# below of the run that installed it, its --sub= included. They are not this run's.
+# The marker is how to tell: postinst sets it, a shell somebody types in has none.
+if [ -n "${KEENETIC_XRAY_POSTINST:-}" ]; then
+    unset KEENETIC_XRAY_POSTINST KEENETIC_XRAY_SETUP_FROM KEENETIC_XRAY_NO_PROXY0 \
+        KEENETIC_XRAY_VARIANT KEENETIC_XRAY_CORE KEENETIC_XRAY_CORE_TAG KEENETIC_XRAY_CORE_FLAVOR
+fi
 
 REPO="kuzzrus/keenetic-xray-go"
 # Suffixed with this shell's own PID ($$, POSIX-guaranteed, no mktemp
@@ -78,6 +96,7 @@ for arg in "$@"; do
         --xray-core-tag=*)   export KEENETIC_XRAY_CORE_TAG="${arg#--xray-core-tag=}" ;;
         --xray-core-flavor=*) export KEENETIC_XRAY_CORE_FLAVOR="${arg#--xray-core-flavor=}" ;;
         --lite)              export KEENETIC_XRAY_CORE_FLAVOR=lite ;;
+        --superlite)         export KEENETIC_XRAY_CORE_FLAVOR=superlite ;;
         --sub=* | --from=*)  export KEENETIC_XRAY_SETUP_FROM="${arg#*=}" ;;
         --vless=*)           export KEENETIC_XRAY_SETUP_FROM="${arg#--vless=}" ;;
         vless://* | http://* | https://*) export KEENETIC_XRAY_SETUP_FROM="$arg" ;;

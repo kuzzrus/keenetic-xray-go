@@ -69,18 +69,25 @@ ensure-xray-core`, which installs a size-optimised (UPX-packed) build
 from this repo's own `xray-core/<tag>` releases -- verified against its
 published sha256, smoke-tested with `xray version` and tried on the config
 this version writes before it's put in place -- and falls back to
-`opkg install xray-core` if that can't be fetched or won't run. The default tag is pinned in
+`opkg install xray-core` if that can't be fetched or won't run. On a first
+install it comes after the setup, not before: the link says what the core has
+to be able to do, and the wizard (`cmd/keenetic-xray/setup_core.go`) asks which
+one to take. The default tag is pinned in
 `packaging/xray-core/version` (== `xraycore.DefaultTag`); a router can be
-opted onto a different one (`--xray-core-tag=`, `ensure-xray-core
+opted onto a different one (the wizard, `--xray-core-tag=`, `ensure-xray-core
 --tag=`, or the bot's `update_core`), stored as `config.xray_core_tag`
 and applied with `Force` -- the temp-file smoke test means a bad fetch
-never replaces a working core. The build workflow is
+never replaces a working core. The one before the default stays on offer by
+name (`xraycore.PreviousTag`), for links the default does not get along with.
+The build workflow is
 `.github/workflows/xray-core.yml`. Two more builds of the same tag are opt-in
 (`config.xray_core_flavor`, `xraycore.Options.Flavor`): the upstream source plus
 our patch, cut down by `cmd/xray-slim`. **lite** keeps everything the config
 generator can emit and is about two fifths smaller; **superlite** runs VLESS over
 TCP and XHTTP only (`config.Profile.SuperliteLacks`) and is less than half the
-size. `.github/workflows/xray-core-lite.yml` publishes them to release series of
+size, so it is not given to a router whose config needs more, nor may such a
+router switch on what it lacks (`internal/botcontrol/core_compat.go`).
+`.github/workflows/xray-core-lite.yml` publishes them to release series of
 their own, `xray-core-lite/<tag>` and `xray-core-superlite/<tag>`; see
 `packaging/xray-core/README.md`.
 

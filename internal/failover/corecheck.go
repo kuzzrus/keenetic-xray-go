@@ -41,38 +41,56 @@ func productionConfig(cfg *config.Config, profile config.Profile, listen string,
 // profile no core would take (a mistyped REALITY key, say): the latter is not
 // the new core's fault, and must not pin the router to the old one.
 func CoreAccepts(ctx context.Context, cfg *config.Config, installed string) func(bin string) error {
-	check := func(bin string, data []byte) error {
-		c, cancel := context.WithTimeout(ctx, coreCheckTimeout)
-		defer cancel()
-		return validateCore(c, bin, data, nil)
-	}
 	return func(bin string) error {
-		var tun *config.TunInboundOptions
-		if cfg.TunTransport.Enabled {
-			tun = &config.TunInboundOptions{Name: xrayctl.TunProbeDevice, MTU: cfg.TunTransport.TunMTU()}
-		}
-		slots := []*config.Profile{cfg.Primary()}
-		if cfg.BackupIndex != cfg.PrimaryIndex {
-			slots = append(slots, cfg.Backup())
-		}
-		for _, p := range slots {
-			if p == nil {
-				continue
+		return eachActiveConfig(cfg, func(data []byte) error {
+			refused := checkCore(ctx, bin, data)
+			if refused == nil || checkCore(ctx, installed, data) != nil {
+				return nil
 			}
-			sidecar := 0
-			if p.Protocol == "naive" {
-				sidecar = naiveProdPort(cfg)
-			}
-			data, err := productionConfig(cfg, *p, "", tun, sidecar)
-			if err != nil {
-				continue // a profile we cannot render is not the core's doing
-			}
-			refused := check(bin, data)
-			if refused == nil || check(installed, data) != nil {
-				continue
-			}
-			return fmt.Errorf("profile %q: %w", p.Remark, refused)
-		}
-		return nil
+			return refused
+		})
 	}
+}
+
+// CoreLoads is what the core at bin says about the first active profile that it
+// refuses to run, or nil: for telling the operator about a tunnel that will not
+// start, whoever is to blame for it.
+func CoreLoads(ctx context.Context, cfg *config.Config, bin string) error {
+	return eachActiveConfig(cfg, func(data []byte) error { return checkCore(ctx, bin, data) })
+}
+
+func checkCore(ctx context.Context, bin string, data []byte) error {
+	c, cancel := context.WithTimeout(ctx, coreCheckTimeout)
+	defer cancel()
+	return validateCore(c, bin, data, nil)
+}
+
+// eachActiveConfig calls check with the production config of every active slot,
+// up to the first error, which it returns with the name of the profile.
+func eachActiveConfig(cfg *config.Config, check func(data []byte) error) error {
+	var tun *config.TunInboundOptions
+	if cfg.TunTransport.Enabled {
+		tun = &config.TunInboundOptions{Name: xrayctl.TunProbeDevice, MTU: cfg.TunTransport.TunMTU()}
+	}
+	slots := []*config.Profile{cfg.Primary()}
+	if cfg.BackupIndex != cfg.PrimaryIndex {
+		slots = append(slots, cfg.Backup())
+	}
+	for _, p := range slots {
+		if p == nil {
+			continue
+		}
+		sidecar := 0
+		if p.Protocol == "naive" {
+			sidecar = naiveProdPort(cfg)
+		}
+		data, err := productionConfig(cfg, *p, "", tun, sidecar)
+		if err != nil {
+			continue // a profile we cannot render is not the core's doing
+		}
+		if err := check(data); err != nil {
+			return fmt.Errorf("profile %q: %w", p.Remark, err)
+		}
+	}
+	return nil
 }

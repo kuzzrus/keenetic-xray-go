@@ -1,34 +1,60 @@
 package botcontrol
 
 import (
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/kuzzrus/keenetic-xray-go/internal/xraycore"
 )
 
-func TestCoreScreen_OffersTheFlavorChoice(t *testing.T) {
-	text := coreScreenText("r1", "")
-	for _, want := range []string{"Облегчённое", "флеш"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("the core screen text lacks %q:\n%s", want, text)
-		}
-	}
-
-	var lite, full, back bool
-	for _, row := range coreScreenKB("r1", "").InlineKeyboard {
-		for _, b := range row {
-			switch b.CallbackData {
-			case "corelite:r1":
-				lite = true
-			case "corefull:r1":
-				full = true
-			case "router:r1":
-				back = true
+// The screen offers what the program on the router can do: an older one has
+// neither the superlite build nor a way to stay on the previous version, and its
+// "stable" is not the version this bot would name.
+func TestCoreScreen_OffersWhatTheRouterCanTake(t *testing.T) {
+	always := []string{"corefull:r1", "corelite:r1", "corestable:r1", "coreup:r1", "router:r1"}
+	for _, tc := range []struct {
+		name, agent string
+		buttons     []string
+		stable      string
+		says        []string
+		not         []string
+	}{
+		{"never heard from", "", append([]string{"coreprev:r1", "coresuper:r1"}, always...), "✅ Стабильное " + xraycore.DefaultTag,
+			[]string{"Облегчённое", "Супер-лёгкое", xraycore.PreviousTag}, []string{"обновите программу"}},
+		{"the first that knows", coreChoiceAgent, append([]string{"coreprev:r1", "coresuper:r1"}, always...), "✅ Стабильное " + xraycore.DefaultTag,
+			[]string{"Облегчённое", "Супер-лёгкое", xraycore.PreviousTag}, []string{"обновите программу"}},
+		{"an older one", "v0.32.126", always, "✅ Стабильное",
+			[]string{"Облегчённое", "v0.32.126", "обновите программу"}, []string{"🎈", xraycore.PreviousTag}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := map[string]string{}
+			for _, row := range coreScreenKB("r1", "", tc.agent).InlineKeyboard {
+				for _, b := range row {
+					got[b.CallbackData] = b.Text
+				}
 			}
-		}
-	}
-	if !lite || !full || !back {
-		t.Errorf("keyboard: lite=%v full=%v back=%v, want all three", lite, full, back)
+			slices.Sort(tc.buttons)
+			if have := slices.Sorted(maps.Keys(got)); !slices.Equal(have, tc.buttons) {
+				t.Errorf("buttons = %q, want %q", have, tc.buttons)
+			}
+			if got["corestable:r1"] != tc.stable {
+				t.Errorf("the stable button says %q, want %q", got["corestable:r1"], tc.stable)
+			}
+			text := coreScreenText("r1", "", tc.agent)
+			for _, want := range tc.says {
+				if !strings.Contains(text, want) {
+					t.Errorf("the text lacks %q:\n%s", want, text)
+				}
+			}
+			for _, bad := range tc.not {
+				if strings.Contains(text, bad) {
+					t.Errorf("the text must not say %q:\n%s", bad, text)
+				}
+			}
+		})
 	}
 }
 
@@ -36,7 +62,7 @@ func TestCoreScreen_OffersTheFlavorChoice(t *testing.T) {
 // even for a long router name, or the button silently does nothing.
 func TestCoreScreen_CallbacksFitTelegramsLimit(t *testing.T) {
 	id := strings.Repeat("r", 40)
-	for _, row := range coreScreenKB(id, "v26.12.0").InlineKeyboard {
+	for _, row := range coreScreenKB(id, "v26.12.0", "").InlineKeyboard {
 		for _, b := range row {
 			if len(b.CallbackData) > 64 {
 				t.Errorf("callback %q is %d bytes, Telegram allows 64", b.CallbackData, len(b.CallbackData))
@@ -61,7 +87,9 @@ func TestTelegramBot_CoreScreen_FlavorButtonsEnqueueUpdateCore(t *testing.T) {
 
 	for _, tc := range []struct{ data, word string }{
 		{"corelite:r1", "lite"},
+		{"coresuper:r1", "superlite"},
 		{"corefull:r1", "full"},
+		{"coreprev:r1", xraycore.PreviousTag},
 	} {
 		fake.pushCallback(1, msgID, tc.data)
 		deadline := time.Now().Add(3 * time.Second)

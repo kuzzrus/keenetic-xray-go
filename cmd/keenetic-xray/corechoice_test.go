@@ -1,15 +1,19 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/xraycore"
@@ -92,8 +96,8 @@ func TestCmdEnsureXrayCore_SuperliteThatCannotServeIsRefusedAndNotSaved(t *testi
 		args []string
 		says []string
 	}{
-		{"a profile it cannot carry", withActive("ws"), nil, []string{"WebSocket", `"home"`}},
-		{"a transport it has no code for", tun, nil, []string{"TUN transport"}},
+		{"a profile it cannot carry", withActive("ws"), nil, []string{"WebSocket", "«home»"}},
+		{"a transport it has no code for", tun, nil, []string{"TUN-транспорта"}},
 		{"a tag from before it", withActive("tcp"), []string{"--tag=v26.11.9"}, []string{"v26.11.9", xraycore.SuperliteSince}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -115,24 +119,32 @@ func TestCmdEnsureXrayCore_SuperliteThatCannotServeIsRefusedAndNotSaved(t *testi
 }
 
 // A preference stored earlier must never leave the router without a core: where
-// superlite cannot serve, lite is fetched, and the preference stays for later.
+// superlite cannot serve, lite is fetched, and the preference stays for later. So
+// does one that install.sh was given before anybody knew the links.
 func TestCmdEnsureXrayCore_AStoredSuperliteGivesWayToLite(t *testing.T) {
 	needsScripts(t)
 	for _, tc := range []struct {
 		name, network, tag string
+		installer          bool
 	}{
-		{"no superlite build of the pinned tag", "tcp", "v26.11.9"},
-		{"a profile it cannot carry", "ws", xraycore.DefaultTag},
+		{"no superlite build of the pinned tag", "tcp", "v26.11.9", false},
+		{"a profile it cannot carry", "ws", xraycore.DefaultTag, false},
+		{"install.sh --superlite", "ws", xraycore.DefaultTag, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// installed only if lite was asked for: another flavor's banner is refused
 			lite := fakeCore(strings.TrimPrefix(tc.tag, "v"), "lite-676eaf6", true)
 			cfg := withActive(tc.network)
-			cfg.XrayCoreFlavor = xraycore.FlavorSuperlite
+			if !tc.installer {
+				cfg.XrayCoreFlavor = xraycore.FlavorSuperlite
+			}
 			if tc.tag != xraycore.DefaultTag {
 				cfg.XrayCoreTag = tc.tag
 			}
 			bin, load := coreChoiceEnv(t, cfg, fakeRelease(t, tc.tag, lite))
+			if tc.installer {
+				t.Setenv("KEENETIC_XRAY_CORE_FLAVOR", "superlite")
+			}
 			if err := run([]string{"internal", "ensure-xray-core"}); err != nil {
 				t.Fatal(err)
 			}
@@ -168,5 +180,168 @@ func TestCmdEnsureXrayCore_ARefusedChoiceIsTakenBack(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(bin); string(got) != installed {
 		t.Error("the working core was replaced")
+	}
+}
+
+// A core that does not take this router's config is installed all the same when
+// there is no better one, and whoever runs the command hears about it.
+func TestCmdEnsureXrayCore_SaysThatTheNewCoreRefusesTheConfig(t *testing.T) {
+	needsScripts(t)
+	for _, tc := range []struct {
+		name, tag string
+		accepts   bool
+		says      []string
+		not       []string
+	}{
+		{"it takes the config", xraycore.DefaultTag, true, nil, []string{"⚠️"}},
+		{"it does not", xraycore.DefaultTag, false, []string{"не принимает конфиг", "unknown config id", "--tag=" + xraycore.PreviousTag}, nil},
+		{"nor does the previous one", xraycore.PreviousTag, false, []string{"не принимает конфиг"}, []string{"--tag="}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core := fakeCore(strings.TrimPrefix(tc.tag, "v"), "676eaf6", tc.accepts)
+			bin, _ := coreChoiceEnv(t, withActive("tcp"), fakeRelease(t, tc.tag, core))
+			out := captureStdout(t, func() {
+				if err := run([]string{"internal", "ensure-xray-core", "--tag=" + tc.tag}); err != nil {
+					t.Errorf("a tunnel that will not start is not a failed install: %v", err)
+				}
+			})
+			if got, _ := os.ReadFile(bin); string(got) != core {
+				t.Errorf("installed core = %q\n%s", got, out)
+			}
+			for _, want := range tc.says {
+				if !strings.Contains(out, want) {
+					t.Errorf("the output lacks %q:\n%s", want, out)
+				}
+			}
+			for _, bad := range tc.not {
+				if strings.Contains(out, bad) {
+					t.Errorf("the output must not say %q:\n%s", bad, out)
+				}
+			}
+		})
+	}
+}
+
+// superliteRouter is a router with a superlite core in place, a TCP profile in
+// both slots and a WebSocket one next to it. Its ndmc refuses every command:
+// nothing here may get that far.
+func superliteRouter(t *testing.T) (load func() *config.Config) {
+	t.Helper()
+	cfg := withActive("tcp")
+	ws := cfg.Profiles[0]
+	ws.UUID, ws.Network, ws.Remark = "b", "ws", "веб"
+	cfg.Profiles = append(cfg.Profiles, ws)
+	load = wizardEnv(t, cfg, "")
+	installedCore(t, "26.12.22", "superlite-676eaf6")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ndmc"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return load
+}
+
+const wsVLESSURI = "vless://44444444-5555-6666-7777-888888888888@ws.example.com:443?type=ws&security=none&path=%2Fx#ws-node"
+
+// On a superlite core nothing may be switched on that it has no code for: the
+// answer says what is missing and which core to take first.
+func TestSuperliteCore_RefusesWhatItCannotRun(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		do    func() error
+		lacks string
+	}{
+		{"subscription set-primary", func() error { return run([]string{"subscription", "set-primary", "1"}) }, "WebSocket"},
+		{"subscription set-backup", func() error { return run([]string{"subscription", "set-backup", "1"}) }, "WebSocket"},
+		{"setup --from", func() error { return run([]string{"setup", "--yes", "--no-proxy0", "--from", wsVLESSURI}) }, "WebSocket"},
+		{"the WireGuard transport", func() error { return run([]string{"transport", "wg", "on"}) }, "WG-транспорта"},
+		{"the TUN transport", func() error { return run([]string{"transport", "tun", "on"}) }, "TUN-транспорта"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			load := superliteRouter(t)
+			before := load()
+			err := tc.do()
+			if err == nil || !strings.Contains(err.Error(), tc.lacks) || !strings.Contains(err.Error(), "--flavor=lite") {
+				t.Errorf("err = %v, want one that names %s and the way out", err, tc.lacks)
+			}
+			if after := load(); !reflect.DeepEqual(after, before) {
+				t.Errorf("the config was changed anyway:\n%+v\nwas\n%+v", after, before)
+			}
+		})
+	}
+
+	// The package's own setup runs before its core step, which then takes lite.
+	t.Run("setup --from in postinst", func(t *testing.T) {
+		load := superliteRouter(t)
+		t.Setenv("KEENETIC_XRAY_POSTINST", "1")
+		if err := run([]string{"setup", "--yes", "--no-proxy0", "--from", wsVLESSURI}); err != nil {
+			t.Fatal(err)
+		}
+		if got := load(); got.Primary() == nil || got.Primary().Remark != "ws-node" {
+			t.Errorf("primary = %+v, want the link installed", got.Primary())
+		}
+	})
+}
+
+func TestSuperliteCore_TheEditorAndTheTransportMenuRefuseToo(t *testing.T) {
+	for _, item := range []string{"1", "2"} {
+		t.Run("slot "+item, func(t *testing.T) {
+			load := superliteRouter(t)
+			out := captureStdout(t, func() {
+				if err := runSetup(strings.NewReader(item+"\n"+wsVLESSURI+"\n\n"), setupOpts{}); err != nil {
+					t.Error(err)
+				}
+			})
+			if !strings.Contains(out, "нет WebSocket") {
+				t.Errorf("the output does not say why:\n%s", out)
+			}
+			if got := load(); got.Primary().Remark != "home" || got.Backup().Remark != "home" || got.PrimarySource != nil || got.BackupSource != nil {
+				t.Errorf("the slot was changed anyway: %+v", got)
+			}
+		})
+	}
+
+	t.Run("transport", func(t *testing.T) {
+		load := superliteRouter(t)
+		cfg := load()
+		out := captureStdout(t, func() {
+			promptTransport(bufio.NewReader(strings.NewReader("3\n5\n4\n")), cfg, setupOpts{})
+		})
+		for _, want := range []string{"нет WG-транспорта", "нет TUN-транспорта"} {
+			if !strings.Contains(out, want) {
+				t.Errorf("the output lacks %q:\n%s", want, out)
+			}
+		}
+		if cfg.WGTransport.Enabled || cfg.TunTransport.Enabled {
+			t.Error("the transport was switched on")
+		}
+	})
+}
+
+// A refresh takes whatever the provider now has, so it can only say that the
+// core has to go -- by hand, on its own and in the doctor.
+func TestSuperliteCore_ARefreshSaysThatItNoLongerFits(t *testing.T) {
+	const trouble = "нет WebSocket, а это нужно активному профилю «веб»"
+	load := superliteRouter(t)
+	srv := newSubServer(t, strings.Replace(wsVLESSURI, "ws-node", "%D0%B2%D0%B5%D0%B1", 1)+"\n")
+	cfg := load()
+	cfg.Subscription = &config.Subscription{URL: srv.URL}
+	if err := cfg.Save(configPath()); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"subscription", "refresh"}, {"doctor"}} {
+		out := captureStdout(t, func() { _ = run(args) })
+		if !strings.Contains(out, trouble) || !strings.Contains(out, "--flavor=lite") {
+			t.Errorf("%v does not say it:\n%s", args, out)
+		}
+	}
+
+	r := &autoRefresher{logf: t.Logf, now: time.Now}
+	res, err := r.attempt(context.Background(), load())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(res.Notes, "\n"), trouble) {
+		t.Errorf("notes = %q, want the trouble among them", res.Notes)
 	}
 }

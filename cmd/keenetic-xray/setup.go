@@ -8,11 +8,11 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/botcontrol"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/install"
 	"github.com/kuzzrus/keenetic-xray-go/internal/keenetic"
@@ -186,6 +186,14 @@ func runSetupNonInteractive(cfg *config.Config, o setupOpts) error {
 	if err != nil {
 		return fmt.Errorf("--backup: %w", err)
 	}
+	// postinst goes on to fetch a core that can run these.
+	if os.Getenv("KEENETIC_XRAY_POSTINST") != "1" {
+		for _, i := range []int{primaryIdx, backupIdx} {
+			if err := botcontrol.SuperliteRefuses(xrayBinaryPath(), profiles[i].SuperliteLacks()); err != nil {
+				return err
+			}
+		}
+	}
 
 	cfg.PrimaryIndex = primaryIdx
 	cfg.BackupIndex = backupIdx
@@ -213,7 +221,7 @@ func runSetupNonInteractive(cfg *config.Config, o setupOpts) error {
 // like the bot's 🔗 Источники -- so a slot set up this way is never at
 // risk of a subscription refresh elsewhere silently discarding it (see
 // Config.PrimarySource/BackupSource, IndependentSlots). Then SOCKS/HTTP
-// port numbers, Proxy0, and a restart offer.
+// port numbers, the xray core, Proxy0, and a restart offer.
 func runSetupInteractive(reader *bufio.Reader, cfg *config.Config, o setupOpts) error {
 	fmt.Print("Мастер настройки keenetic-xray\n\n")
 
@@ -252,9 +260,9 @@ func runSetupInteractive(reader *bufio.Reader, cfg *config.Config, o setupOpts) 
 		return err
 	}
 
+	promptXrayCore(reader, cfg)
 	promptTransport(reader, cfg, o)
 	promptTelegramRoute(reader, cfg)
-	promptXrayCore(reader, o)
 
 	applyDaemonChange(reader, true)
 	printSetupSummary(reader, cfg, haveBackup)
@@ -312,31 +320,6 @@ func promptTelegramRoute(reader *bufio.Reader, cfg *config.Config) {
 	}
 	if err := routesApply(cfg, fmt.Sprintf("Telegram → %s (%s)", iface, strings.Join(names, ", "))); err != nil {
 		fmt.Println(" ", err)
-	}
-}
-
-// promptXrayCore offers to switch the just-installed stable core to the
-// vetted pre-release build. Skipped when there's no distinct pre-release
-// tag, or in non-interactive mode. Delegates to `internal
-// ensure-xray-core --tag`, which persists the choice in config.
-func promptXrayCore(reader *bufio.Reader, o setupOpts) {
-	if o.Yes || xraycore.PrereleaseTag == "" || xraycore.PrereleaseTag == xraycore.DefaultTag {
-		return
-	}
-	fmt.Println("\nЯдро xray:")
-	fmt.Printf("  1) стабильное  %s  (по умолчанию, уже стоит)\n", xraycore.DefaultTag)
-	fmt.Printf("  2) пререлизное %s  (новее, opt-in)\n", xraycore.PrereleaseTag)
-	fmt.Print("> ")
-	line, _ := reader.ReadString('\n')
-	if strings.TrimSpace(line) != "2" {
-		return
-	}
-	fmt.Println("ставлю пререлизное ядро…")
-	cmd := exec.Command(os.Args[0], "internal", "ensure-xray-core", "--tag="+xraycore.PrereleaseTag)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	if err := cmd.Run(); err != nil {
-		fmt.Println("не удалось поставить пререлизное ядро:", err)
-		fmt.Println("позже:  keenetic-xray internal ensure-xray-core --tag=" + xraycore.PrereleaseTag)
 	}
 }
 
@@ -559,9 +542,20 @@ func promptTransport(reader *bufio.Reader, cfg *config.Config, o setupOpts) {
 	fmt.Println("  5) TUN-транспорт (экспериментальный) — LAN → OpkgTunN → xray; пропадает сам, когда xray остановлен;")
 	fmt.Println("     скорость зависит от ядра xray: с v26.10.21 и новее (свой TCP/IP-стек вместо gVisor; это и ядро по умолчанию) на 2-ядерном роутере 250+ Мбит/с;")
 	fmt.Println("     на старых (v26.9.30 и раньше, если закреплены вручную) ~55–80 против ~170 у Proxy0 — там большие закачки лучше оставить Proxy0")
-	fmt.Print("> ")
-	line, _ := reader.ReadString('\n')
-	switch strings.TrimSpace(line) {
+	needs := map[string]string{"3": config.SuperliteNoWG, "5": config.SuperliteNoTun}
+	var choice string
+	for {
+		fmt.Print("> ")
+		line, _ := reader.ReadString('\n')
+		choice = strings.TrimSpace(line)
+		err := botcontrol.SuperliteRefuses(xrayBinaryPath(), needs[choice])
+		if err == nil {
+			break
+		}
+		fmt.Println(" ", err)
+		fmt.Println("  Или выбери другой пункт.")
+	}
+	switch choice {
 	case "2":
 		cfg.Proxy0.Protocol = "http"
 		_ = cfg.Save(configPath())
@@ -611,11 +605,8 @@ func printSetupSummary(reader *bufio.Reader, cfg *config.Config, haveBackup bool
 	if l := presets.BoundList(cfg, "telegram"); l != nil {
 		fmt.Printf("  telegram:  → %s\n", l.RouteIface())
 	}
-	if v, err := xraycore.Version(xrayBinaryPath()); err == nil {
-		if i := strings.Index(v, " ("); i > 0 {
-			v = v[:i]
-		}
-		fmt.Printf("  ядро:      %s\n", v)
+	if v, err := xraycore.CachedVersion(xrayBinaryPath()); err == nil {
+		fmt.Printf("  ядро:      %s\n", botcontrol.CoreVersionLabel(v))
 	}
 	fmt.Printf("  вариант:   %s\n", cfg.Variant)
 

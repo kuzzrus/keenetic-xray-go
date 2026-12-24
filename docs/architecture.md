@@ -75,12 +75,14 @@ opted onto a different one (`--xray-core-tag=`, `ensure-xray-core
 --tag=`, or the bot's `update_core`), stored as `config.xray_core_tag`
 and applied with `Force` -- the temp-file smoke test means a bad fetch
 never replaces a working core. The build workflow is
-`.github/workflows/xray-core.yml`. A second, opt-in **lite** build of the same
-tag (`config.xray_core_flavor`, `xraycore.Options.Flavor`) is the upstream
-source plus our patch cut down by `cmd/xray-slim` to what the config
-generator can emit -- about a fifth smaller -- published to its own
-`xray-core-lite/<tag>` release by `.github/workflows/xray-core-lite.yml`;
-see `packaging/xray-core/README.md`.
+`.github/workflows/xray-core.yml`. Two more builds of the same tag are opt-in
+(`config.xray_core_flavor`, `xraycore.Options.Flavor`): the upstream source plus
+our patch, cut down by `cmd/xray-slim`. **lite** keeps everything the config
+generator can emit and is about two fifths smaller; **superlite** runs VLESS over
+TCP and XHTTP only (`config.Profile.SuperliteLacks`) and is less than half the
+size. `.github/workflows/xray-core-lite.yml` publishes them to release series of
+their own, `xray-core-lite/<tag>` and `xray-core-superlite/<tag>`; see
+`packaging/xray-core/README.md`.
 
 `packaging/build-ipk.sh` builds the `.ipk` by hand: a single
 gzip-compressed tar containing `./debian-binary`, `./data.tar.gz`, and

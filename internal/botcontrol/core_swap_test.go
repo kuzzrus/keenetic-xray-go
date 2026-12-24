@@ -64,7 +64,7 @@ func TestUpdateCore_TightSwapPassesTheTagAndStable(t *testing.T) {
 		args []string
 		want []string
 	}{
-		{[]string{"v26.10.31"}, []string{"--tag=v26.10.31", "--flavor=auto"}},
+		{[]string{"v26.10.31"}, []string{"ensure-xray-core --tag=v26.10.31;"}},
 		{[]string{"stable"}, []string{"--tag=stable"}},
 		{[]string{"auto"}, []string{"--flavor=auto"}},
 	} {
@@ -105,7 +105,7 @@ func TestUpdateCore_TightSwapNeedsAnInitScript(t *testing.T) {
 }
 
 func TestCoreSwapScript(t *testing.T) {
-	got := coreSwapScript("/opt/etc/init.d/S99keenetic-xray", "/opt/sbin/keenetic-xray", "", "lite", true)
+	got := coreSwapScript("/opt/etc/init.d/S99keenetic-xray", "/opt/sbin/keenetic-xray", "", "lite", true, true)
 	want := "( sleep 3; '/opt/etc/init.d/S99keenetic-xray' stop; sleep 2; '/opt/sbin/keenetic-xray' internal ensure-xray-core --flavor=lite --tag=stable; '/opt/etc/init.d/S99keenetic-xray' start ) >" + coreSwapLog + " 2>&1"
 	if got != want {
 		t.Errorf("script =\n%s\nwant\n%s", got, want)
@@ -113,6 +113,10 @@ func TestCoreSwapScript(t *testing.T) {
 	// the daemon is started again even when the swap failed
 	if !strings.Contains(got, "ensure-xray-core --flavor=lite --tag=stable;") {
 		t.Error("the steps must be separated by ';', not '&&'")
+	}
+	// nothing named, nothing passed: the CLI goes by what is stored
+	if got := coreSwapScript("/init", "/bin/kx", "v26.11.9", "superlite", false, false); !strings.Contains(got, "'/bin/kx' internal ensure-xray-core; '/init' start") {
+		t.Errorf("script passes what the command did not name:\n%s", got)
 	}
 }
 

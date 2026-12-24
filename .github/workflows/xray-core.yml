@@ -25,14 +25,13 @@ on:
         default: false
 
 env:
-  # xray_version tags whose AmneziaWG patch is confirmed working
-  # end-to-end on real hardware (see docs/HANDOFF-amneziawg.md) and is
-  # now a permanent, unconditional part of vendoring that tag -- applied
+  # xray_version tags whose AmneziaWG patch has been accepted (what it was
+  # checked with, and on which hardware, is in docs/HANDOFF-amneziawg.md) and
+  # is now a permanent, unconditional part of vendoring that tag -- applied
   # and published to the real xray-core/<tag> release no matter what
-  # awg_dev is set to. Promoting another tag later (e.g. once a
-  # v26.3.27 patch is hardware-confirmed) is a one-line append here.
+  # awg_dev is set to. Promoting another tag later is a one-line append here.
   # Space-separated, matched whole-token in the "resolve" step below.
-  AWG_CONFIRMED_TAGS: "v26.9.9 v26.9.30 v26.10.21 v26.10.31 v26.11.9"
+  AWG_CONFIRMED_TAGS: "v26.9.9 v26.9.30 v26.10.21 v26.10.31 v26.11.9 v26.12.22"
 
 permissions:
   contents: write
@@ -88,7 +87,7 @@ jobs:
             notes="Dev/test build only: upstream Xray-core $VER with the (not yet production-confirmed) AmneziaWG patch from packaging/xray-core/amneziawg-$VER.patch applied. NOT installed by any keenetic-xray release path -- for manual real-hardware verification before this tag is promoted (added to AWG_CONFIRMED_TAGS in .github/workflows/xray-core.yml). Upstream: https://github.com/XTLS/Xray-core/releases/tag/$VER — MPL-2.0."
           elif [ "$APPLY_PATCH" = "true" ]; then
             title="Xray-core $VER (vendored, AmneziaWG support)"
-            notes="Vendored Xray-core $VER built for keenetic-xray's router targets, with the AmneziaWG obfuscation patch (packaging/xray-core/amneziawg-$VER.patch) applied -- confirmed working end-to-end on real hardware, see docs/HANDOFF-amneziawg.md. Upstream: https://github.com/XTLS/Xray-core/releases/tag/$VER — MPL-2.0. See each asset's .provenance.txt."
+            notes="Vendored Xray-core $VER built for keenetic-xray's router targets, with the AmneziaWG obfuscation patch (packaging/xray-core/amneziawg-$VER.patch) applied -- what it was checked with is in docs/HANDOFF-amneziawg.md. Upstream: https://github.com/XTLS/Xray-core/releases/tag/$VER — MPL-2.0. See each asset's .provenance.txt."
           else
             title="Xray-core $VER (vendored)"
             notes="Vendored Xray-core $VER built for keenetic-xray's router targets. Upstream: https://github.com/XTLS/Xray-core/releases/tag/$VER — MPL-2.0. See each asset's .provenance.txt."
@@ -121,7 +120,9 @@ jobs:
             cross_pkg: gcc-aarch64-linux-gnu
           - goarch: mipsle
             gomips: softfloat
-            upx: "" # NRV, not LZMA: UPX's LZMA path doesn't cover mips ELF
+            # NRV, not LZMA. LZMA packs and runs on mipsle too and is about a
+            # third smaller, but takes seconds longer to unpack at every start.
+            upx: ""
             cross_cc: ""
             cross_pkg: ""
     steps:

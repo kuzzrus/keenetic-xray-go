@@ -261,13 +261,13 @@ func TestCmdEnsureXrayCore_FlavorIsValidatedPersistedAndCleared(t *testing.T) {
 	}
 
 	// junk is rejected and nothing is written
-	_ = run([]string{"internal", "ensure-xray-core", "--flavor=lite"})
+	_ = run([]string{"internal", "ensure-xray-core", "--flavor=superlite"})
 	err := run([]string{"internal", "ensure-xray-core", "--flavor=mini"})
-	if err == nil || !strings.Contains(err.Error(), "--flavor") {
-		t.Errorf("--flavor=mini: err = %v, want one naming the flag", err)
+	if err == nil || !strings.Contains(err.Error(), "--flavor") || !strings.Contains(err.Error(), "superlite") {
+		t.Errorf("--flavor=mini: err = %v, want one naming the flag and what it takes", err)
 	}
-	if got := flavor(); got != "lite" {
-		t.Errorf("XrayCoreFlavor = %q, want the rejected value to leave lite alone", got)
+	if got := flavor(); got != "superlite" {
+		t.Errorf("XrayCoreFlavor = %q, want the rejected value to leave superlite alone", got)
 	}
 }
 
@@ -286,20 +286,22 @@ func TestCmdEnsureXrayCore_FlavorFromTheInstallEnvironment(t *testing.T) {
 	}
 }
 
-func TestCmdEnsureXrayCore_LiteCannotBeCombinedWithEntware(t *testing.T) {
+func TestCmdEnsureXrayCore_ASmallCoreCannotBeCombinedWithEntware(t *testing.T) {
 	dir := t.TempDir()
 	configFile := filepath.Join(dir, "etc", "keenetic-xray", "config.json")
 	t.Setenv("KEENETIC_XRAY_CONFIG", configFile)
 	t.Setenv("KEENETIC_XRAY_BINARY", filepath.Join(dir, "xray"))
 	t.Setenv("KEENETIC_XRAY_CORE_BASE_URL", "http://127.0.0.1:0")
 
-	err := run([]string{"internal", "ensure-xray-core", "--prefer=entware", "--flavor=lite"})
-	if err == nil || !strings.Contains(err.Error(), "entware") {
-		t.Fatalf("err = %v, want the lite/entware conflict named", err)
-	}
-	if _, statErr := os.Stat(configFile); statErr == nil {
-		if cfg, _ := config.Load(configFile); cfg.XrayCoreFlavor != "" {
-			t.Errorf("XrayCoreFlavor = %q: a refused combination must not be recorded", cfg.XrayCoreFlavor)
+	for _, flavor := range []string{"lite", "superlite"} {
+		err := run([]string{"internal", "ensure-xray-core", "--prefer=entware", "--flavor=" + flavor})
+		if err == nil || !strings.Contains(err.Error(), "entware") || !strings.Contains(err.Error(), "--flavor "+flavor) {
+			t.Fatalf("err = %v, want the %s/entware conflict named", err, flavor)
+		}
+		if _, statErr := os.Stat(configFile); statErr == nil {
+			if cfg, _ := config.Load(configFile); cfg.XrayCoreFlavor != "" {
+				t.Errorf("XrayCoreFlavor = %q: a refused combination must not be recorded", cfg.XrayCoreFlavor)
+			}
 		}
 	}
 }

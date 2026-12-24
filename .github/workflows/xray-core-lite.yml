@@ -1,25 +1,30 @@
 name: Xray-core lite build
 
-# Manually-triggered build of the LITE flavor of a vendored Xray-core tag: the
-# same upstream tag and AmneziaWG patch as xray-core.yml, cut down by
-# cmd/xray-slim to what keenetic-xray actually uses (the plan and the reasons
-# are in cmd/xray-slim/plan.go) -- about a fifth smaller on flash and in RAM,
-# for routers that have little of either. Per arch it produces:
+# Manually-triggered build of the two SMALL flavors of a vendored Xray-core tag:
+# the same upstream tag and AmneziaWG patch as xray-core.yml, cut down by
+# cmd/xray-slim. For routers that have little flash or RAM.
+#   lite       everything keenetic-xray uses, about two fifths smaller (the plan
+#              and the reasons are in cmd/xray-slim/lite.go)
+#   superlite  VLESS over TCP and XHTTP only, less than half the size: no
+#              AmneziaWG, no WireGuard or TUN transport, no gRPC, WebSocket or
+#              XHTTP/3 (cmd/xray-slim/superlite.go)
+# Per flavor and arch it produces:
 #   xray-<tag>-linux-<goarch>          UPX-packed, runs directly
 #   xray-<tag>-linux-<goarch>.xz       plain xz of the unpacked binary (fallback if UPX won't exec on a given router)
 #   *.sha256                           checksums for both
 #   xray-<tag>-linux-<goarch>.provenance.txt
-# published to a release tagged  xray-core-lite/<tag>  -- a series of its own, so
-# the regular xray-core/<tag> releases (and the tag listing built from them)
-# are untouched. Nothing is published unless every build and check passed:
-# the build jobs only upload workflow artifacts, the last job releases them.
+# published to releases tagged  xray-core-lite/<tag>  and
+# xray-core-superlite/<tag>  -- series of their own, so the regular
+# xray-core/<tag> releases (and the tag listing built from them) are untouched.
+# Nothing is published unless every build and check of both flavors passed: the
+# build jobs only upload workflow artifacts, the last job releases them.
 # MPL-2.0 -- redistribution is fine, the provenance file records what was built.
 
 on:
   workflow_dispatch:
     inputs:
       xray_version:
-        description: "XTLS/Xray-core tag to build lite (e.g. v26.11.9). Only AmneziaWG-confirmed tags (AWG_CONFIRMED_TAGS in xray-core.yml) are accepted: a lite core always carries the patch."
+        description: "XTLS/Xray-core tag to build (e.g. v26.12.22). Only AmneziaWG-confirmed tags (AWG_CONFIRMED_TAGS in xray-core.yml) are accepted: a lite core always carries the patch."
         required: true
 
 permissions:
@@ -31,7 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Only AmneziaWG-confirmed tags get a lite build
+      - name: Only AmneziaWG-confirmed tags get a small build
         env:
           VER: ${{ inputs.xray_version }}
         run: |
@@ -45,63 +50,39 @@ jobs:
           [ "$ok" = true ] || { echo "::error::$VER is not in AWG_CONFIRMED_TAGS ($confirmed): the lite core always carries the AmneziaWG patch"; exit 1; }
           [ -f "packaging/xray-core/amneziawg-$VER.patch" ] || { echo "::error::no AmneziaWG patch for $VER"; exit 1; }
           grep -q "planTag = \"$VER\"" cmd/xray-slim/plan.go \
-            || echo "::warning::cmd/xray-slim/plan.go is written for another tag; the build below shows whether the plan still fits $VER"
+            || echo "::warning::cmd/xray-slim/plan.go is written for another tag; the build below shows whether the plans still fit $VER"
 
-  # The check that makes "the plan fits" mean something, once for both
-  # architectures (it does not depend on one): every config our generator can
-  # emit has to pass `xray run -test` on a build of the cut tree before
-  # anything is packaged. The build jobs repeat it under QEMU per arch.
-  verify:
+  # The check that makes "the plan fits" mean something: every config our
+  # generator can emit is loaded by, and carries traffic through, an amd64 build
+  # of the cut trees before anything is packaged. The build jobs repeat it under
+  # QEMU with the very binaries that are published.
+  check:
     needs: prepare
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Checkout Xray-core ${{ inputs.xray_version }}
-        uses: actions/checkout@v7
-        with:
-          repository: XTLS/Xray-core
-          ref: ${{ inputs.xray_version }}
-          path: xray-core
-
-      - uses: actions/setup-go@v7
-        with:
-          go-version-file: xray-core/go.mod
-          check-latest: true
-
-      - name: Install protoc, protoc-gen-go and goimports
-        run: |
-          set -eu
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq protobuf-compiler
-          go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
-          go install golang.org/x/tools/cmd/goimports@v0.54.0
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-
-      - name: Cut the core down (AmneziaWG patch, then cmd/xray-slim)
-        env:
-          VER: ${{ inputs.xray_version }}
-        run: sh packaging/xray-core/build-lite.sh prepare xray-core "$VER"
-
-      - name: Every config we generate passes `xray run -test` (amd64 build)
-        run: |
-          set -eu
-          sh packaging/xray-core/build-lite.sh build xray-core amd64 "$RUNNER_TEMP/xray-amd64"
-          KEENETIC_XRAY_CORE_BIN="$RUNNER_TEMP/xray-amd64" go test -count=1 -v -run TestGeneratedConfigsPassCoreTest ./internal/config
+    uses: ./.github/workflows/xray-core-lite-check.yml
+    with:
+      tag: ${{ inputs.xray_version }}
 
   build:
-    needs: [prepare, verify]
+    needs: check
     # Pinned: ubuntu-latest resolves to Ubuntu 26.04, where apt has no
     # installation candidate for qemu-user-static (see xray-core.yml).
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
+        flavor: [lite, superlite]
+        goarch: [arm64, mipsle]
         include:
           - goarch: arm64
             upx: "--lzma"
           - goarch: mipsle
-            upx: "" # NRV, not LZMA: UPX's LZMA path doesn't cover mips ELF
+            # NRV, not LZMA. LZMA packs and runs on mipsle too and is about a
+            # third smaller, but takes seconds longer to unpack at every start.
+            upx: ""
+    env:
+      VER: ${{ inputs.xray_version }}
+      FLAVOR: ${{ matrix.flavor }}
+      GOARCH_OUT: ${{ matrix.goarch }}
     steps:
       - uses: actions/checkout@v7
 
@@ -127,26 +108,20 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Cut the core down (AmneziaWG patch, then cmd/xray-slim)
-        env:
-          VER: ${{ inputs.xray_version }}
-        run: sh packaging/xray-core/build-lite.sh prepare xray-core "$VER"
+        run: sh packaging/xray-core/build-lite.sh prepare "$FLAVOR" xray-core "$VER"
 
       - name: Build for ${{ matrix.goarch }}
-        env:
-          GOARCH: ${{ matrix.goarch }}
-        run: sh packaging/xray-core/build-lite.sh build xray-core "$GOARCH" "$RUNNER_TEMP/xray"
+        run: sh packaging/xray-core/build-lite.sh build "$FLAVOR" xray-core "$GOARCH_OUT" "$RUNNER_TEMP/xray"
 
       - name: Package
         env:
-          VER: ${{ inputs.xray_version }}
-          GOARCH: ${{ matrix.goarch }}
           UPX_FLAGS: ${{ matrix.upx }}
         run: |
           set -eu
           sudo apt-get install -y -qq upx-ucl xz-utils
           cd "$RUNNER_TEMP"
 
-          base="xray-${VER}-linux-${GOARCH}"
+          base="xray-${VER}-linux-${GOARCH_OUT}"
           sha_unpacked="$(sha256sum xray | awk '{print $1}')"
           size_unpacked="$(wc -c < xray)"
 
@@ -165,12 +140,12 @@ jobs:
           go_ver="$(cd "$GITHUB_WORKSPACE/xray-core" && awk '/^go /{print $2; exit}' go.mod)"
           commit="$(cd "$GITHUB_WORKSPACE/xray-core" && git rev-parse HEAD)"
           {
-            echo "Xray-core ${VER} (lite flavor)"
+            echo "Xray-core ${VER} (${FLAVOR} flavor)"
             echo "upstream:        https://github.com/XTLS/Xray-core/releases/tag/${VER}"
             echo "commit:          ${commit}"
-            echo "patches:         packaging/xray-core/amneziawg-${VER}.patch, then cmd/xray-slim (plan.go) from keenetic-xray-go ${GITHUB_SHA}"
-            echo "build:           GOOS=linux GOARCH=${GOARCH} GOMIPS=$([ "$GOARCH" = mipsle ] && echo softfloat) CGO_ENABLED=0 GOFLAGS=-trimpath"
-            echo "ldflags:         -s -w -buildid= -X github.com/xtls/xray-core/core.build=lite-$(echo "$commit" | cut -c1-7)"
+            echo "patches:         packaging/xray-core/amneziawg-${VER}.patch, then cmd/xray-slim -flavor ${FLAVOR} from keenetic-xray-go ${GITHUB_SHA}"
+            echo "build:           GOOS=linux GOARCH=${GOARCH_OUT} GOMIPS=$([ "$GOARCH_OUT" = mipsle ] && echo softfloat) CGO_ENABLED=0 GOFLAGS=-trimpath, packaging/xray-core/build-lite.sh build"
+            echo "ldflags:         -s -w -buildid= -X github.com/xtls/xray-core/core.build=${FLAVOR}-$(echo "$commit" | cut -c1-7)"
             echo "go:              go.mod declares ${go_ver}; built with $(go version | awk '{print $3}')"
             echo "pack:            $(upx --version | head -n1) -9 ${UPX_FLAGS}"
             echo "size unpacked:   ${size_unpacked}"
@@ -182,39 +157,47 @@ jobs:
 
           ls -l "$base" "${base}.xz" "${base}.sha256" "${base}.provenance.txt"
 
-      - name: Smoke test under QEMU
-        env:
-          VER: ${{ inputs.xray_version }}
-          GOARCH: ${{ matrix.goarch }}
-          # Xray-core v26.11.9's own wireguard outbound crashes while the
-          # instance is built on 32-bit platforms ("unexpected return pc for
-          # runtime.sigpanic"). Reproduced natively on a 386 build of an
-          # UNPATCHED upstream tag with a plain wireguard outbound, and with the
-          # published full core under QEMU -- so it is neither our AmneziaWG
-          # patch, nor the lite cut, nor QEMU. A lite core is no worse than the
-          # full one here, so the shape is skipped (the test reports it as
-          # skipped) instead of blocking the publish. Drop this when upstream
-          # fixes it.
-          KNOWN_BROKEN: ${{ matrix.goarch == 'mipsle' && 'amneziawg' || '' }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: core-check-tools
+          path: ${{ runner.temp }}/bin
+
+      # The published, packed binary itself, emulated: its banner, our generated
+      # configs, and traffic through a server of every kind we support.
+      - name: Test the packed core under QEMU
         run: |
           set -eu
           sudo apt-get install -y -qq qemu-user-static
-          case "$GOARCH" in
+          case "$GOARCH_OUT" in
             arm64)  Q=qemu-aarch64-static ;;
             mipsle) Q=qemu-mipsel-static ;;
           esac
-          cd "$RUNNER_TEMP"
-          echo "== unpacked =="; "$Q" ./xray version
-          echo "== packed ==";   "$Q" "./xray-${VER}-linux-${GOARCH}" version | tee packed-version.txt
-          grep -Eq ') lite-[0-9a-f]{7} \(' packed-version.txt
-          # and the real thing, emulated: our generated configs on this architecture
-          cd "$GITHUB_WORKSPACE"
-          KEENETIC_XRAY_CORE_BIN="$RUNNER_TEMP/xray" KEENETIC_XRAY_CORE_RUNNER="$Q" KEENETIC_XRAY_CORE_SKIP="$KNOWN_BROKEN" \
-            go test -count=1 -v -run TestGeneratedConfigsPassCoreTest ./internal/config
+          chmod +x "$RUNNER_TEMP"/bin/* # an artifact does not keep the mode
+          packed="$RUNNER_TEMP/xray-${VER}-linux-${GOARCH_OUT}"
+          echo "== unpacked =="; "$Q" "$RUNNER_TEMP/xray" version
+          echo "== packed ==";   "$Q" "$packed" version | tee "$RUNNER_TEMP/packed-version.txt"
+          grep -Eq "\) $FLAVOR-[0-9a-f]{7} \(" "$RUNNER_TEMP/packed-version.txt"
+
+          export KEENETIC_XRAY_CORE_BIN="$packed" KEENETIC_XRAY_CORE_RUNNER="$Q" KEENETIC_XRAY_CORE_FLAVOR="$FLAVOR"
+          go test -count=1 -v -run TestGeneratedConfigsPassCoreTest ./internal/config
+          KEENETIC_XRAY_SERVER_BIN="$RUNNER_TEMP/bin/xray-full-amd64" KEENETIC_XRAY_TRAFFIC_KB=256 \
+            go test -count=1 -v -run TestGeneratedConfigsCarryTraffic -timeout 30m ./internal/config
+
+      - name: AmneziaWG against the reference implementation, under QEMU
+        if: ${{ matrix.flavor == 'lite' }} # superlite has none
+        run: |
+          set -eu
+          case "$GOARCH_OUT" in
+            arm64)  Q=qemu-aarch64-static ;;
+            mipsle) Q=qemu-mipsel-static ;;
+          esac
+          printf '#!/bin/sh\nexec %s %s "$@"\n' "$Q" "$RUNNER_TEMP/xray-${VER}-linux-${GOARCH_OUT}" > "$RUNNER_TEMP/xray-emulated"
+          chmod +x "$RUNNER_TEMP/xray-emulated"
+          "$RUNNER_TEMP/bin/awgloop" -xray "$RUNNER_TEMP/xray-emulated"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: lite-${{ matrix.goarch }}
+          name: ${{ matrix.flavor }}-${{ matrix.goarch }}
           path: |
             ${{ runner.temp }}/xray-${{ inputs.xray_version }}-linux-${{ matrix.goarch }}
             ${{ runner.temp }}/xray-${{ inputs.xray_version }}-linux-${{ matrix.goarch }}.xz
@@ -231,22 +214,39 @@ jobs:
         with:
           pattern: lite-*
           merge-multiple: true
-          path: assets
+          path: lite
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: superlite-*
+          merge-multiple: true
+          path: superlite
 
-      - name: Create or update the release and upload
+      - name: Create or update the two releases and upload
         env:
           GH_TOKEN: ${{ github.token }}
           VER: ${{ inputs.xray_version }}
         run: |
           set -eu
-          ls -l assets
-          [ "$(find assets -type f | wc -l)" -eq 8 ] || { echo "::error::expected 8 assets (2 architectures x 4 files)"; exit 1; }
-          tag="xray-core-lite/$VER"
-          title="Xray-core $VER lite (vendored, AmneziaWG support)"
-          notes="Lite build of Xray-core $VER for keenetic-xray's router targets: the same upstream tag and AmneziaWG patch as the regular xray-core/$VER release, cut down by cmd/xray-slim to what keenetic-xray uses (about a fifth smaller on flash and in RAM). Opt-in: keenetic-xray internal ensure-xray-core --flavor=lite, the bot's lite button, or install.sh --lite. Upstream: https://github.com/XTLS/Xray-core/releases/tag/$VER — MPL-2.0. See each asset's .provenance.txt."
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "$title" --notes "$notes"
-          else
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --latest=false --title "$title" --notes "$notes"
-          fi
-          gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber assets/*
+          ls -l lite superlite
+          for flavor in lite superlite; do # both complete before either is touched
+            [ "$(find "$flavor" -type f | wc -l)" -eq 8 ] || { echo "::error::$flavor: expected 8 assets (2 architectures x 4 files)"; exit 1; }
+          done
+
+          publish() { # <flavor> <release tag> <what it is> <how to get it>
+            tag="$2"
+            title="Xray-core $VER $1 (vendored)"
+            notes="$3 Built for keenetic-xray's router targets from the same upstream tag as the regular xray-core/$VER release. Opt-in: $4 Upstream: https://github.com/XTLS/Xray-core/releases/tag/$VER — MPL-2.0. See each asset's .provenance.txt."
+            if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "$title" --notes "$notes"
+            else
+              gh release create "$tag" --repo "$GITHUB_REPOSITORY" --latest=false --title "$title" --notes "$notes"
+            fi
+            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber "$1"/*
+          }
+
+          publish lite "xray-core-lite/$VER" \
+            "Lite build of Xray-core $VER, with the AmneziaWG patch, cut down by cmd/xray-slim to what keenetic-xray uses: about two fifths smaller on flash and in RAM, nothing missing that keenetic-xray can ask for." \
+            "install.sh --lite, the bot's lite button, or keenetic-xray internal ensure-xray-core --flavor=lite."
+          publish superlite "xray-core-superlite/$VER" \
+            "Superlite build of Xray-core $VER: VLESS over TCP and XHTTP, with TLS or REALITY, and nothing else -- less than half of the full core. NO AmneziaWG, no WireGuard or TUN transport, no gRPC, WebSocket or XHTTP over HTTP/3." \
+            "install.sh --superlite, the bot's superlite button, or keenetic-xray internal ensure-xray-core --flavor=superlite."

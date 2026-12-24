@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/netfetch"
+	"github.com/kuzzrus/keenetic-xray-go/internal/updatecheck"
 )
 
 // DefaultTag is the pinned XTLS/Xray-core release the vendored builds
@@ -32,7 +33,13 @@ import (
 // on its next `ensure-xray-core` (the .ipk's postinst runs it on every
 // update), so the real xray-core/<tag> release must be published BEFORE the
 // keenetic-xray release that carries the new value.
-const DefaultTag = "v26.11.9"
+const DefaultTag = "v26.12.22"
+
+// PreviousTag is the default before DefaultTag. It stays published (full and
+// lite) and offered -- the setup wizard, the bot, --tag= -- for a server or a
+// link that the new default does not get along with. A router that takes it is
+// pinned to it (config.XrayCoreTag), so later updates leave it there.
+const PreviousTag = "v26.11.9"
 
 // PrereleaseTag is a tag newer than DefaultTag -- usually an upstream
 // *pre-release* -- that we've also built for the router arches and offer as
@@ -40,8 +47,8 @@ const DefaultTag = "v26.11.9"
 // ensure-xray-core --tag=`, the bot's update_core action). It is never the
 // default; a router only runs it if someone asked for it, and the choice is
 // persisted in config.XrayCoreTag so a later self-update keeps it. Empty ->
-// no such tag is compiled in: v26.11.9, upstream's Latest, is the default
-// now, and the bot still offers whatever newer tag is mirrored, live (see
+// no such tag is compiled in: the default is upstream's latest release, and the
+// bot still offers whatever newer tag is mirrored, live (see
 // TelegramBot.livePrereleaseTag).
 const PrereleaseTag = ""
 
@@ -55,7 +62,7 @@ const PrereleaseTag = ""
 // instead -- an explicit opt-in the bot/CLI never install by default.
 // Update this alongside that workflow file whenever a tag is promoted
 // (see docs/HANDOFF-amneziawg.md and the amneziawg-plan memory file).
-var AWGConfirmedTags = []string{"v26.9.9", "v26.9.30", "v26.10.21", "v26.10.31", "v26.11.9"}
+var AWGConfirmedTags = []string{"v26.9.9", "v26.9.30", "v26.10.21", "v26.10.31", "v26.11.9", "v26.12.22"}
 
 // SupportsAWG reports whether tag's normally-published vendored build is
 // known to carry the AmneziaWG patch (AWG-01). This is a static claim
@@ -81,29 +88,55 @@ func SupportsAWG(tag string) bool {
 
 const defaultBaseURL = "https://github.com/kuzzrus/keenetic-xray-go/releases/download/xray-core"
 
-// The two published builds of a core tag. Full is the regular vendored build
-// and the default. Lite is the same upstream tag with our AmneziaWG patch, cut
-// down by cmd/xray-slim to what keenetic-xray actually uses (about a fifth
-// smaller, which is flash and RAM on a small router); it is published to its
-// own release, xray-core-lite/<tag>, by .github/workflows/xray-core-lite.yml,
-// and is opt-in.
+// The three published builds of a core tag. Full is the regular vendored build
+// and the default. The other two are the same upstream tag and AmneziaWG patch
+// cut down by cmd/xray-slim, which on a small router is flash and RAM; both are
+// opt-in and published by .github/workflows/xray-core-lite.yml to release
+// series of their own. Lite (xray-core-lite/<tag>) keeps everything
+// keenetic-xray can ask for and is about two fifths smaller. Superlite
+// (xray-core-superlite/<tag>) is less than half of full and runs VLESS over TCP
+// and XHTTP only: see config.Profile.SuperliteLacks for what it refuses.
 const (
-	FlavorFull = "full"
-	FlavorLite = "lite"
+	FlavorFull      = "full"
+	FlavorLite      = "lite"
+	FlavorSuperlite = "superlite"
 )
 
-const defaultLiteBaseURL = "https://github.com/kuzzrus/keenetic-xray-go/releases/download/xray-core-lite"
+const (
+	defaultLiteBaseURL      = "https://github.com/kuzzrus/keenetic-xray-go/releases/download/xray-core-lite"
+	defaultSuperliteBaseURL = "https://github.com/kuzzrus/keenetic-xray-go/releases/download/xray-core-superlite"
+)
 
-// LiteBuildPrefix is how a lite build marks itself: packaging/xray-core/
-// build-lite.sh sets xray's core.build to "lite-<upstream commit>", which
-// `xray version` prints after the codename. Every other build (upstream's,
-// Entware's, our full one) carries a bare commit hash or "Custom".
-const LiteBuildPrefix = "lite-"
+// How a small build marks itself: packaging/xray-core/build-lite.sh sets xray's
+// core.build to "<flavor>-<upstream commit>", which `xray version` prints after
+// the codename. Every other build (upstream's, Entware's, our full one) carries
+// a bare commit hash or "Custom".
+const (
+	LiteBuildPrefix      = "lite-"
+	SuperliteBuildPrefix = "superlite-"
+)
+
+// SuperliteSince is the first tag that has a superlite build.
+const SuperliteSince = "v26.12.22"
 
 // ValidFlavor reports whether s is an acceptable Options.Flavor / config
-// value: empty (the default), "full" or "lite".
+// value: empty (the default), "full", "lite" or "superlite".
 func ValidFlavor(s string) bool {
-	return s == "" || s == FlavorFull || s == FlavorLite
+	return s == "" || s == FlavorFull || IsSmall(s)
+}
+
+// IsSmall reports whether flavor is one of the cut-down builds.
+func IsSmall(flavor string) bool {
+	return flavor == FlavorLite || flavor == FlavorSuperlite
+}
+
+// NearestFlavor is flavor, or the smallest one that tag ("" = DefaultTag) has a
+// build of when it has none of flavor: superlite starts at SuperliteSince.
+func NearestFlavor(tag, flavor string) string {
+	if flavor == FlavorSuperlite && tag != "" && updatecheck.CompareVersions(tag, SuperliteSince) < 0 {
+		return FlavorLite
+	}
+	return flavor
 }
 
 // BuildOf returns the build marker of an `xray version` line --
@@ -125,9 +158,9 @@ func BuildOf(line string) string {
 }
 
 // FlavorOf says which flavor a running core's `xray version` line belongs to:
-// FlavorLite when its build marker starts with LiteBuildPrefix, FlavorFull for
-// any other readable line, "" when the line can't be read -- callers must treat
-// "" as "don't know", never as full.
+// the small one whose prefix its build marker starts with, FlavorFull for any
+// other readable line, "" when the line can't be read -- callers must treat ""
+// as "don't know", never as full.
 func FlavorOf(line string) string {
 	b := BuildOf(line)
 	switch {
@@ -135,6 +168,8 @@ func FlavorOf(line string) string {
 		return ""
 	case strings.HasPrefix(b, LiteBuildPrefix):
 		return FlavorLite
+	case strings.HasPrefix(b, SuperliteBuildPrefix):
+		return FlavorSuperlite
 	default:
 		return FlavorFull
 	}
@@ -151,15 +186,16 @@ type Options struct {
 	Dest    string // xray binary destination; "" -> /opt/sbin/xray
 	Tag     string // "" -> DefaultTag
 	Prefer  string // "", "auto": vendored then opkg | "vendored": vendored only | "entware": opkg only
-	BaseURL string // "" -> defaultBaseURL (defaultLiteBaseURL for FlavorLite)
+	BaseURL string // "" -> the release series of the flavor
 	HTTP    *http.Client
 
 	// Flavor picks the published build of Tag: "" accepts whatever core is
-	// installed and installs the full build when it has to fetch one; "full"
-	// or "lite" also replace an installed core of the other flavor (see
-	// FlavorLite). Lite exists for the AWG-confirmed tags only -- for any
-	// other tag the fetch fails with the missing release, the running core
-	// stays, and nothing falls back to full behind the caller's back.
+	// installed and installs the full build when it has to fetch one; any
+	// other also replaces an installed core of another flavor (see the
+	// Flavor* constants). The small ones exist for some tags only -- lite for
+	// the AWG-confirmed ones, superlite from SuperliteSince on: for any other
+	// tag the fetch fails with the missing release, the running core stays,
+	// and nothing falls back to full behind the caller's back.
 	Flavor string
 
 	// StageDir is where a download is staged when the flash around Dest
@@ -197,7 +233,7 @@ type Options struct {
 // replacement is only swapped in after it smoke-tests in a temp file.
 func Ensure(ctx context.Context, opts Options) (string, error) {
 	if !ValidFlavor(opts.Flavor) {
-		return "", fmt.Errorf("unknown xray-core flavor %q: want %q or %q", opts.Flavor, FlavorFull, FlavorLite)
+		return "", fmt.Errorf("unknown xray-core flavor %q: want %q, %q or %q", opts.Flavor, FlavorFull, FlavorLite, FlavorSuperlite)
 	}
 	dest := opts.Dest
 	if dest == "" {
@@ -229,7 +265,7 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 			want = DefaultTag
 		}
 		// An explicit flavor is held to the same standard as the tag: an
-		// installed core of the other flavor is replaced. "" accepts either.
+		// installed core of another flavor is replaced. "" accepts any.
 		if opts.Prefer == "entware" || (!coreVersionKnownWrong(opts, dest, want) && !coreFlavorKnownWrong(opts, dest)) {
 			return "existing", nil
 		}
@@ -240,13 +276,13 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 		if err == nil {
 			return "vendored", nil
 		}
-		// opkg only has the full core (~30 MB unpacked): asking for lite and
-		// quietly getting that is the opposite of what lite is for. And a core
-		// that runs is never traded for opkg's on a failed upgrade: a flavor or
-		// tag switch that cannot be fetched leaves it alone. A router that is
+		// opkg only has the full core (~30 MB unpacked): asking for a small one
+		// and quietly getting that is the opposite of what they are for. And a
+		// core that runs is never traded for opkg's on a failed upgrade: a flavor
+		// or tag switch that cannot be fetched leaves it alone. A router that is
 		// short of flash has no room for opkg's core either.
 		var tight *FlashTightError
-		if opts.Prefer == "vendored" || opts.Flavor == FlavorLite || running || errors.As(err, &tight) {
+		if opts.Prefer == "vendored" || IsSmall(opts.Flavor) || running || errors.As(err, &tight) {
 			return "", err
 		}
 		fmt.Fprintf(os.Stderr, "keenetic-xray: vendored xray-core unavailable (%v); trying opkg\n", err)
@@ -280,23 +316,26 @@ func coreVersionKnownWrong(opts Options, dest, tag string) bool {
 }
 
 // releaseBase is where the assets of opts.Tag are published: an explicit
-// BaseURL (a fork, a test) wins for both flavors; otherwise each flavor has its
-// own release series.
+// BaseURL (a fork, a test) wins for every flavor; otherwise each has its own
+// release series.
 func releaseBase(opts Options) string {
 	switch {
 	case opts.BaseURL != "":
 		return opts.BaseURL
 	case opts.Flavor == FlavorLite:
 		return defaultLiteBaseURL
+	case opts.Flavor == FlavorSuperlite:
+		return defaultSuperliteBaseURL
 	default:
 		return defaultBaseURL
 	}
 }
 
 // effectiveFlavor is the flavor to fetch and hold the core to. An explicit
-// Flavor wins; with none, a lite core that already runs stays lite -- clearing
-// the preference (`--flavor=auto`) must not turn the next tag bump into a quiet
-// swap for the full build -- and anything else is the default, full.
+// Flavor wins; with none, a small core that already runs stays small --
+// clearing the preference (`--flavor=auto`) must not turn the next tag bump
+// into a quiet swap for the full build -- and anything else is the default,
+// full.
 func effectiveFlavor(opts Options, dest string, running bool) string {
 	if opts.Flavor != "" || !running {
 		return opts.Flavor
@@ -305,14 +344,16 @@ func effectiveFlavor(opts Options, dest string, running bool) string {
 	if vf == nil {
 		vf = Version
 	}
-	if line, err := vf(dest); err == nil && FlavorOf(line) == FlavorLite {
-		return FlavorLite
+	if line, err := vf(dest); err == nil {
+		if f := FlavorOf(line); IsSmall(f) {
+			return NearestFlavor(opts.Tag, f)
+		}
 	}
 	return opts.Flavor
 }
 
 // coreFlavorKnownWrong reports whether the core at dest is *definitely* of
-// the other flavor than opts.Flavor. No flavor wanted, an unreadable version
+// another flavor than opts.Flavor. No flavor wanted, an unreadable version
 // line or one in a shape we don't know all answer false -- like
 // coreVersionKnownWrong, a reinstall is never gambled on a guess.
 func coreFlavorKnownWrong(opts Options, dest string) bool {
@@ -372,14 +413,17 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 		hc = netfetch.Client(4 * time.Minute)
 	}
 
-	// Both flavors keep the same asset name; they differ in the release.
+	// The flavors share the asset name; they differ in the release.
 	name := fmt.Sprintf("xray-%s-linux-%s", tag, runtime.GOARCH)
 	assetURL := fmt.Sprintf("%s/%s/%s", strings.TrimRight(base, "/"), tag, name)
 
 	wantSum, err := fetchExpectedSum(ctx, hc, assetURL+".sha256", name)
 	if err != nil {
-		if opts.Flavor == FlavorLite {
+		switch opts.Flavor {
+		case FlavorLite:
 			return fmt.Errorf("checksum for the lite build %s (published only for AmneziaWG-confirmed tags): %w", name, err)
+		case FlavorSuperlite:
+			return fmt.Errorf("checksum for the superlite build %s (published from %s on): %w", name, SuperliteSince, err)
 		}
 		return fmt.Errorf("checksum for %s: %w", name, err)
 	}
@@ -449,11 +493,11 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 	return nil
 }
 
-// checkFlavor refuses a download that is the other flavor than asked for. Both
-// flavors share the asset name, so a wrong release (a fork's BaseURL, a
-// mis-upload) would install the other build under this flavor's name and be
-// re-fetched on every run. A banner that cannot be read is not held against
-// it, as everywhere else here.
+// checkFlavor refuses a download that is another flavor than asked for. They all
+// share the asset name, so a wrong release (a fork's BaseURL, a mis-upload)
+// would install the other build under this flavor's name and be re-fetched on
+// every run. A banner that cannot be read is not held against it, as everywhere
+// else here.
 func checkFlavor(opts Options, name, base, path string) error {
 	if opts.Flavor == "" {
 		return nil

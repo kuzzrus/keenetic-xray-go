@@ -35,9 +35,9 @@ remote-control agent, which now enables on either variant.
 
 ## When to pick Mini
 
-(For the xray core itself on a tiny storage see the lite flavor and the
-RAM-staged install in `packaging/xray-core/README.md`; Mini is only about
-retention.)
+(For the xray core itself on a tiny storage see the lite and superlite flavors
+and the RAM-staged install in `packaging/xray-core/README.md`; Mini is only
+about retention.)
 
 Only if you're on a genuinely tiny storage (tens of MB free on `/opt`)
 and want the daemon to keep its retention minimal. On anything with room

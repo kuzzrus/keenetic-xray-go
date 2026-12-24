@@ -13,7 +13,7 @@ repo's releases.
 installer fetches — currently:
 
 ```
-v26.11.9
+v26.12.22
 ```
 
 It's upstream's latest non-prerelease release at the time of writing, and
@@ -33,8 +33,13 @@ runs such a tag, or an older one, only if asked:
 - from the bot: `🧩 Ядро xray` on the router card, or `/update_core
   <router> vX.Y.Z`
 
-`v26.9.9`, `v26.9.30`, `v26.10.21`, `v26.10.31` and `v26.11.9` are built
-with the AmneziaWG patch (`xraycore.AWGConfirmedTags`, mirrored by
+The **previous default**, `xraycore.PreviousTag` (`v26.11.9`), stays
+published, full and lite, for a server or a link the new default does not get
+along with. When the pin moves on, the old value becomes `PreviousTag`; its
+releases are never deleted.
+
+`v26.9.9`, `v26.9.30`, `v26.10.21`, `v26.10.31`, `v26.11.9` and `v26.12.22`
+are built with the AmneziaWG patch (`xraycore.AWGConfirmedTags`, mirrored by
 `AWG_CONFIRMED_TAGS` in the build workflow; see
 `docs/HANDOFF-amneziawg.md`), so the default carries it; the older
 `v26.3.27` is plain upstream.
@@ -61,7 +66,9 @@ v25.10.15 — the oldest core they work with. Agents up to v0.32.122 have no
 such check, and the bot offers whatever tag is published here, therefore:
 **publish `xray-core/v26.12.22` or later only after keenetic-xray v0.32.123 is
 released**, and update the control server first (from v0.32.123 on it does not
-send an older agent onto such a core).
+send an older agent onto such a core). Then the rest in this order: the full
+core, both small ones, and only after all three are up the keenetic-xray
+release whose `DefaultTag` names them.
 
 ## Building
 
@@ -73,7 +80,7 @@ opt-in) checks out `XTLS/Xray-core` at that tag and, per arch
 ```
 CGO_ENABLED=0 GOOS=linux GOARCH=<arch> GOMIPS=<gomips> GOFLAGS=-trimpath \
   go build -ldflags "-s -w -buildid=" -o xray ./main
-upx -9 [--lzma]   # --lzma for arm64; NRV for mipsle (UPX LZMA doesn't cover mips ELF)
+upx -9 [--lzma]   # --lzma for arm64; NRV for mipsle, where LZMA takes seconds longer to start
 ```
 
 and uploads to a release tagged `xray-core/<tag>`:
@@ -85,70 +92,118 @@ and uploads to a release tagged `xray-core/<tag>`:
 | `xray-<tag>-linux-<arch>.sha256` | checksums for both |
 | `xray-<tag>-linux-<arch>.provenance.txt` | tag, commit, build flags, Go version, UPX version, sizes, both sha256s |
 
-## The lite flavor
+## Three flavors
 
-For a router with little flash or RAM there is a second build of the same
-tag: the upstream source plus our AmneziaWG patch, **cut down to what
-keenetic-xray uses**. Measured on `v26.11.9` (CGO off, stripped):
-mipsle 34.7 → 27.7 MB, arm64 30.1 → 23.9 MB unpacked (−20 %); the UPX
-sizes follow (~10.7 → ~8.6 MB and ~7.3 → ~5.9 MB). An unpacked UPX binary
-sits in RAM whole, so the saving is RAM as much as flash.
+For a router with little flash or RAM there are two more builds of the same
+tag: the upstream source plus our AmneziaWG patch, **cut down** by
+`cmd/xray-slim`. Bytes for `v26.12.22` (CGO off, stripped):
 
-What stays is exactly what `internal/config/xray.go` can emit: inbounds
-socks, http, dokodemo-door, wireguard, tun; outbounds vless (tcp, ws,
-grpc, xhttp over none, tls, reality; Vision), wireguard (AmneziaWG),
-socks, freedom, blackhole. What goes: VMess, Trojan, Shadowsocks,
-Hysteria, Masque, mKCP, HTTPUpgrade, XDrive, finalmask, xray's own DNS,
-routing, API, stats, metrics, observatory, geodata and FakeDNS, the
-`x25519`/`uuid`/`api`/… commands and TOML/YAML configs. Our code only ever
-runs `xray version`, `xray run -c` and `xray run -test -c`, so nothing it
-does is affected. The full list, with the reason for every cut, is the
-table in `cmd/xray-slim/plan.go`.
+| | arm64 | mipsle | arm64, UPX | mipsle, UPX |
+|---|---|---|---|---|
+| full | 31.2 MB | 36.0 MB | 7.6 MB | 11.0 MB |
+| lite | 18.0 MB | 20.8 MB | 4.6 MB | 6.7 MB |
+| superlite | 13.1 MB | 15.2 MB | 3.4 MB | 5.0 MB |
 
-It is **opt-in**; the full core stays the default. A router takes it with
-`install.sh --lite`, `keenetic-xray internal ensure-xray-core --flavor=lite`
-or the bot's `🧩 Ядро xray` → `🪶 Облегчённое` (`--flavor=auto|full` and
-`🧱 Полное` go back); the choice is stored as `config.xray_core_flavor`
-and survives self-updates. `xray version` of a lite core prints
-`lite-<upstream commit>` where a full one prints the bare commit, which is
-how the agent tells them apart (`xraycore.FlavorOf`).
+The packed file is what lies on the flash. An unpacked UPX binary sits in RAM
+whole, so the first two columns are what a running core costs before it does
+anything: lite saves about 42 % of it, superlite about 58 %.
 
-### Building it
+**Lite** keeps exactly what `internal/config/xray.go` can emit: inbounds
+socks, http, dokodemo-door, wireguard, tun; outbounds vless (tcp, ws, grpc,
+xhttp over none, tls, reality; Vision), wireguard (AmneziaWG), socks,
+freedom, blackhole. What goes: VMess, Trojan, Shadowsocks, Hysteria, Masque,
+mKCP, HTTPUpgrade, XDrive, finalmask, xray's own DNS, routing, API, stats,
+metrics, observatory, geodata and FakeDNS, the `x25519`/`uuid`/`api`/…
+commands and TOML/YAML configs. Our code only ever runs `xray version`,
+`xray run -c` and `xray run -test -c`, so nothing it does is affected.
+
+**Superlite** (from `v26.12.22` on) keeps VLESS over TCP and over XHTTP on
+HTTP/1.1 and HTTP/2, with none, tls or reality, Vision and VLESS encryption;
+the socks, http and dokodemo-door inbounds (`Proxy0`, the adaptive redirect);
+the socks outbound, so a Naive profile runs on it too. What it does not have,
+and refuses in a config: AmneziaWG profiles, the WireGuard and the TUN
+transport, gRPC, WebSocket, XHTTP over HTTP/3 — and looking an ECH config up
+in DNS. `config.Profile.SuperliteLacks` is that list in code.
+
+The full tables, with the reason for every cut, are `cmd/xray-slim/lite.go`
+and `superlite.go`. About a third of what lite saves is one finding: once
+`text/template` is reachable, the Go linker has to keep every exported method
+of every type in the program. Two things pulled it in, xray's help printer and
+grpc's tracing; the first is replaced by a plain one, the second goes with the
+`grpcnotrace` build tag, and `build-lite.sh` looks into the finished binary
+for it.
+
+Both are **opt-in**; the full core stays the default. A router takes one with
+`keenetic-xray internal ensure-xray-core --flavor=lite|superlite`,
+`install.sh --lite` or the bot's `🧩 Ядро xray` (`--flavor=auto|full` and
+`🧱 Полное` go back); the choice is stored as `config.xray_core_flavor` and
+survives self-updates. `xray version` of a small core prints
+`lite-<upstream commit>` or `superlite-<upstream commit>` where a full one
+prints the bare commit, which is how the agent tells them apart
+(`xraycore.FlavorOf`).
+
+### Building them
+
+```
+sh build-lite.sh prepare <lite|superlite> <xray-core checkout> <tag>
+sh build-lite.sh build   <lite|superlite> <xray-core checkout> <goarch> <out>
+```
+
+`prepare` applies our patch, then the cuts, then goimports. The checkout has to
+be fresh and with LF line endings (on Windows: `git clone -c
+core.autocrlf=false`).
 
 The `Xray-core lite build` workflow (`workflow_dispatch`, input: the tag;
-AmneziaWG-confirmed tags only, since a lite core always carries the patch)
-runs `build-lite.sh prepare` (our patch, then `cmd/xray-slim`, then
-goimports) and `build-lite.sh build` per arch, **refuses to publish unless
-every config our generator emits passes `xray run -test` on the result**
-(`TestGeneratedConfigsPassCoreTest`, native on amd64 and again under QEMU
-for arm64 and mipsle), packs it like the regular core and uploads to a
-release tagged **`xray-core-lite/<tag>`** — a series of its own, so the
-`xray-core/<tag>` releases and the tag listing built from them are
-untouched. Same four assets per arch as above.
+AmneziaWG-confirmed tags only, since a lite core always carries the patch) does
+that for both flavors and packs them like the regular core. **Nothing is
+published unless both pass**, natively on amd64 and again under QEMU with the
+packed arm64 and mipsle binaries themselves:
 
-The plan is written against one upstream layout (`planTag` in
+- every config our generator emits is accepted by `xray run -test`
+  (`TestGeneratedConfigsPassCoreTest`), and what superlite lacks is refused;
+- every one of them carries traffic both ways through a full core as the
+  server (`TestGeneratedConfigsCarryTraffic`);
+- AmneziaWG talks to the reference implementation, and a WireGuard peer gets
+  its traffic through the `wireguard` inbound (`awgloop`; not superlite).
+
+The releases are tagged **`xray-core-lite/<tag>`** and
+**`xray-core-superlite/<tag>`** — series of their own, so the
+`xray-core/<tag>` releases and the tag listing built from them are untouched.
+Same four assets per arch as above.
+
+The plans are written against one upstream layout (`planTag` in
 `cmd/xray-slim/plan.go`, kept equal to `version` by a test). When the pin
 moves to a new tag: the `Xray-core lite check` workflow (it runs on the
-pull requests that touch this directory) cuts the new tag and reports
-every needle that no longer matches; adapt the table, bump `planTag`, run
-the publish workflow for the tag. It is the same chore as re-deriving the
-AmneziaWG patch, and it fails loudly rather than shipping a core nobody
-tested.
+pull requests that touch this directory, and checks the full core as well)
+cuts the new tag and reports every needle that no longer matches; adapt the
+tables, bump `planTag`, run the publish workflow for the tag. It is the same
+chore as re-deriving the AmneziaWG patch, and it fails loudly rather than
+shipping a core nobody tested.
 
-### Known upstream failure: WireGuard on 32-bit
+Not covered by CI, checked by hand for `v26.12.22` (in network namespaces, on a
+real kernel): traffic through the `tun` inbound, on every flavor that has it,
+arm64 and mipsle under QEMU included; and through `dokodemo-door` behind an
+iptables REDIRECT, on amd64 and 386 only, because QEMU's user mode does not
+know `SO_ORIGINAL_DST`.
 
-Found by this check (2026-12-16): Xray-core **v26.11.9's own `wireguard`
-outbound crashes while the instance is built on 32-bit platforms**
-(`runtime: unexpected return pc for runtime.sigpanic`, a jump into the heap).
-It is upstream's: an UNPATCHED v26.11.9 built for linux/386 with a plain
-`wireguard` outbound crashes the same way, natively, and so does the published
-full `xray-core/v26.11.9` for mipsle under QEMU — it is not the AmneziaWG
-patch, not the lite cut and not the emulator. In practice an AmneziaWG
-profile cannot start on a 32-bit (mipsle) router with this core; arm64 is
-fine. The lite QEMU check therefore skips the `amneziawg` shape on mipsle
-(`KEENETIC_XRAY_CORE_SKIP`, reported as skipped by the test) — a lite core is
-no worse than the full one. Not yet checked: the WireGuard *inbound* of the
-WG transport on mipsle (`run -test` builds it lazily, so it passed).
+### WireGuard on 32-bit: an upstream crash, repaired in our patch
+
+Xray's `wireguard` outbound crashes while it is built on every 32-bit
+platform, in `v26.11.9` and still in `v26.12.22`
+(`runtime: unexpected return pc for runtime.sigpanic`): `KernelTunSupported`
+(`proxy/wireguard/tun_linux.go`) asks the kernel for its capabilities with
+`unix.Capget` in the version-3 format, whose answer is two structs, and hands
+it room for one. The kernel writes the second over the stack. On 64-bit
+platforms the bytes behind happen not to matter.
+
+`amneziawg-v26.12.22.patch` gives it both. The published `v26.11.9` does not
+have the repair: an AmneziaWG profile cannot start with it on a mipsle router
+(arm64 is fine). Checked for `v26.12.22` on linux/386 natively and with the
+packed mipsle build under QEMU as an unprivileged user — not on a router yet.
+As root xray prefers a kernel TUN device, and that path cannot be tried in
+QEMU's user mode on mipsle: wireguard-go reads the interface index from an
+unaligned address there, which a real MIPS kernel fixes up and the emulator
+answers with SIGBUS.
 
 ## Routers with little flash
 

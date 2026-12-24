@@ -1,13 +1,20 @@
 name: Xray-core lite check
 
-# Cuts the pinned Xray-core down to the lite flavor exactly as the publish
-# workflow (xray-core-lite.yml) does -- AmneziaWG patch, then cmd/xray-slim,
-# then the build -- and checks that everything our own config generator can
-# emit still passes `xray run -test` on it. It runs on the pull requests that
-# touch the plan, the patches, the build script or the generator, so a plan
-# that no longer fits the pinned tag, or a cut that breaks a config we
-# generate, fails the PR instead of the first publish. Nothing is published
-# from here.
+# Builds the pinned Xray-core in all three flavors exactly as the publish
+# workflows do -- the full core with our AmneziaWG patch, then lite and
+# superlite, cut down by cmd/xray-slim -- and holds each of them against our own
+# config generator. Every config it can emit has to pass `xray run -test` and to
+# move traffic both ways through a server of the matching kind; what a flavor
+# has no code for, it has to refuse. AmneziaWG is checked against the reference
+# implementation (packaging/xray-core/awgloop), on 64 and on 32 bits: upstream's
+# wireguard outbound crashes on 32-bit platforms (v26.11.9 and v26.12.22 both),
+# which is what a mipsle router is, unless our patch repairs it.
+#
+# Runs on the pull requests that touch the pin, the plans, the patches, the
+# build script or the generator, so a plan that no longer fits the pinned tag, or
+# a cut that breaks something we use, fails the PR instead of the first publish.
+# The publish workflow (xray-core-lite.yml) runs this file too, before it builds
+# anything. Nothing is published from here.
 
 on:
   pull_request:
@@ -15,24 +22,38 @@ on:
       - cmd/xray-slim/**
       - packaging/xray-core/**
       - internal/config/profile.go
+      - internal/config/superlite.go
       - internal/config/xray*.go
       - .github/workflows/xray-core-lite*.yml
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      tag:
+        description: "XTLS/Xray-core tag to check instead of the pinned one"
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 jobs:
-  check:
+  full:
     # Pinned like the other core jobs (see xray-core.yml): the published
     # builds and the sizes in docs/ come from ubuntu-24.04.
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.pin.outputs.tag }}
     steps:
       - uses: actions/checkout@v7
 
-      - name: Read the pinned tag
+      - name: Which tag
         id: pin
-        run: echo "tag=$(tr -d '[:space:]' < packaging/xray-core/version)" >> "$GITHUB_OUTPUT"
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -eu
+          [ -n "$TAG" ] || TAG="$(tr -d '[:space:]' < packaging/xray-core/version)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Checkout Xray-core ${{ steps.pin.outputs.tag }}
         uses: actions/checkout@v7
@@ -46,9 +67,91 @@ jobs:
           go-version-file: xray-core/go.mod
           check-latest: true
 
+      - name: Build the full core with the AmneziaWG patch, and the AmneziaWG harness
+        env:
+          TAG: ${{ steps.pin.outputs.tag }}
+          CGO_ENABLED: "0"
+          GOFLAGS: -trimpath
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler
+          go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+          gobin="$(go env GOPATH)/bin"
+          export PATH="$PATH:$gobin"
+          mkdir "$RUNNER_TEMP/bin"
+          cd xray-core
+          git apply "../packaging/xray-core/amneziawg-$TAG.patch"
+          protoc --go_out=. --go_opt=paths=source_relative -I. proxy/wireguard/config.proto
+          for arch in amd64 386; do
+            GOARCH=$arch go build -ldflags "-s -w -buildid=" -o "$RUNNER_TEMP/bin/xray-full-$arch" ./main
+          done
+          mkdir awgloop
+          cp ../packaging/xray-core/awgloop/main.go awgloop/
+          go build -o "$RUNNER_TEMP/bin/awgloop" awgloop/main.go
+
+      - name: Every config we generate passes `xray run -test`
+        env:
+          KEENETIC_XRAY_CORE_BIN: ${{ runner.temp }}/bin/xray-full-amd64
+        run: go test -count=1 -v -run TestGeneratedConfigsPassCoreTest ./internal/config
+
+      - name: ... and carries traffic
+        env:
+          KEENETIC_XRAY_CORE_BIN: ${{ runner.temp }}/bin/xray-full-amd64
+          KEENETIC_XRAY_SERVER_BIN: ${{ runner.temp }}/bin/xray-full-amd64
+        run: go test -count=1 -v -run TestGeneratedConfigsCarryTraffic ./internal/config
+
+      - name: AmneziaWG against the reference implementation, 64 and 32 bits
+        run: |
+          set -eu
+          for arch in amd64 386; do
+            echo "== $arch"
+            "$RUNNER_TEMP/bin/awgloop" -xray "$RUNNER_TEMP/bin/xray-full-$arch"
+          done
+
+      # The other end of the traffic test, here and in the publish workflow. A
+      # small core cannot be it: the server side is one of the things cut.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: core-check-tools
+          path: ${{ runner.temp }}/bin
+          if-no-files-found: error
+          retention-days: 7
+
+  small:
+    needs: full
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [lite, superlite]
+    env:
+      FLAVOR: ${{ matrix.flavor }}
+      TAG: ${{ needs.full.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Checkout Xray-core ${{ needs.full.outputs.tag }}
+        uses: actions/checkout@v7
+        with:
+          repository: XTLS/Xray-core
+          ref: ${{ needs.full.outputs.tag }}
+          path: xray-core
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: xray-core/go.mod
+          check-latest: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: core-check-tools
+          path: ${{ runner.temp }}/bin
+
       - name: Install protoc, protoc-gen-go and goimports
         run: |
           set -eu
+          chmod +x "$RUNNER_TEMP"/bin/* # an artifact does not keep the mode
           sudo apt-get update -qq
           sudo apt-get install -y -qq protobuf-compiler
           go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
@@ -56,42 +159,55 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Cut the core down (AmneziaWG patch, then cmd/xray-slim)
-        env:
-          TAG: ${{ steps.pin.outputs.tag }}
-        run: sh packaging/xray-core/build-lite.sh prepare xray-core "$TAG"
+        run: sh packaging/xray-core/build-lite.sh prepare "$FLAVOR" xray-core "$TAG"
 
-      # amd64 runs here; arm64 and mipsle prove the cut tree builds for the
-      # router architectures (the publish workflow also runs them under QEMU).
-      - name: Build the lite core
+      # amd64 and 386 run here; arm64 and mipsle prove the cut tree builds for
+      # the router architectures (the publish workflow runs those under QEMU).
+      - name: Build
         run: |
           set -eu
-          for arch in amd64 arm64 mipsle; do
-            sh packaging/xray-core/build-lite.sh build xray-core "$arch" "$RUNNER_TEMP/xray-lite-$arch"
+          for arch in amd64 386 arm64 mipsle; do
+            sh packaging/xray-core/build-lite.sh build "$FLAVOR" xray-core "$arch" "$RUNNER_TEMP/bin/xray-$FLAVOR-$arch"
           done
 
-      - name: The version banner says lite
+      - name: The version banner names the flavor
         run: |
           set -eu
-          line="$("$RUNNER_TEMP/xray-lite-amd64" version | head -n1)"
+          line="$("$RUNNER_TEMP/bin/xray-$FLAVOR-amd64" version | head -n1)"
           echo "$line"
-          echo "$line" | grep -Eq ') lite-[0-9a-f]{7} \('
+          echo "$line" | grep -Eq "\) $FLAVOR-[0-9a-f]{7} \("
 
-      - name: Every config we generate passes `xray run -test`
+      - name: Every config we generate passes `xray run -test`, or is refused
         env:
-          KEENETIC_XRAY_CORE_BIN: ${{ runner.temp }}/xray-lite-amd64
+          KEENETIC_XRAY_CORE_BIN: ${{ runner.temp }}/bin/xray-${{ matrix.flavor }}-amd64
+          KEENETIC_XRAY_CORE_FLAVOR: ${{ matrix.flavor }}
         run: go test -count=1 -v -run TestGeneratedConfigsPassCoreTest ./internal/config
 
-      - name: Sizes
+      - name: ... and carries traffic, or is refused
         env:
-          TAG: ${{ steps.pin.outputs.tag }}
+          KEENETIC_XRAY_CORE_BIN: ${{ runner.temp }}/bin/xray-${{ matrix.flavor }}-amd64
+          KEENETIC_XRAY_CORE_FLAVOR: ${{ matrix.flavor }}
+          KEENETIC_XRAY_SERVER_BIN: ${{ runner.temp }}/bin/xray-full-amd64
+        run: go test -count=1 -v -run TestGeneratedConfigsCarryTraffic ./internal/config
+
+      - name: AmneziaWG against the reference implementation, 64 and 32 bits
+        if: ${{ matrix.flavor == 'lite' }} # superlite has none
+        run: |
+          set -eu
+          for arch in amd64 386; do
+            echo "== $arch"
+            "$RUNNER_TEMP/bin/awgloop" -xray "$RUNNER_TEMP/bin/xray-lite-$arch"
+          done
+
+      - name: Sizes
         run: |
           set -eu
           {
-            echo "### Lite core for $TAG (unpacked, stripped)"
+            echo "### The $FLAVOR core for $TAG (unpacked, stripped)"
             echo
             echo "| arch | bytes |"
             echo "|---|---|"
-            for arch in amd64 arm64 mipsle; do
-              echo "| $arch | $(wc -c < "$RUNNER_TEMP/xray-lite-$arch") |"
+            for arch in amd64 386 arm64 mipsle; do
+              echo "| $arch | $(wc -c < "$RUNNER_TEMP/bin/xray-$FLAVOR-$arch") |"
             done
           } >> "$GITHUB_STEP_SUMMARY"

@@ -1145,11 +1145,13 @@ type Config struct {
 
 	// XrayCoreFlavor picks which published build of that tag this router
 	// runs: "" (no preference: any installed core is kept, the full build is
-	// fetched when one is missing), "full", or "lite" (the same core cut down
-	// to what keenetic-xray uses -- about a fifth smaller on flash and in
-	// RAM). Persisted like XrayCoreTag so a package self-update keeps the
-	// choice. The names mirror xraycore.FlavorFull/FlavorLite (a test keeps
-	// them equal; this package can't import xraycore).
+	// fetched when one is missing), "full", "lite" (the same core cut down to
+	// what keenetic-xray uses -- about two fifths smaller on flash and in RAM)
+	// or "superlite" (VLESS over TCP and XHTTP only, less than half the size;
+	// what it cannot run: SuperliteLacks). Persisted like XrayCoreTag so a
+	// package self-update keeps the choice. The names mirror the
+	// xraycore.Flavor* constants (a test keeps them equal; this package can't
+	// import xraycore).
 	XrayCoreFlavor string `json:"xray_core_flavor,omitempty"`
 
 	// Routing holds named lists of domains/subnets that Keenetic's
@@ -1467,9 +1469,9 @@ func ValidXrayCoreTag(s string) bool {
 }
 
 // ValidXrayCoreFlavor reports whether s is an acceptable XrayCoreFlavor:
-// empty, "full" or "lite".
+// empty, "full", "lite" or "superlite".
 func ValidXrayCoreFlavor(s string) bool {
-	return s == "" || s == "full" || s == "lite"
+	return s == "" || s == "full" || s == "lite" || s == "superlite"
 }
 
 // Default returns a fresh Config with no profiles configured yet, ready to
@@ -1609,7 +1611,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("xray_core_tag %q: want a release tag like v26.9.8", c.XrayCoreTag)
 	}
 	if !ValidXrayCoreFlavor(c.XrayCoreFlavor) {
-		return fmt.Errorf("xray_core_flavor %q: want \"full\" or \"lite\" (or empty)", c.XrayCoreFlavor)
+		return fmt.Errorf("xray_core_flavor %q: want \"full\", \"lite\" or \"superlite\" (or empty)", c.XrayCoreFlavor)
 	}
 	if err := c.Routing.Validate(); err != nil {
 		return err

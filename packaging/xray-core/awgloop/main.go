@@ -20,6 +20,11 @@
 // The server enforces its own obfuscation parameters, so a handshake only
 // succeeds if the client really wrote matching AWG parameters into the device.
 //
+// The last scenario is the other direction, the in-router WireGuard transport:
+// a plain WireGuard peer, as a Keenetic is one, sends its traffic into xray's
+// `wireguard` inbound (the shape of internal/config's wgInbound), and it has to
+// come out of the outbound -- a SOCKS server here, as for a naive sidecar.
+//
 // What it catches: put the old receive-side bug back (proxy/wireguard/bind.go
 // zeroing bytes 1-3 of every received packet, see docs/HANDOFF-amneziawg.md)
 // and the AWG scenarios go red with "Received message with unknown type".
@@ -113,6 +118,19 @@ func main() {
 			fmt.Println(indent(detail))
 		}
 	}
+	const inbound = "WireGuard transport: a peer into the wireguard inbound"
+	if *only == "" || strings.Contains(inbound, *only) {
+		ok, detail := runInbound(*xrayBin)
+		verdict := "PASS"
+		if !ok {
+			verdict = "FAIL"
+			failed++
+		}
+		fmt.Printf("[%s] %-58s request-ok=%v (want true)\n", verdict, inbound, ok)
+		if !ok || os.Getenv("AWGLOOP_VERBOSE") != "" {
+			fmt.Println(indent(detail))
+		}
+	}
 	if failed > 0 {
 		fmt.Printf("\n%d scenario(s) did not behave as expected\n", failed)
 		os.Exit(1)
@@ -155,6 +173,10 @@ func run(xrayBin string, sc scenario, idx int) (bool, string) {
 	}))
 
 	// ---- xray client config, same shape as buildAmneziaWGOutbound ----
+	host := "127.0.0.1"
+	if idx%2 == 1 { // some endpoints are names, which xray looks up itself
+		host = "localhost"
+	}
 	settings := map[string]any{
 		"IsClient":  true,
 		"secretKey": base64.StdEncoding.EncodeToString(cliPriv),
@@ -162,7 +184,7 @@ func run(xrayBin string, sc scenario, idx int) (bool, string) {
 		"mtu":       1280,
 		"peers": []map[string]any{{
 			"publicKey":  base64.StdEncoding.EncodeToString(srvPub),
-			"endpoint":   fmt.Sprintf("127.0.0.1:%d", udpPort),
+			"endpoint":   fmt.Sprintf("%s:%d", host, udpPort),
 			"allowedIPs": []string{"0.0.0.0/0", "::/0"},
 			"keepAlive":  25,
 		}},
@@ -212,6 +234,131 @@ func run(xrayBin string, sc scenario, idx int) (bool, string) {
 		return false, fmt.Sprintf("unexpected body %q", body)
 	}
 	return true, fmt.Sprintf("body %q in %s", body, time.Since(start).Round(time.Millisecond))
+}
+
+// runInbound: a WireGuard peer in userspace -> xray's wireguard inbound -> its
+// socks outbound -> a page, 256 KiB of it.
+func runInbound(xrayBin string) (bool, string) {
+	xrayPriv, xrayPub := keypair()
+	peerPriv, peerPub := keypair()
+	psk := make([]byte, 32)
+	rand.Read(psk)
+	wgPort, socksPort := freeUDPPort(), freeTCPPort()
+	page := strings.Repeat("AWG-LOOP-OK\n", 256<<10/12)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return false, "socks server: " + err.Error()
+	}
+	defer ln.Close()
+	var asked lockedBuffer
+	go http.Serve(&socksListener{Listener: ln, asked: &asked}, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, page)
+	}))
+
+	b64 := base64.StdEncoding.EncodeToString
+	cfg := map[string]any{
+		"log": map[string]any{"loglevel": "debug"},
+		"inbounds": []map[string]any{
+			{"tag": "socks-in", "listen": "127.0.0.1", "port": socksPort, "protocol": "socks", "settings": map[string]any{"udp": true}},
+			{"tag": "wg-in", "listen": "127.0.0.1", "port": wgPort, "protocol": "wireguard", "settings": map[string]any{
+				"secretKey": b64(xrayPriv), "kernelMode": false, "mtu": 1420,
+				"peers": []map[string]any{{"publicKey": b64(peerPub), "preSharedKey": b64(psk), "allowedIPs": []string{"0.0.0.0/0"}}},
+			}},
+		},
+		"outbounds": []map[string]any{{"tag": "proxy", "protocol": "socks",
+			"settings": map[string]any{"address": "127.0.0.1", "port": ln.Addr().(*net.TCPAddr).Port}}},
+	}
+	dir, _ := os.MkdirTemp("", "awgloop-in-")
+	cfgPath := filepath.Join(dir, "inbound.json")
+	b, _ := json.MarshalIndent(cfg, "", "  ")
+	os.WriteFile(cfgPath, b, 0o600)
+	var logBuf lockedBuffer
+	cmd := exec.Command(xrayBin, "run", "-c", cfgPath)
+	cmd.Stdout, cmd.Stderr = &logBuf, &logBuf
+	if err := cmd.Start(); err != nil {
+		return false, "start xray: " + err.Error()
+	}
+	defer func() { cmd.Process.Kill(); cmd.Wait() }()
+	if !waitTCP(fmt.Sprintf("127.0.0.1:%d", socksPort), 15*time.Second) {
+		return false, "xray never came up\n" + tail(logBuf.String(), 12)
+	}
+
+	tdev, tnet, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.78.0.2")}, nil, 1420)
+	if err != nil {
+		return false, "peer tun: " + err.Error()
+	}
+	dev := device.NewDevice(tdev, conn.NewStdNetBind(), device.NewLogger(device.LogLevelError, "peer: "))
+	defer dev.Close()
+	if err := dev.IpcSet(fmt.Sprintf("private_key=%s\npublic_key=%s\npreshared_key=%s\nendpoint=127.0.0.1:%d\nallowed_ip=0.0.0.0/0\npersistent_keepalive_interval=25\n",
+		hex.EncodeToString(peerPriv), hex.EncodeToString(xrayPub), hex.EncodeToString(psk), wgPort)); err != nil {
+		return false, "peer IpcSet: " + err.Error()
+	}
+	if err := dev.Up(); err != nil {
+		return false, "peer Up: " + err.Error()
+	}
+
+	hc := &http.Client{Timeout: 60 * time.Second, Transport: &http.Transport{DialContext: tnet.DialContext, DisableKeepAlives: true}}
+	resp, err := hc.Get("http://198.51.100.10:8080/ping")
+	if err != nil {
+		return false, fmt.Sprintf("request failed: %v\n%s", err, interesting(logBuf.String()))
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || string(body) != page {
+		return false, fmt.Sprintf("got %d of %d bytes, err %v\n%s", len(body), len(page), err, interesting(logBuf.String()))
+	}
+	if got := asked.String(); got != "198.51.100.10:8080\n" {
+		return false, fmt.Sprintf("xray asked its outbound for %q, want the address the peer dialled", got)
+	}
+	return true, fmt.Sprintf("%d bytes", len(body))
+}
+
+// socksListener is a SOCKS5 server that says yes to every CONNECT and hands the
+// connection to an HTTP server instead of dialling anywhere; asked records what
+// it was asked for.
+type socksListener struct {
+	net.Listener
+	asked *lockedBuffer
+}
+
+func (l *socksListener) Accept() (net.Conn, error) {
+	for {
+		c, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		if err := l.handshake(c); err != nil {
+			c.Close()
+			continue
+		}
+		return c, nil
+	}
+}
+
+func (l *socksListener) handshake(c net.Conn) error {
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	defer c.SetDeadline(time.Time{})
+	head := make([]byte, 2)
+	if _, err := io.ReadFull(c, head); err != nil { // version, number of methods
+		return err
+	}
+	if _, err := io.ReadFull(c, make([]byte, head[1])); err != nil {
+		return err
+	}
+	if _, err := c.Write([]byte{5, 0}); err != nil {
+		return err
+	}
+	req := make([]byte, 10) // version, command, 0, address type, IPv4, port
+	if _, err := io.ReadFull(c, req); err != nil {
+		return err
+	}
+	if req[1] != 1 || req[3] != 1 {
+		return fmt.Errorf("command %d, address type %d", req[1], req[3])
+	}
+	fmt.Fprintf(l.asked, "%s:%d\n", net.IP(req[4:8]), int(req[8])<<8|int(req[9]))
+	_, err := c.Write([]byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0})
+	return err
 }
 
 func keypair() (priv, pub []byte) {

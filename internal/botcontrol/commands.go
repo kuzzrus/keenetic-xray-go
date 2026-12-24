@@ -1700,16 +1700,17 @@ func (h *RouterHandler) logSelfUpdateOutcome(c *exec.Cmd, cancel context.CancelF
 func (h *RouterHandler) ensureCore(ctx context.Context) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
+	flavor, note := h.coreFlavor(h.Config.XrayCoreTag, h.Config.XrayCoreFlavor)
 	src, err := h.ensureCore0(cctx, xraycore.Options{
-		Dest: h.XrayBinary, Tag: h.Config.XrayCoreTag, Flavor: h.Config.XrayCoreFlavor,
+		Dest: h.XrayBinary, Tag: h.Config.XrayCoreTag, Flavor: flavor,
 	})
 	if err != nil {
 		return "", err
 	}
 	if v, verr := xraycore.Version(h.XrayBinary); verr == nil {
-		return fmt.Sprintf("xray-core готов (%s): %s", src, v), nil
+		return fmt.Sprintf("xray-core готов (%s): %s", src, v) + note, nil
 	}
-	return fmt.Sprintf("xray-core установлен (%s)", src), nil
+	return fmt.Sprintf("xray-core установлен (%s)", src) + note, nil
 }
 
 // ensureCore0 is xraycore.Ensure (unless a test has swapped ensureCoreFn) for
@@ -1739,14 +1740,14 @@ func (h *RouterHandler) xrayCoreTag() string {
 
 // coreVersionLabel shortens an `xray version` line for the status report --
 // "Xray 26.3.27 (Xray, ...) 676eaf6 (go1.27 linux/arm64)" -> "Xray 26.3.27" --
-// and says so when the running core is the lite build.
+// and says so when the running core is one of the small builds.
 func coreVersionLabel(line string) string {
-	lite := xraycore.FlavorOf(line) == xraycore.FlavorLite
+	flavor := xraycore.FlavorOf(line)
 	if i := strings.Index(line, " ("); i > 0 {
 		line = line[:i]
 	}
-	if lite {
-		line += " (облегчённое)"
+	if xraycore.IsSmall(flavor) {
+		line += " (" + flavorLabel(flavor) + ")"
 	}
 	return line
 }
@@ -1757,6 +1758,8 @@ func flavorLabel(flavor string) string {
 	switch flavor {
 	case xraycore.FlavorLite:
 		return "облегчённое"
+	case xraycore.FlavorSuperlite:
+		return "супер-лёгкое"
 	case xraycore.FlavorFull:
 		return "полное"
 	}
@@ -1800,14 +1803,19 @@ func (h *RouterHandler) updateCore(ctx context.Context, args []string) (string, 
 
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
+	fetch, note := h.coreFlavor(want, wantFlavor)
 	src, err := h.ensureCore0(cctx, xraycore.Options{
-		Dest: h.XrayBinary, Tag: want, Flavor: wantFlavor,
+		Dest: h.XrayBinary, Tag: want, Flavor: fetch,
 		Force: !sawFlavor || sawTag, Prefer: "vendored",
 	})
 	if err != nil {
 		var tight *xraycore.FlashTightError
 		if errors.As(err, &tight) {
-			return h.tightCoreSwap(tight, want, wantFlavor, sawTag)
+			started, err := h.tightCoreSwap(tight, want, wantFlavor, sawTag, sawFlavor)
+			if err != nil {
+				return "", err
+			}
+			return started + note, nil
 		}
 		return "", err // config untouched -- don't record a switch that didn't happen
 	}
@@ -1820,18 +1828,18 @@ func (h *RouterHandler) updateCore(ctx context.Context, args []string) (string, 
 	}
 
 	shown := h.xrayCoreTag()
-	if label := flavorLabel(wantFlavor); label != "" {
+	if label := flavorLabel(fetch); label != "" {
 		shown += ", " + label
 	}
 	if src == "existing" { // a flavor word that changed nothing on the router
-		return fmt.Sprintf("xray-core уже такой, как нужно (%s): ничего не менял", shown), nil
+		return fmt.Sprintf("xray-core уже такой, как нужно (%s): ничего не менял", shown) + note, nil
 	}
 	h.rebindXray(ctx) // the supervised xray is still the old binary until this
 
 	if v, verr := xraycore.Version(h.XrayBinary); verr == nil {
-		return fmt.Sprintf("xray-core обновлён (%s, пин %s): %s", src, shown, v), nil
+		return fmt.Sprintf("xray-core обновлён (%s, пин %s): %s", src, shown, v) + note, nil
 	}
-	return fmt.Sprintf("xray-core обновлён (%s, пин %s)", src, shown), nil
+	return fmt.Sprintf("xray-core обновлён (%s, пин %s)", src, shown) + note, nil
 }
 
 func (h *RouterHandler) profileList() string {

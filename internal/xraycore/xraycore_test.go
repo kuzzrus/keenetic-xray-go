@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/kuzzrus/keenetic-xray-go/internal/updatecheck"
 )
 
 // fakeRelease serves a vendored-asset layout: xray-<tag>-linux-<goarch>
@@ -47,6 +49,21 @@ func TestTags_Sane(t *testing.T) {
 	if PrereleaseTag != "" && PrereleaseTag == DefaultTag {
 		t.Error("PrereleaseTag should be a *different* tag from DefaultTag, or empty")
 	}
+	// What is offered as "the previous core" has to be one, and to run every
+	// profile the default runs: AmneziaWG included.
+	if updatecheck.CompareVersions(PreviousTag, DefaultTag) >= 0 {
+		t.Errorf("PreviousTag %s is not older than DefaultTag %s", PreviousTag, DefaultTag)
+	}
+	if !SupportsAWG(PreviousTag) {
+		t.Errorf("SupportsAWG(%q) = false, want true", PreviousTag)
+	}
+	// It must read the config this version writes, too.
+	if updatecheck.CompareVersions(PreviousTag, OldestCore) < 0 {
+		t.Errorf("PreviousTag %s is older than OldestCore %s", PreviousTag, OldestCore)
+	}
+	if updatecheck.CompareVersions(DefaultTag, SuperliteSince) < 0 {
+		t.Errorf("the default %s has no superlite build (they start at %s)", DefaultTag, SuperliteSince)
+	}
 }
 
 // TestSupportsAWG is AWG-01's own regression test: SupportsAWG must
@@ -55,7 +72,7 @@ func TestTags_Sane(t *testing.T) {
 // uses.
 func TestSupportsAWG(t *testing.T) {
 	// An AWG profile has to work on a router that never touched the core
-	// settings, so the default must carry the patch -- true since v26.11.9.
+	// settings, so the default must carry the patch.
 	if !SupportsAWG(DefaultTag) {
 		t.Errorf("SupportsAWG(%q) = false, want true -- DefaultTag must carry the AmneziaWG patch", DefaultTag)
 	}

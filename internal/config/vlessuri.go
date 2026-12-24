@@ -116,17 +116,22 @@ func (p Profile) URI() string {
 	return u.String()
 }
 
-// normalizeNetwork maps share-link transport aliases onto the value Xray's
-// config expects. "h2" is an older name some providers still emit for the
-// HTTP/2 transport; Xray calls it "http". Profile.Validate and Xray config
-// generation both compare Network/Security case-sensitively against
-// lowercase literals, so a differently-cased but well-formed link (some
-// providers/clients emit "TCP", "NONE", ...) must be folded here at the
-// one parse boundary rather than rejected downstream with a confusing
-// "unsupported network" error.
+// normalizeNetwork maps share-link transport aliases onto the names this
+// project uses: "splithttp" is what XHTTP was called until late 2024, "raw" is
+// what Xray calls tcp since then, and "h2" is an older name some providers
+// still emit for the HTTP/2 transport, which Xray calls "http".
+// Profile.Validate and Xray config generation both compare Network/Security
+// case-sensitively against lowercase literals, so a differently-cased but
+// well-formed link (some providers/clients emit "TCP", "NONE", ...) must be
+// folded here at the one parse boundary rather than rejected downstream with a
+// confusing "unsupported network" error.
 func normalizeNetwork(n string) string {
-	n = strings.ToLower(n)
-	if n == "h2" {
+	switch n = strings.ToLower(n); n {
+	case "splithttp":
+		return "xhttp"
+	case "raw":
+		return "tcp"
+	case "h2":
 		return "http"
 	}
 	return n

@@ -248,6 +248,87 @@ func TestPrune_StmtMatchesTheFirstLineOnly(t *testing.T) {
 	}
 }
 
+const elseSrc = `package p
+
+func f(c *cfg) {
+	before()
+	// about the choice
+	if c.X != nil {
+		// about X
+		use(c.X)
+	} else {
+		// about plain
+		plain()
+		if c.X.Deep {
+			never()
+		} else {
+			deep()
+		}
+	}
+	if c.Y {
+		first()
+	} else if c.Z {
+		second()
+	} else {
+		third()
+	}
+	if c.W {
+		alone()
+	}
+	after()
+}
+`
+
+func TestPrune_ElseLeavesTheElseBranchInPlace(t *testing.T) {
+	out, un := prune(t, elseSrc, pruneOps{Else: []string{"c.X"}})
+	if len(un) != 0 {
+		t.Fatalf("unmatched: %v", un)
+	}
+	mustLack(t, out, "use(c.X)", "about X", "never()", "c.X")
+	mustHave(t, out, "about plain", "alone()", "after()")
+	// in the order they had, directly in the function's body
+	flat := squash(out)
+	if !strings.Contains(flat, "plain() deep() if c.Y {") || !strings.Contains(flat, "{ before()") {
+		t.Errorf("the else branch should stand where the if was:\n%s", out)
+	}
+}
+
+func TestPrune_ElseKeepsTheRestOfAChain(t *testing.T) {
+	out, un := prune(t, elseSrc, pruneOps{Else: []string{"c.Y"}})
+	if len(un) != 0 {
+		t.Fatalf("unmatched: %v", un)
+	}
+	mustLack(t, out, "first()", "c.Y")
+	if flat := squash(out); !strings.Contains(flat, "if c.Z { second() } else { third() }") {
+		t.Errorf("the else-if should become the if:\n%s", out)
+	}
+}
+
+func TestPrune_ElseNeedsAnElse(t *testing.T) {
+	out, un := prune(t, elseSrc, pruneOps{Else: []string{"c.W"}})
+	if want := []string{`else "c.W"`}; !reflect.DeepEqual(un, want) {
+		t.Errorf("unmatched = %q, want %q: that if has no else branch to keep", un, want)
+	}
+	mustHave(t, out, "alone()")
+}
+
+func TestPrune_RenameFuncAndMethod(t *testing.T) {
+	out, un := prune(t, declSrc, pruneOps{Rename: map[string]string{"Keep": "keep", "T.M1": "m1"}})
+	if len(un) != 0 {
+		t.Fatalf("unmatched: %v", un)
+	}
+	mustHave(t, out, "func keep()", "func (t *T) m1()", "func (u *U) M1()") // U.M1 is another method
+	mustLack(t, out, "func Keep()", "func (t *T) M1()")
+}
+
+func TestPrune_RenamePlainNameNeverTouchesAMethod(t *testing.T) {
+	out, un := prune(t, declSrc, pruneOps{Rename: map[string]string{"M1": "m1"}})
+	if want := []string{`rename "M1"`}; !reflect.DeepEqual(un, want) {
+		t.Errorf("unmatched = %q, want %q: M1 only exists as a method", un, want)
+	}
+	mustHave(t, out, "func (t *T) M1()", "func (u *U) M1()")
+}
+
 const caseSrc = `package p
 
 func f(s string, v any) {
@@ -330,14 +411,16 @@ func TestPrune_ReportsEveryUnmatchedNeedle(t *testing.T) {
 		Decl:   []string{"Missing"},
 		Field:  []string{"Nope"},
 		If:     []string{"never"},
+		Else:   []string{"neither"},
 		Stmt:   []string{"nothing"},
 		Case:   []string{`"x"`},
 		Key:    []string{`"y"`},
 		Import: []string{"not/there"},
+		Rename: map[string]string{"T.Nobody": "somebody", "Absent": "present"},
 	})
 	want := []string{
-		`decl "Missing"`, `field "Nope"`, `if "never"`, `stmt "nothing"`,
-		`case "\"x\""`, `key "\"y\""`, `import "not/there"`,
+		`decl "Missing"`, `field "Nope"`, `if "never"`, `else "neither"`, `stmt "nothing"`,
+		`case "\"x\""`, `key "\"y\""`, `import "not/there"`, `rename "Absent"`, `rename "T.Nobody"`,
 	}
 	if !reflect.DeepEqual(un, want) {
 		t.Errorf("unmatched = %q, want %q", un, want)
@@ -372,9 +455,10 @@ func TestPrune_ParseErrorNamesTheFile(t *testing.T) {
 }
 
 func TestPruneOps_Size(t *testing.T) {
-	o := pruneOps{Decl: []string{"a"}, Field: []string{"b", "c"}, If: []string{"d"}, Stmt: []string{"e"}, Case: []string{"f"}, Key: []string{"g"}, Import: []string{"h"}}
-	if o.size() != 8 {
-		t.Errorf("size = %d, want 8", o.size())
+	o := pruneOps{Decl: []string{"a"}, Field: []string{"b", "c"}, If: []string{"d"}, Stmt: []string{"e"}, Case: []string{"f"}, Key: []string{"g"}, Import: []string{"h"},
+		Else: []string{"i"}, Rename: map[string]string{"j": "k"}}
+	if o.size() != 10 {
+		t.Errorf("size = %d, want 10", o.size())
 	}
 }
 

@@ -12,15 +12,22 @@ import (
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 )
 
-const (
-	fullBanner = "Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6 (go1.27.4 linux/mipsle)"
-	liteBanner = "Xray 26.11.9 (Xray, Penetrates Everything.) lite-676eaf6 (go1.27.4 linux/mipsle)"
+// What each flavor of the default core prints.
+var (
+	fullBanner      = bannerOf(DefaultTag, "676eaf6")
+	liteBanner      = bannerOf(DefaultTag, "lite-676eaf6")
+	superliteBanner = bannerOf(DefaultTag, "superlite-676eaf6")
 )
+
+func bannerOf(tag, build string) string {
+	return "Xray " + strings.TrimPrefix(tag, "v") + " (Xray, Penetrates Everything.) " + build + " (go1.27.4 linux/mipsle)"
+}
 
 func TestBuildOf(t *testing.T) {
 	for _, tc := range []struct{ line, want string }{
 		{fullBanner, "676eaf6"},
 		{liteBanner, "lite-676eaf6"},
+		{superliteBanner, "superlite-676eaf6"},
 		{"Xray 26.3.27 (Xray, Penetrates Everything.) Custom (go1.24.0 linux/arm64)", "Custom"},
 		{"Xray 26.11.9 (Xray, Penetrates Everything.) 676eaf6-dirty (go1.27.4 linux/arm64)", "676eaf6-dirty"},
 		{"", ""},
@@ -39,6 +46,7 @@ func TestBuildOf(t *testing.T) {
 func TestFlavorOf(t *testing.T) {
 	for _, tc := range []struct{ line, want string }{
 		{liteBanner, FlavorLite},
+		{superliteBanner, FlavorSuperlite}, // ends in the other one's prefix
 		{fullBanner, FlavorFull},
 		{"Xray 26.3.27 (Xray, Penetrates Everything.) Custom (go1.24.0 linux/arm64)", FlavorFull},
 		// "lite" has to be a prefix of the marker, not a word somewhere in the line
@@ -55,12 +63,12 @@ func TestFlavorOf(t *testing.T) {
 }
 
 func TestValidFlavor(t *testing.T) {
-	for _, ok := range []string{"", "full", "lite"} {
+	for _, ok := range []string{"", "full", "lite", "superlite"} {
 		if !ValidFlavor(ok) {
 			t.Errorf("ValidFlavor(%q) = false, want true", ok)
 		}
 	}
-	for _, bad := range []string{"Lite", "LITE", "mini", "auto", " lite", "lite "} {
+	for _, bad := range []string{"Lite", "LITE", "mini", "auto", " lite", "lite ", "super", "super-lite"} {
 		if ValidFlavor(bad) {
 			t.Errorf("ValidFlavor(%q) = true, want false", bad)
 		}
@@ -77,37 +85,72 @@ func TestReleaseBase(t *testing.T) {
 	if got := releaseBase(Options{Flavor: FlavorLite}); got != defaultLiteBaseURL {
 		t.Errorf("lite: %q, want %q", got, defaultLiteBaseURL)
 	}
-	for _, f := range []string{"", FlavorFull, FlavorLite} {
+	if got := releaseBase(Options{Flavor: FlavorSuperlite}); got != defaultSuperliteBaseURL {
+		t.Errorf("superlite: %q, want %q", got, defaultSuperliteBaseURL)
+	}
+	for _, f := range []string{"", FlavorFull, FlavorLite, FlavorSuperlite} {
 		if got := releaseBase(Options{Flavor: f, BaseURL: "http://fork.example/rel"}); got != "http://fork.example/rel" {
 			t.Errorf("flavor %q: an explicit BaseURL must win, got %q", f, got)
 		}
 	}
-	// Two release series next to each other, so a tag listing of xray-core/
-	// never offers a lite build as the regular core.
-	if !strings.HasSuffix(defaultBaseURL, "/xray-core") || !strings.HasSuffix(defaultLiteBaseURL, "/xray-core-lite") {
-		t.Errorf("release series moved: %q / %q", defaultBaseURL, defaultLiteBaseURL)
+	// Release series next to each other, so a tag listing of xray-core/ never
+	// offers a small build as the regular core.
+	for base, series := range map[string]string{
+		defaultBaseURL: "/xray-core", defaultLiteBaseURL: "/xray-core-lite", defaultSuperliteBaseURL: "/xray-core-superlite",
+	} {
+		if !strings.HasSuffix(base, series) {
+			t.Errorf("release series moved: %q, want one ending in %q", base, series)
+		}
 	}
 }
 
 // The build script stamps the marker, the workflow publishes the release
 // series, this package reads both back: three places that must agree.
-func TestLiteBuild_MatchesScriptAndWorkflow(t *testing.T) {
+func TestSmallBuilds_MatchScriptAndWorkflow(t *testing.T) {
 	script, err := os.ReadFile(filepath.Join("..", "..", "packaging", "xray-core", "build-lite.sh"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(script), `LITE_PREFIX="`+LiteBuildPrefix+`"`) {
-		t.Errorf("packaging/xray-core/build-lite.sh must set LITE_PREFIX=%q", LiteBuildPrefix)
-	}
-	if !strings.Contains(string(script), "core.build=${LITE_PREFIX}") {
-		t.Error("packaging/xray-core/build-lite.sh must stamp the version banner through core.build")
+	for _, want := range []string{
+		"\nLITE_PREFIX=\"" + LiteBuildPrefix + "\"\n",
+		"\nSUPERLITE_PREFIX=\"" + SuperliteBuildPrefix + "\"\n",
+		"\t" + FlavorLite + ") echo \"$LITE_PREFIX\"",
+		"\t" + FlavorSuperlite + ") echo \"$SUPERLITE_PREFIX\"",
+		"core.build=${prefix}${rev}",
+	} {
+		if !strings.Contains(string(script), want) {
+			t.Errorf("packaging/xray-core/build-lite.sh must contain %q: it is how a build tells its flavor", want)
+		}
 	}
 	wf, err := os.ReadFile(filepath.Join("..", "..", ".github", "workflows", "xray-core-lite.yml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(wf), "xray-core-lite/") {
-		t.Error("the lite workflow must publish to the xray-core-lite/<tag> release series")
+	for _, want := range []string{
+		"flavor: [" + FlavorLite + ", " + FlavorSuperlite + "]",
+		"publish " + FlavorLite + " \"xray-core-lite/$VER\"",
+		"publish " + FlavorSuperlite + " \"xray-core-superlite/$VER\"",
+	} {
+		if !strings.Contains(string(wf), want) {
+			t.Errorf("the lite workflow must contain %q: it is where this package looks for the builds", want)
+		}
+	}
+}
+
+func TestNearestFlavor(t *testing.T) {
+	for _, tc := range []struct{ tag, flavor, want string }{
+		{"", FlavorSuperlite, FlavorSuperlite},
+		{DefaultTag, FlavorSuperlite, FlavorSuperlite},
+		{SuperliteSince, FlavorSuperlite, FlavorSuperlite},
+		{"v27.1.1", FlavorSuperlite, FlavorSuperlite},
+		{PreviousTag, FlavorSuperlite, FlavorLite},
+		{PreviousTag, FlavorLite, FlavorLite},
+		{PreviousTag, FlavorFull, FlavorFull},
+		{PreviousTag, "", ""},
+	} {
+		if got := NearestFlavor(tc.tag, tc.flavor); got != tc.want {
+			t.Errorf("NearestFlavor(%q, %q) = %q, want %q", tc.tag, tc.flavor, got, tc.want)
+		}
 	}
 }
 
@@ -131,8 +174,11 @@ func ensureWith(t *testing.T, banner string, opts Options) (dest, src string, er
 		if p == dest {
 			return banner, nil
 		}
-		if opts.Flavor == FlavorLite {
+		switch opts.Flavor {
+		case FlavorLite:
 			return liteBanner, nil
+		case FlavorSuperlite:
+			return superliteBanner, nil
 		}
 		return fullBanner, nil
 	}
@@ -159,29 +205,30 @@ func TestEnsure_RejectsAnUnknownFlavor(t *testing.T) {
 	}
 }
 
-func TestEnsure_LiteReplacesAnInstalledFullCore(t *testing.T) {
-	dest, src, err := ensureWith(t, fullBanner, Options{Flavor: FlavorLite})
-	if err != nil || src != "vendored" {
-		t.Fatalf("Ensure = (%q, %v), want (vendored, nil)", src, err)
-	}
-	if got := content(t, dest); got != "NEW" {
-		t.Errorf("core = %q, want the downloaded one", got)
-	}
-}
-
-func TestEnsure_FullReplacesAnInstalledLiteCore(t *testing.T) {
-	dest, src, err := ensureWith(t, liteBanner, Options{Flavor: FlavorFull})
-	if err != nil || src != "vendored" {
-		t.Fatalf("Ensure = (%q, %v), want (vendored, nil)", src, err)
-	}
-	if got := content(t, dest); got != "NEW" {
-		t.Errorf("core = %q, want the downloaded one", got)
+func TestEnsure_AnotherFlavorIsReplaced(t *testing.T) {
+	for _, tc := range []struct{ banner, flavor string }{
+		{fullBanner, FlavorLite},
+		{fullBanner, FlavorSuperlite},
+		{liteBanner, FlavorFull},
+		{liteBanner, FlavorSuperlite},
+		{superliteBanner, FlavorFull},
+		{superliteBanner, FlavorLite},
+	} {
+		dest, src, err := ensureWith(t, tc.banner, Options{Flavor: tc.flavor})
+		if err != nil || src != "vendored" {
+			t.Errorf("%s core, %s wanted: Ensure = (%q, %v), want (vendored, nil)", FlavorOf(tc.banner), tc.flavor, src, err)
+			continue
+		}
+		if got := content(t, dest); got != "NEW" {
+			t.Errorf("%s core, %s wanted: core = %q, want the downloaded one", FlavorOf(tc.banner), tc.flavor, got)
+		}
 	}
 }
 
 func TestEnsure_TheWantedFlavorIsLeftAlone(t *testing.T) {
 	for _, tc := range []struct{ banner, flavor string }{
 		{liteBanner, FlavorLite},
+		{superliteBanner, FlavorSuperlite},
 		{fullBanner, FlavorFull},
 	} {
 		dest, src, err := ensureWith(t, tc.banner, Options{Flavor: tc.flavor})
@@ -194,8 +241,8 @@ func TestEnsure_TheWantedFlavorIsLeftAlone(t *testing.T) {
 	}
 }
 
-func TestEnsure_NoFlavorAcceptsEitherInstalledCore(t *testing.T) {
-	for _, banner := range []string{liteBanner, fullBanner} {
+func TestEnsure_NoFlavorAcceptsAnyInstalledCore(t *testing.T) {
+	for _, banner := range []string{liteBanner, superliteBanner, fullBanner} {
 		dest, src, err := ensureWith(t, banner, Options{})
 		if err != nil || src != "existing" {
 			t.Errorf("%q: Ensure = (%q, %v), want (existing, nil)", banner, src, err)
@@ -233,32 +280,41 @@ func TestEnsure_PreferEntwareIgnoresTheFlavor(t *testing.T) {
 	}
 }
 
-func TestEnsure_LiteNeverFallsBackToTheFullOpkgCore(t *testing.T) {
-	dir := t.TempDir()
-	dest := filepath.Join(dir, "xray")
-	if err := os.WriteFile(dest, []byte("OLD"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	srv := httptest.NewServer(http.NotFoundHandler()) // no lite release for this tag
+func TestEnsure_ASmallCoreNeverFallsBackToTheFullOpkgCore(t *testing.T) {
+	srv := httptest.NewServer(http.NotFoundHandler()) // no such release for this tag
 	t.Cleanup(srv.Close)
-
-	_, err := Ensure(context.Background(), Options{
-		Dest: dest, BaseURL: srv.URL, Flavor: FlavorLite,
-		smoke:   func(string) error { return nil },
-		version: func(string) (string, error) { return fullBanner, nil },
-		opkg: func(context.Context) error {
-			t.Fatal("opkg (a full 30 MB core) must not stand in for lite")
-			return nil
-		},
-	})
-	if err == nil {
-		t.Fatal("Ensure should fail when the lite release is missing")
-	}
-	if !strings.Contains(err.Error(), "lite build") || !strings.Contains(err.Error(), "404") {
-		t.Errorf("err = %v, want it to name the lite build and the 404", err)
-	}
-	if got := content(t, dest); got != "OLD" {
-		t.Errorf("the running core was touched: %q", got)
+	for _, flavor := range []string{FlavorLite, FlavorSuperlite} {
+		for _, installed := range []bool{true, false} {
+			dest := filepath.Join(t.TempDir(), "xray")
+			if installed {
+				if err := os.WriteFile(dest, []byte("OLD"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := Ensure(context.Background(), Options{
+				Dest: dest, BaseURL: srv.URL, Flavor: flavor,
+				smoke: func(p string) error {
+					_, err := os.Stat(p)
+					return err
+				},
+				version: func(string) (string, error) { return fullBanner, nil },
+				opkg: func(context.Context) error {
+					t.Fatalf("opkg (a full 30 MB core) must not stand in for %s", flavor)
+					return nil
+				},
+			})
+			if err == nil {
+				t.Fatalf("%s: Ensure should fail when the release is missing", flavor)
+			}
+			if !strings.Contains(err.Error(), "the "+flavor+" build") || !strings.Contains(err.Error(), "404") {
+				t.Errorf("%s: err = %v, want it to name the build and the 404", flavor, err)
+			}
+			if installed {
+				if got := content(t, dest); got != "OLD" {
+					t.Errorf("%s: the running core was touched: %q", flavor, got)
+				}
+			}
+		}
 	}
 }
 
@@ -286,7 +342,7 @@ func TestEnsure_FullFetchFailureStillFallsBackToOpkg(t *testing.T) {
 // internal/config can't import this package (an import cycle), so it spells the
 // flavor names out itself; this keeps the two spellings from drifting.
 func TestFlavorNames_AgreeWithConfig(t *testing.T) {
-	for _, f := range []string{"", FlavorFull, FlavorLite} {
+	for _, f := range []string{"", FlavorFull, FlavorLite, FlavorSuperlite} {
 		if !config.ValidXrayCoreFlavor(f) {
 			t.Errorf("config rejects the flavor %q that xraycore accepts", f)
 		}
@@ -314,6 +370,8 @@ func TestEffectiveFlavor(t *testing.T) {
 		{"explicit wins over an installed lite", Options{Flavor: FlavorFull, version: ver(liteBanner)}, true, FlavorFull},
 		{"explicit lite", Options{Flavor: FlavorLite, version: ver(fullBanner)}, true, FlavorLite},
 		{"none, lite installed: stays lite", Options{version: ver(liteBanner)}, true, FlavorLite},
+		{"none, superlite installed: stays superlite", Options{version: ver(superliteBanner)}, true, FlavorSuperlite},
+		{"none, superlite installed, a tag without it: the smallest there is", Options{Tag: PreviousTag, version: ver(superliteBanner)}, true, FlavorLite},
 		{"none, full installed: the default", Options{version: ver(fullBanner)}, true, ""},
 		{"none, nothing running: the default", Options{version: ver(liteBanner)}, false, ""},
 		{"none, version unreadable: the default", Options{version: func(string) (string, error) { return "", os.ErrNotExist }}, true, ""},

@@ -99,3 +99,54 @@ func TestUpdateCore_ARefusedCoreIsExplainedAndNotPinned(t *testing.T) {
 		t.Errorf("the refused core was pinned: %q", cfg.XrayCoreTag)
 	}
 }
+
+// A router that prefers superlite where that build cannot serve is given lite,
+// with the reason, and keeps its preference.
+func TestCore_AStoredSuperliteGivesWayToLite(t *testing.T) {
+	profile := func(network string) func(*config.Config) {
+		return func(c *config.Config) {
+			c.Profiles = []config.Profile{{Remark: "дом", UUID: "a", Address: "x.example", Port: 443, Encryption: "none", Network: network, Security: "tls", SNI: "x.example"}}
+			c.PrimaryIndex = 0
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		setup  func(*config.Config)
+		args   []string
+		flavor string
+		says   string
+	}{
+		{"it can serve", profile("tcp"), nil, "superlite", ""},
+		{"a tag from before it", profile("tcp"), []string{"v26.11.9"}, "lite", "v26.11.9 нет"},
+		{"a profile it cannot carry", profile("ws"), nil, "lite", "нет WebSocket, а это нужно активному профилю «дом»"},
+		{"the WireGuard transport", func(c *config.Config) { c.WGTransport.Enabled = true }, nil, "lite", "нет WG-транспорта"},
+		{"the TUN transport", func(c *config.Config) { c.TunTransport.Enabled = true }, nil, "lite", "нет TUN-транспорта"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, got, _ := updateCoreHandler(t, "vendored")
+			h.Config.XrayCoreFlavor = xraycore.FlavorSuperlite
+			tc.setup(h.Config)
+			out, err := h.Handle(context.Background(), Command{Action: ActionUpdateCore, Args: tc.args})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Flavor != tc.flavor {
+				t.Errorf("fetched flavor = %q, want %q", got.Flavor, tc.flavor)
+			}
+			if !strings.Contains(out, flavorLabel(tc.flavor)) || !strings.Contains(out, tc.says) || (tc.says == "") != !strings.Contains(out, "⚠️") {
+				t.Errorf("out = %q, want the %s build named and %q", out, tc.flavor, tc.says)
+			}
+			if h.Config.XrayCoreFlavor != xraycore.FlavorSuperlite {
+				t.Errorf("preference = %q, want it kept", h.Config.XrayCoreFlavor)
+			}
+
+			// the repair path takes the same build
+			if _, err := h.Handle(context.Background(), Command{Action: ActionEnsureCore}); err != nil {
+				t.Fatal(err)
+			}
+			if got.Flavor != tc.flavor {
+				t.Errorf("ensure_core fetched %q, want %q", got.Flavor, tc.flavor)
+			}
+		})
+	}
+}

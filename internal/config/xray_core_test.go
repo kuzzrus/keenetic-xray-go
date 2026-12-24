@@ -74,6 +74,9 @@ func coreCheckConfigs(t *testing.T) []coreCheckConfig {
 	}
 	h3Download := json.RawMessage(`{"downloadSettings":{"address":"d.example.com","port":443,"network":"xhttp","security":"tls",` +
 		`"tlsSettings":{"serverName":"d.example.com","alpn":["h3"]},"xhttpSettings":{"path":"/xhttp"}}}`)
+	// written as other programs may write it: the case of "security" is free
+	echDownload := json.RawMessage(`{"downloadSettings":{"address":"d.example.com","port":443,"network":"xhttp","security":"TLS",` +
+		`"tlsSettings":{"serverName":"d.example.com","echConfigList":"https://1.1.1.1/dns-query"},"xhttpSettings":{"path":"/xhttp"}}}`)
 
 	shape := func(name string, opts XrayConfigOptions) coreCheckConfig {
 		return coreCheckConfig{name: name, opts: opts}
@@ -92,6 +95,7 @@ func coreCheckConfigs(t *testing.T) []coreCheckConfig {
 		shape("xhttp-tls-h3", prod(with(func(p *Profile) { xhttpTLS(p); p.ALPN = []string{"h3"} }))),
 		shape("xhttp-tls-h3-h2", prod(with(func(p *Profile) { xhttpTLS(p); p.ALPN = []string{"h3", "h2"} }))),
 		shape("xhttp-tls-h3-download", prod(with(func(p *Profile) { xhttpTLS(p); p.XHTTPExtra = h3Download }))),
+		shape("xhttp-tls-ech-download", prod(with(func(p *Profile) { xhttpTLS(p); p.XHTTPExtra = echDownload }))),
 		shape("xhttp-reality", prod(with(func(p *Profile) { reality(p); p.Network, p.Path, p.Mode = "xhttp", "/x", "auto" }))),
 		shape("grpc-reality", prod(with(func(p *Profile) { reality(p); p.Network, p.ServiceName = "grpc", "grpcsvc" }))),
 		shape("amneziawg", prod(Profile{
@@ -208,6 +212,7 @@ func TestSuperliteLacks(t *testing.T) {
 	want := map[string]string{
 		"ws-tls": "WebSocket", "grpc-reality": "gRPC", "amneziawg": "AmneziaWG",
 		"xhttp-tls-h3": "XHTTP/3 (alpn h3)", "xhttp-tls-h3-download": "XHTTP/3 (alpn h3)",
+		"xhttp-tls-ech-download": SuperliteNoECH,
 	}
 	for _, c := range coreCheckConfigs(t) {
 		if got := c.opts.Outbound.SuperliteLacks(); got != want[c.name] {
@@ -219,10 +224,45 @@ func TestSuperliteLacks(t *testing.T) {
 	if got := p.SuperliteLacks(); got != "" {
 		t.Errorf("xhttp over reality with alpn h3: SuperliteLacks = %q, want none", got)
 	}
-	p = Profile{Network: "xhttp", Security: "tls", XHTTPExtra: json.RawMessage(`{"downloadSettings":"nonsense"}`)}
-	if got := p.SuperliteLacks(); got != "" {
-		t.Errorf("an unreadable extra: SuperliteLacks = %q, want none", got)
+	for download, want := range map[string]string{
+		`"nonsense"`: "",
+		`{"security":"TLS","tlsSettings":{"alpn":["h3"]}}`:                               superliteNoH3,
+		`{"security":"tls","tlsSettings":{"alpn":"h3"}}`:                                 superliteNoH3, // xray takes a string for a list
+		`{"security":"tls","tlsSettings":{"alpn":"h3,h2"}}`:                              "",
+		`{"security":"none","tlsSettings":{"alpn":["h3"]}}`:                              "", // not used without TLS
+		`{"security":"tls","tlsSettings":{"echConfigList":"udp://1.1.1.1"}}`:             SuperliteNoECH,
+		`{"security":"tls","tlsSettings":{"echConfigList":"x.example+udp://1.1.1.1"}}`:   SuperliteNoECH,
+		`{"security":"tls","tlsSettings":{"echConfigList":"AEX+DQBBpQAgACB/example=="}}`: "", // a ready one needs no look-up
+	} {
+		p = Profile{Network: "xhttp", Security: "tls", XHTTPExtra: json.RawMessage(`{"downloadSettings":` + download + `}`)}
+		if got := p.SuperliteLacks(); got != want {
+			t.Errorf("downloadSettings %s: SuperliteLacks = %q, want %q", download, got, want)
+		}
 	}
+}
+
+func TestSuperliteBlocker(t *testing.T) {
+	tcp, ws := validProfile(), validProfile()
+	tcp.Remark, ws.Remark, ws.Network = "tcp", "cdn", "ws"
+	cfg := Default()
+	cfg.Profiles = []Profile{tcp, ws, tcp}
+	check := func(when, wantLacks, wantProfile string) {
+		t.Helper()
+		if lacks, profile := cfg.SuperliteBlocker(); lacks != wantLacks || profile != wantProfile {
+			t.Errorf("%s: SuperliteBlocker = %q, %q, want %q, %q", when, lacks, profile, wantLacks, wantProfile)
+		}
+	}
+
+	cfg.PrimaryIndex, cfg.BackupIndex = 0, 2
+	check("a ws profile that is not active", "", "")
+	cfg.BackupIndex = 1
+	check("a ws backup", "WebSocket", "cdn")
+	cfg.PrimaryIndex, cfg.BackupIndex = -1, -1
+	check("nothing configured", "", "")
+	cfg.TunTransport.Enabled = true
+	check("the TUN transport", SuperliteNoTun, "")
+	cfg.TunTransport.Enabled, cfg.WGTransport.Enabled = false, true
+	check("the WireGuard transport", SuperliteNoWG, "")
 }
 
 // parseCoreSkip reads the KEENETIC_XRAY_CORE_SKIP list and checks every name

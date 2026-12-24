@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -119,6 +120,22 @@ func cmdEnsureXrayCore(args []string) error {
 		return fmt.Errorf("--flavor %s needs this project's own core build: opkg only has the full one, so it can't be combined with --prefer=entware", flavor)
 	}
 
+	// Superlite does not exist for every tag and does not run every config. Asked
+	// for now, it is refused before it is saved. A stored preference gives way to
+	// lite instead: it is applied on every update, and would otherwise keep the
+	// router from ever getting another core.
+	fetch := flavor
+	if flavor == xraycore.FlavorSuperlite {
+		if why := superliteObstacle(cfg, tag); why != "" {
+			if flavorArg != "" {
+				return fmt.Errorf("--flavor superlite: %s -- use --flavor=lite", why)
+			}
+			fetch = xraycore.FlavorLite
+			fmt.Printf("superlite is this router's choice, but %s: taking lite\n", why)
+		}
+	}
+
+	prevTag, prevFlavor := cfg.XrayCoreTag, cfg.XrayCoreFlavor
 	if (explicit && tag != cfg.XrayCoreTag) || (flavorArg != "" && flavor != cfg.XrayCoreFlavor) {
 		if explicit {
 			cfg.XrayCoreTag = tag
@@ -138,7 +155,7 @@ func cmdEnsureXrayCore(args []string) error {
 		Dest:    xrayBinaryPath(),
 		Prefer:  prefer,
 		Tag:     tag,
-		Flavor:  flavor,
+		Flavor:  fetch,
 		Force:   explicit,
 		BaseURL: os.Getenv("KEENETIC_XRAY_CORE_BASE_URL"), // "" -> the real release URL; overridable for a fork or tests
 		Accepts: failover.CoreAccepts(ctx, cfg, xrayBinaryPath()),
@@ -147,17 +164,42 @@ func cmdEnsureXrayCore(args []string) error {
 		fmt.Fprintf(os.Stderr, "keenetic-xray: %s\n", coreTooOldMessage(v))
 	}
 	if err != nil {
+		// A failed download is worth another try with the same choice, which is why
+		// it was saved first. A core that refuses this router's config is not.
+		var refused *xraycore.ConfigRefusedError
+		if errors.As(err, &refused) && (cfg.XrayCoreTag != prevTag || cfg.XrayCoreFlavor != prevFlavor) {
+			cfg.XrayCoreTag, cfg.XrayCoreFlavor = prevTag, prevFlavor
+			if serr := cfg.Save(configPath()); serr != nil {
+				fmt.Fprintf(os.Stderr, "keenetic-xray: restoring the xray-core choice: %v\n", serr)
+			}
+		}
 		return fmt.Errorf("ensuring xray-core: %w", err)
 	}
 	shown := tag
 	if shown == "" {
 		shown = xraycore.DefaultTag
 	}
-	if flavor != "" {
-		shown += ", " + flavor
+	if fetch != "" {
+		shown += ", " + fetch
 	}
 	fmt.Printf("xray-core ready (%s, %s) at %s\n", src, shown, xrayBinaryPath())
 	return nil
+}
+
+// superliteObstacle says why the superlite build of tag ("" = the default)
+// cannot serve this router, or "" when it can.
+func superliteObstacle(cfg *config.Config, tag string) string {
+	if xraycore.NearestFlavor(tag, xraycore.FlavorSuperlite) != xraycore.FlavorSuperlite {
+		return fmt.Sprintf("there is no such build of %s, they start at %s", tag, xraycore.SuperliteSince)
+	}
+	switch lacks, profile := cfg.SuperliteBlocker(); {
+	case lacks == "":
+		return ""
+	case profile == "":
+		return fmt.Sprintf("that build has no %s, which is on here", lacks)
+	default:
+		return fmt.Sprintf("that build has no %s, which the active profile %q needs", lacks, profile)
+	}
 }
 
 // coreTooOldMessage is what to say about an installed core that cannot read the

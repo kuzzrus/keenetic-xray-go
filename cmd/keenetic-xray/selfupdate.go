@@ -233,9 +233,24 @@ var rollbackConfirmDelay = 20 * time.Second
 // without a router.
 var (
 	watchdogDaemonAlive = func() bool { _, err := runningDaemonPID(); return err == nil }
-	watchdogOpkgBusy    = func() bool { return processNamed("opkg") }
+	watchdogBusy        = plannedDowntime
 	watchdogSleep       = time.Sleep
 )
+
+// plannedDowntime names what has stopped the daemon for a while and is going to
+// start it again, "" when nothing has. The shell in which the bot replaces the
+// core on a tight flash (botcontrol.coreSwapScript) counts from its first moment
+// to its last: the whole script is in its command line. An xray started in the
+// middle of that keeps the space that the new core is about to be written to.
+func plannedDowntime() string {
+	switch {
+	case processNamed("opkg"):
+		return "opkg is running (an install or update in progress)"
+	case processMentions("ensure-xray-core"):
+		return "the xray core is being replaced"
+	}
+	return ""
+}
 
 type watchdogAction int
 
@@ -253,16 +268,15 @@ const (
 // init script didn't implement, so it said "down" on every tick (BOOT-02).
 // Inside the rollback window after an update, a healthy new version was
 // then rolled back (N1). Now: a daemon that is actually running (its own
-// pidfile, verified) is left alone; so is anything while opkg runs,
-// since an install in progress legitimately has the daemon stopped for a
-// while; and a rollback needs the daemon found dead twice,
-// rollbackConfirmDelay apart.
+// pidfile, verified) is left alone; so is anything while an install or a
+// swap of the core has it stopped for a while (plannedDowntime); and a
+// rollback needs the daemon found dead twice, rollbackConfirmDelay apart.
 func decideWatchdog(markerFresh bool) (watchdogAction, string) {
 	if watchdogDaemonAlive() {
 		return watchdogLeaveAlone, "the daemon is running -- nothing to do"
 	}
-	if watchdogOpkgBusy() {
-		return watchdogLeaveAlone, "opkg is running (an install or update in progress) -- not touching the daemon mid-way"
+	if busy := watchdogBusy(); busy != "" {
+		return watchdogLeaveAlone, busy + " -- not touching the daemon mid-way"
 	}
 	if !markerFresh {
 		return watchdogStart, ""
@@ -271,8 +285,8 @@ func decideWatchdog(markerFresh bool) (watchdogAction, string) {
 	if watchdogDaemonAlive() {
 		return watchdogLeaveAlone, "the daemon came up while confirming -- no rollback"
 	}
-	if watchdogOpkgBusy() {
-		return watchdogLeaveAlone, "opkg started while confirming -- no rollback"
+	if busy := watchdogBusy(); busy != "" {
+		return watchdogLeaveAlone, busy + " by now -- no rollback"
 	}
 	return watchdogRollback, ""
 }
@@ -325,6 +339,17 @@ func cmdWatchdogRestartHook(args []string) error {
 // processNamed reports whether any running process's /proc/<pid>/comm
 // is name. False wherever /proc isn't there (off Linux).
 func processNamed(name string) bool {
+	return anyProcess("comm", func(comm string) bool { return strings.TrimSpace(comm) == name })
+}
+
+// processMentions reports whether text is in the command line of any running
+// process, be it in the middle of a script that a shell was given with -c.
+func processMentions(text string) bool {
+	return anyProcess("cmdline", func(cmdline string) bool { return strings.Contains(cmdline, text) })
+}
+
+// anyProcess reports whether match holds for this file of any /proc/<pid>.
+func anyProcess(file string, match func(string) bool) bool {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return false
@@ -333,7 +358,7 @@ func processNamed(name string) bool {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
 		}
-		if b, err := os.ReadFile("/proc/" + e.Name() + "/comm"); err == nil && strings.TrimSpace(string(b)) == name {
+		if b, err := os.ReadFile("/proc/" + e.Name() + "/" + file); err == nil && match(string(b)) {
 			return true
 		}
 	}

@@ -206,6 +206,13 @@ type Options struct {
 	// and nothing falls back to full behind the caller's back.
 	Flavor string
 
+	// Smaller are the flavors to go down to, in this order, when the flash has no
+	// room for the full one, no core runs here yet and no Flavor was named. As long
+	// as there is a smaller one left, a core has to leave 2 MB free. Instead, when
+	// set, is told of every step.
+	Smaller []string
+	Instead func(flavor string, why *FlashTightError)
+
 	// StageDir is where a download is staged when the flash around Dest
 	// cannot hold the new core next to the old one: "" -> os.TempDir(), which
 	// on a router is a RAM-backed tmpfs.
@@ -259,6 +266,9 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 	// Whether a core already runs here: what an upgrade starts from, and what
 	// must not be replaced by anything but a verified download.
 	running := smoke(dest) == nil
+	if running || opts.Flavor != "" {
+		opts.Smaller = nil
+	}
 	opts.Flavor = effectiveFlavor(opts, dest, running)
 
 	if !opts.Force && running {
@@ -282,6 +292,14 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 
 	if opts.Prefer != "entware" {
 		err := installVendored(ctx, opts, dest, smoke)
+		var tight *FlashTightError
+		for len(opts.Smaller) > 0 && errors.As(err, &tight) && tight.TooBig {
+			opts.Flavor, opts.Smaller = opts.Smaller[0], opts.Smaller[1:]
+			if opts.Instead != nil {
+				opts.Instead(opts.Flavor, tight)
+			}
+			err = installVendored(ctx, opts, dest, smoke)
+		}
 		if err == nil {
 			return "vendored", nil
 		}
@@ -290,7 +308,6 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 		// core that runs is never traded for opkg's on a failed upgrade: a flavor
 		// or tag switch that cannot be fetched leaves it alone. A router that is
 		// short of flash has no room for opkg's core either.
-		var tight *FlashTightError
 		if opts.Prefer == "vendored" || IsSmall(opts.Flavor) || running || errors.As(err, &tight) {
 			return "", err
 		}
@@ -464,7 +481,7 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 	defer resp.Body.Close()
 
 	need := assetSize(resp.ContentLength)
-	if free, ferr := freeBytes(opts, dir); ferr == nil && free < need+flashHeadroom {
+	if free, ferr := freeBytes(opts, dir, need+flashHeadroom); ferr == nil && free < need+flashHeadroom {
 		return installTight(opts, dest, resp, assetURL, name, base, wantSum, need, free, smoke)
 	}
 

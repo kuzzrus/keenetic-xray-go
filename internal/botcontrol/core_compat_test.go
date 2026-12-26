@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -225,5 +226,74 @@ func TestCore_AStoredSuperliteGivesWayToLite(t *testing.T) {
 				t.Errorf("ensure_core fetched %q, want %q", got.Flavor, tc.flavor)
 			}
 		})
+	}
+}
+
+var tooBig = &xraycore.FlashTightError{Dir: "/opt/sbin", Free: 7 << 20, Need: 13 << 20, TooBig: true}
+
+func TestSmallerFlavors(t *testing.T) {
+	for _, tc := range []struct {
+		network, tag string
+		want         []string
+	}{
+		{"tcp", "", []string{"lite", "superlite"}},
+		{"tcp", "v26.11.9", []string{"lite"}}, // from before superlite
+		{"ws", "", []string{"lite"}},          // what superlite has no code for
+	} {
+		cfg := config.Default()
+		cfg.Profiles = []config.Profile{{Remark: "дом", UUID: "a", Address: "x.example", Port: 443, Encryption: "none", Network: tc.network, Security: "none"}}
+		cfg.PrimaryIndex = 0
+		if got := SmallerFlavors(cfg, tc.tag); !slices.Equal(got, tc.want) {
+			t.Errorf("SmallerFlavors(%s, %q) = %v, want %v", tc.network, tc.tag, got, tc.want)
+		}
+	}
+}
+
+// The repair of a router whose flash is too small for the full core puts there
+// the biggest that fits, and says so.
+func TestEnsureCore_SaysWhatItTookInstead(t *testing.T) {
+	h, _, _ := updateCoreHandler(t, "vendored")
+	h.ensureCoreFn = func(_ context.Context, o xraycore.Options) (string, error) {
+		if o.Flavor != "" || !slices.Equal(o.Smaller, []string{"lite", "superlite"}) {
+			t.Errorf("asked for flavor %q or %v", o.Flavor, o.Smaller)
+		}
+		for _, f := range o.Smaller {
+			o.Instead(f, tooBig)
+		}
+		return "vendored", nil
+	}
+	out, err := h.Handle(context.Background(), Command{Action: ActionEnsureCore})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"полное ядро не поместится (с запасом нужно 13.0 МБ, а на /opt/sbin найдётся 7.0), вместо него — облегчённое",
+		"облегчённое ядро не поместится", "вместо него — супер-лёгкое",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("the answer lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+// A core that will not fit is refused in plain words, and the daemon is not
+// stopped for it.
+func TestCore_OneThatDoesNotFitIsRefused(t *testing.T) {
+	for _, cmd := range []Command{
+		{Action: ActionUpdateCore, Args: []string{"full"}},
+		{Action: ActionEnsureCore},
+	} {
+		var scripts []string
+		h, cfgPath := tightHandler(t, tooBig, &scripts)
+		_, err := h.Handle(context.Background(), cmd)
+		if err == nil || !strings.Contains(err.Error(), "не поместится") || !strings.Contains(err.Error(), "13.0 МБ") {
+			t.Errorf("%s: err = %v, want the refusal with what it needs", cmd.Action, err)
+		}
+		if len(scripts) != 0 {
+			t.Errorf("%s: the daemon would be stopped for nothing: %v", cmd.Action, scripts)
+		}
+		if _, err := os.Stat(cfgPath); err == nil || h.Config.XrayCoreFlavor != "" {
+			t.Errorf("%s: the choice was stored", cmd.Action)
+		}
 	}
 }

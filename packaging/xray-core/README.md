@@ -229,14 +229,23 @@ copy, removed, and the new one written into the space it frees — read back
 against its sha256, smoke-tested again, renamed into place; a failed write
 puts the old core back. Three limits are reported rather than worked around
 (`xraycore.FlashTightError`, and `opkg` is never the fallback for it, its
-core is bigger still): the staging directory has no room either; or **xray is
-running from the old core**, which keeps the file's space until it exits and
-cannot be overwritten (ETXTBSY). The package upgrade is the case that works
-by itself — `prerm` stops the daemon before `postinst` runs
-`ensure-xray-core` — and the bot's `/update_core` stops the daemon, replaces
-the core and starts it again in a detached shell
-(`/tmp/keenetic-xray-core-swap.log`). `install.sh` keeps the downloaded `.ipk`
-in `/tmp` instead of `/opt` when `/opt` has under 40 MB free.
+core is bigger still): the new core does not fit even in place of the old one
+(`TooBig`, said before anything is downloaded or stopped); the staging directory
+has no room either; or **xray is running from the old core**, which keeps the
+file's space until it exits and cannot be overwritten (ETXTBSY). The package
+upgrade is the case that works by itself — `prerm` stops the daemon before
+`postinst` runs `ensure-xray-core` — and the bot's `/update_core` stops the
+daemon, replaces the core and starts it again in a detached shell
+(`/tmp/keenetic-xray-core-swap.log`). The watchdog leaves the daemon alone for as
+long as that shell runs, and the old core is removed only after another look at
+whether xray is running from it: one started in the middle of a swap used to
+leave the router without either core. `install.sh` keeps the downloaded `.ipk` in
+`/tmp` instead of `/opt` when `/opt` has under 40 MB free.
+
+A router that has no core and has named no flavor goes down from full to lite to
+superlite (`Options.Smaller`, `botcontrol.SmallerFlavors`) until one leaves 2 MB
+free; the last of them may leave less. The step is not stored as a choice, and a
+small core stays small on updates anyway.
 
 ## Trust
 

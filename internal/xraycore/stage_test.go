@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -168,6 +169,143 @@ func TestInstallTight_ARunningCoreIsLeftAloneAndReported(t *testing.T) {
 	e.noLeftovers()
 }
 
+// The download takes minutes on a slow line, and the watchdog looks every two. The
+// xray of a daemon that it starts keeps the space of the old core: removed then, it
+// frees nothing, the new one cannot be written nor the old one put back
+// (2026-12-26, a router left with no core at all).
+func TestInstallTight_AnXrayStartedDuringTheDownloadKeepsTheOldCore(t *testing.T) {
+	e := newTightEnv(t, true)
+	base, _ := fakeRelease(t, DefaultTag, "NEW-CORE")
+	opts := e.opts(base)
+	inner := opts.smoke
+	opts.smoke = func(p string) error {
+		if strings.HasPrefix(p, e.stage) {
+			e.running = true
+		}
+		return inner(p)
+	}
+	_, err := Ensure(context.Background(), opts)
+	var tight *FlashTightError
+	if !errors.As(err, &tight) || !tight.InUse {
+		t.Fatalf("err = %v, want a FlashTightError with InUse", err)
+	}
+	if got := e.read(); got != "OLD" {
+		t.Errorf("core = %q, want the old one still there", got)
+	}
+	e.noLeftovers()
+}
+
+// A core that does not fit even in place of the old one is refused before anybody
+// stops xray for it: it says so, not that xray is in the way.
+func TestInstallTight_ACoreThatCannotFitIsRefusedFirst(t *testing.T) {
+	big := strings.Repeat("N", 300<<10)
+	for _, tc := range []struct {
+		name  string
+		old   int   // size of the installed core, 0 for none
+		flash int64 // free
+		fits  bool
+	}{
+		{"no core, no room", 0, 700 << 10, false},
+		{"no core, just enough", 0, 812 << 10, true},
+		{"the old one is too small a place", 100 << 10, 600 << 10, false},
+		{"the old one makes the room", 200 << 10, 612 << 10, true},
+		{"an update of the same size where next to nothing is free", 300 << 10, 1 << 10, true},
+		{"a bigger one there", 299 << 10, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTightEnv(t, tc.old > 0)
+			if tc.old > 0 {
+				if err := os.WriteFile(e.dest, []byte(strings.Repeat("O", tc.old)), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := e.read()
+			e.flash, e.ram = tc.flash, 100<<20
+			e.running = tc.old > 0 && !tc.fits // no reason to stop it
+			base, _ := fakeRelease(t, DefaultTag, big)
+			opts := e.opts(base)
+			opts.Prefer = ""
+			opts.opkg = func(context.Context) error { t.Fatal("opkg's core is bigger still"); return nil }
+
+			_, err := Ensure(context.Background(), opts)
+			if tc.fits {
+				if err != nil || e.read() != big {
+					t.Errorf("err = %v, want it installed", err)
+				}
+				return
+			}
+			var tight *FlashTightError
+			if !errors.As(err, &tight) || !tight.TooBig || tight.InUse || tight.RAMFull {
+				t.Fatalf("err = %v, want a FlashTightError with TooBig", err)
+			}
+			if want := tc.flash + int64(tc.old); tight.Free != want || tight.Need < int64(len(big)) {
+				t.Errorf("Free = %d, Need = %d, want what can be had (%d) and more than the core", tight.Free, tight.Need, want)
+			}
+			if e.read() != before {
+				t.Error("the installed core was touched")
+			}
+			e.noLeftovers()
+		})
+	}
+}
+
+// Where nobody has named a build, the full one gives way to one that fits -- and
+// 2 MB have to stay free as long as there is a smaller one to go to.
+func TestEnsure_TakesTheBiggestBuildThatFits(t *testing.T) {
+	banner := map[string]string{"": fullBanner, FlavorLite: liteBanner, FlavorSuperlite: superliteBanner}
+	both := []string{FlavorLite, FlavorSuperlite}
+	for _, tc := range []struct {
+		name    string
+		smaller []string
+		flavor  string
+		running bool
+		flash   int64
+		want    string // the flavor installed
+		steps   []string
+		fails   bool
+	}{
+		{"room for the full one", both, "", false, 3 << 20, "", nil, false},
+		{"down to the last", both, "", false, 1 << 20, FlavorSuperlite, both, false},
+		{"superlite cannot serve", []string{FlavorLite}, "", false, 1 << 20, FlavorLite, []string{FlavorLite}, false},
+		{"nothing fits", both, "", false, 100 << 10, "", both, true},
+		{"named: that one or none", both, FlavorLite, false, 100 << 10, "", nil, true},
+		{"a core that runs is not traded for a smaller one", both, "", true, 0, "", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTightEnv(t, tc.running)
+			e.flash = tc.flash
+			base, _ := fakeRelease(t, DefaultTag, "NEW-CORE")
+			opts := e.opts(base)
+			taken, steps := tc.flavor, []string(nil)
+			opts.Force, opts.Prefer, opts.Flavor, opts.Smaller = tc.running, "", tc.flavor, tc.smaller
+			opts.opkg = func(context.Context) error { t.Fatal("opkg's core is bigger still"); return nil }
+			opts.version = func(string) (string, error) { return banner[taken], nil }
+			opts.Instead = func(flavor string, why *FlashTightError) {
+				if !why.TooBig {
+					t.Errorf("a step down to %s for another reason: %v", flavor, why)
+				}
+				taken = flavor
+				steps = append(steps, flavor)
+			}
+
+			src, err := Ensure(context.Background(), opts)
+			if !slices.Equal(steps, tc.steps) {
+				t.Errorf("steps = %v, want %v", steps, tc.steps)
+			}
+			if tc.fails {
+				var tight *FlashTightError
+				if !errors.As(err, &tight) || !tight.TooBig {
+					t.Errorf("err = %v, want a FlashTightError with TooBig", err)
+				}
+				return
+			}
+			if err != nil || src != "vendored" || taken != tc.want || e.read() != "NEW-CORE" {
+				t.Errorf("Ensure = (%q, %v) with %q in place, want %q", src, err, taken, tc.want)
+			}
+		})
+	}
+}
+
 func TestInstallTight_NoRoomInRAMEither(t *testing.T) {
 	e := newTightEnv(t, true)
 	e.ram = 1 << 20 // below the download plus headroom
@@ -313,6 +451,8 @@ func TestFlashTightError_Messages(t *testing.T) {
 	inUse.InUse = true
 	ram := base
 	ram.RAMFull = true
+	big := base
+	big.TooBig = true
 	for _, tc := range []struct {
 		name string
 		err  *FlashTightError
@@ -321,6 +461,7 @@ func TestFlashTightError_Messages(t *testing.T) {
 		{"plain", &base, []string{"/opt/sbin", "3.0 MB free", "10.0 MB needed"}},
 		{"in use", &inUse, []string{"xray is running", "stop the keenetic-xray service", "ensure-xray-core"}},
 		{"ram full", &ram, []string{"stage the download in RAM", "1.0 MB free"}},
+		{"too big", &big, []string{"does not fit in /opt/sbin", "needs 10.0 MB", "no more than 3.0 MB", "--flavor=superlite"}},
 	} {
 		msg := tc.err.Error()
 		for _, w := range tc.want {

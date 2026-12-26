@@ -7,6 +7,8 @@ import (
 	"os"
 )
 
+func syncDisks() {}
+
 // FreeBytes is a stub for non-unix platforms (a Windows dev machine). The
 // daemon only ever runs on Linux, so this exists purely to keep the
 // package buildable off-target. It reports an implausibly large amount of

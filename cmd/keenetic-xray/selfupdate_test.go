@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -217,9 +219,9 @@ func TestWatchPostUpdate_StaleMarkerTidiedSilently(t *testing.T) {
 }
 
 // stubWatchdog replaces decideWatchdog's view of the system: alive and
-// opkg answer successive calls from the given sequences (the last value
+// busy answer successive calls from the given sequences (the last value
 // repeats), and the confirmation pause is recorded instead of slept.
-func stubWatchdog(t *testing.T, alive, opkg []bool) (slept *bool) {
+func stubWatchdog(t *testing.T, alive, busy []bool) (slept *bool) {
 	t.Helper()
 	next := func(seq []bool) func() bool {
 		i := 0
@@ -229,12 +231,48 @@ func stubWatchdog(t *testing.T, alive, opkg []bool) (slept *bool) {
 			return v
 		}
 	}
-	origAlive, origOpkg, origSleep := watchdogDaemonAlive, watchdogOpkgBusy, watchdogSleep
-	t.Cleanup(func() { watchdogDaemonAlive, watchdogOpkgBusy, watchdogSleep = origAlive, origOpkg, origSleep })
+	origAlive, origBusy, origSleep := watchdogDaemonAlive, watchdogBusy, watchdogSleep
+	t.Cleanup(func() { watchdogDaemonAlive, watchdogBusy, watchdogSleep = origAlive, origBusy, origSleep })
 	var s bool
-	watchdogDaemonAlive, watchdogOpkgBusy = next(alive), next(opkg)
+	watchdogDaemonAlive = next(alive)
+	isBusy := next(busy)
+	watchdogBusy = func() string {
+		if isBusy() {
+			return "opkg is running"
+		}
+		return ""
+	}
 	watchdogSleep = func(time.Duration) { s = true }
 	return &s
+}
+
+// The bot replaces the core of a router with a tight flash in a detached shell
+// that stops the daemon first (botcontrol.coreSwapScript). A daemon started in the
+// middle of that by the watchdog left the router without any core (2026-12-26).
+func TestPlannedDowntime_ACoreSwapCountsFromTheFirstMomentOfItsShell(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("needs /proc")
+	}
+	if busy := plannedDowntime(); busy != "" {
+		t.Skip("something of the kind is going on here:", busy)
+	}
+	// the shell has not got to the command yet
+	swap := exec.Command("sh", "-c", "( sleep 30; '/opt/sbin/keenetic-xray' internal ensure-xray-core --flavor=lite; echo started ) >/dev/null 2>&1")
+	if err := swap.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = swap.Process.Kill(); _ = swap.Wait() })
+	if busy := plannedDowntime(); !strings.Contains(busy, "core") {
+		t.Errorf("plannedDowntime = %q while the core is being replaced", busy)
+	}
+	origAlive := watchdogDaemonAlive
+	t.Cleanup(func() { watchdogDaemonAlive = origAlive })
+	watchdogDaemonAlive = func() bool { return false }
+	for _, fresh := range []bool{false, true} {
+		if got, why := decideWatchdog(fresh); got != watchdogLeaveAlone {
+			t.Errorf("fresh marker %v: got %v (%s), want the daemon left alone", fresh, got, why)
+		}
+	}
 }
 
 // TestDecideWatchdog is N1 (2026-09-27 external review): the hook used
@@ -245,7 +283,7 @@ func TestDecideWatchdog(t *testing.T) {
 	cases := []struct {
 		name       string
 		alive      []bool
-		opkg       []bool
+		busy       []bool
 		fresh      bool
 		want       watchdogAction
 		wantPaused bool
@@ -256,11 +294,11 @@ func TestDecideWatchdog(t *testing.T) {
 		{"down, no marker: plain restart", []bool{false}, []bool{false}, false, watchdogStart, false},
 		{"down twice with a fresh marker: rollback", []bool{false, false}, []bool{false}, true, watchdogRollback, true},
 		{"came up while confirming", []bool{false, true}, []bool{false}, true, watchdogLeaveAlone, true},
-		{"opkg started while confirming", []bool{false, false}, []bool{false, true}, true, watchdogLeaveAlone, true},
+		{"an install started while confirming", []bool{false, false}, []bool{false, true}, true, watchdogLeaveAlone, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			slept := stubWatchdog(t, c.alive, c.opkg)
+			slept := stubWatchdog(t, c.alive, c.busy)
 			got, why := decideWatchdog(c.fresh)
 			if got != c.want {
 				t.Errorf("got %v (%s), want %v", got, why, c.want)

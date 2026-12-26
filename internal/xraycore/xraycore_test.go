@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -33,6 +34,7 @@ func fakeRelease(t *testing.T, tag, payload string) (baseURL, assetName string) 
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/"+tag+"/"+assetName, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload))) // as the real host does
 		fmt.Fprint(w, payload)
 	})
 	mux.HandleFunc("/"+tag+"/"+assetName+".sha256", func(w http.ResponseWriter, r *http.Request) {

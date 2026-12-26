@@ -350,3 +350,33 @@ func TestStore_AwaitResult_ContextCancelled(t *testing.T) {
 		t.Errorf("AwaitResult with cancelled context = %+v, %v, want ok=false", result, ok)
 	}
 }
+
+func TestStore_EnqueueOnce(t *testing.T) {
+	s, err := LoadStore(filepath.Join(t.TempDir(), "queue.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.EnqueueOnce("r1", ActionSelfUpdate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := s.EnqueueOnce("r1", ActionSelfUpdate); err != nil || again != first {
+		t.Errorf("a second one = %q, %v; want the first, %q", again, err, first)
+	}
+	other, _ := s.EnqueueOnce("r1", ActionStatus)
+	if n := s.PendingCount("r1"); n != 2 || other == first {
+		t.Errorf("%d commands queued, want 2: another action is another command", n)
+	}
+	if !s.Queued("r1", first) || s.Queued("r2", first) {
+		t.Error("Queued: want the command with its own router, before it is fetched")
+	}
+	if cmd, err := s.Dequeue("r1"); err != nil || cmd.ID != first {
+		t.Fatalf("Dequeue = %+v, %v", cmd, err)
+	}
+	if s.Queued("r1", first) {
+		t.Error("Queued still says so after the router has fetched it")
+	}
+	if next, err := s.EnqueueOnce("r1", ActionSelfUpdate); err != nil || next == first {
+		t.Errorf("after the first was fetched = %q, %v; want a new one", next, err)
+	}
+}

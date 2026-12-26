@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -79,15 +80,19 @@ func updateConfirmKB(id string) inlineKeyboard {
 // triggerServerUpdate touches the file the systemd .path unit watches.
 // The root oneshot it fires re-runs server-install.sh; the control-server
 // process is restarted out from under this one, so there's no result to
-// report back beyond "queued".
-func (b *TelegramBot) triggerServerUpdate() string {
+// report back beyond "queued". The rest is up to the next process
+// (ServerStarted), which is told what chat to answer.
+func (b *TelegramBot) triggerServerUpdate(chatID int64) string {
 	if b.SelfUpdatePath == "" {
 		return "самообновление сервера не настроено (нужен server-install.sh начиная с v0.4.4)"
 	}
+	by := b.SelfUpdatePath + serverUpdateBy
+	_ = os.WriteFile(by, []byte(strconv.FormatInt(chatID, 10)), 0o644) // best-effort: a newer version is announced without it
 	if err := os.WriteFile(b.SelfUpdatePath, []byte("update\n"), 0o644); err != nil {
+		_ = os.Remove(by)
 		return "не удалось запросить обновление: " + err.Error()
 	}
-	return "⬆️ обновление сервера запущено — переустановка и рестарт через несколько секунд.\nПосле него бот ответит на /menu уже новой версией."
+	return "⬆️ обновление сервера запущено — переустановка и рестарт через несколько секунд.\nПосле него бот напишет сюда и предложит обновить агенты на роутерах."
 }
 
 func sourcesScreenText(id string) string {
@@ -529,7 +534,11 @@ func (b *TelegramBot) handleCallback(ctx context.Context, cb tgCallbackQuery) {
 			{{Text: "↩️ Отмена", CallbackData: "menu"}},
 		}})
 	case data == "svupyes":
-		b.editCB(ctx, cb, b.triggerServerUpdate(), backKB("menu"))
+		b.editCB(ctx, cb, b.triggerServerUpdate(cb.Message.Chat.ID), backKB("menu"))
+	case data == "updallyes":
+		b.updateAllYes(ctx, cb)
+	case data == "updallno":
+		b.updateAllNo(ctx, cb)
 	case data == "routers":
 		b.editCB(ctx, cb, b.listRouters(), b.routersListKB())
 	case data == "add":

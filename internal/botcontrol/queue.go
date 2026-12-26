@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -107,7 +108,33 @@ func newStoreState() storeState {
 func (s *Store) Enqueue(routerID, action string, args []string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.enqueueLocked(routerID, action, args)
+}
 
+// EnqueueOnce is Enqueue for a command without arguments that is no use twice in a
+// row: if one is still waiting for the router, it returns that one's ID. A router
+// that has been away would else come back to as many updates as it has missed.
+func (s *Store) EnqueueOnce(routerID, action string) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, cmd := range s.routerLocked(routerID).Pending {
+		if cmd.Action == action && len(cmd.Args) == 0 {
+			return cmd.ID, nil
+		}
+	}
+	return s.enqueueLocked(routerID, action, nil)
+}
+
+// Queued reports whether commandID is still waiting for routerID to fetch it.
+func (s *Store) Queued(routerID, commandID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rs, ok := s.state.Routers[routerID]
+	return ok && slices.ContainsFunc(rs.Pending, func(cmd Command) bool { return cmd.ID == commandID })
+}
+
+// enqueueLocked is Enqueue; caller must hold s.mu.
+func (s *Store) enqueueLocked(routerID, action string, args []string) (string, error) {
 	cmd := Command{ID: newCommandID(), Action: action, Args: args, Queued: time.Now()}
 	rs := s.routerLocked(routerID)
 	rs.Pending = append(rs.Pending, cmd)

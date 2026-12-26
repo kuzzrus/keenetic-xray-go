@@ -56,6 +56,37 @@ func TestAppUpdateWatcher_Consider_RenotifiesOnANewerTarget(t *testing.T) {
 	}
 }
 
+// What the bot has just asked about (TelegramBot.ServerStarted) is not repeated;
+// the server writes its version without the "v" that a release's tag has.
+func TestAppUpdateWatcher_Run_LeavesOutWhatHasBeenAnnounced(t *testing.T) {
+	store := newBotStore(t)
+	for _, id := range []string{"asked", "missed"} {
+		mustRegister(t, store, id)
+		if err := store.SetStatus(id, "agent: 0.29.0 (aaa)\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := make(chan string, 4)
+	run := func(announced string) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		w := &AppUpdateWatcher{
+			Store: store, Checker: &updatecheck.Checker{BaseURL: fakeAppReleaseServer(t, "v0.29.3")}, CurrentVersion: "0.29.3",
+			Notify:    func(subject, _, _ string) { calls <- subject; cancel() },
+			Announced: map[string]string{"asked": announced},
+		}
+		w.Run(ctx)
+	}
+	run("0.29.3")
+	if got := <-calls; got != "missed" || len(calls) != 0 {
+		t.Errorf("notified about %q and %d more, want missed alone", got, len(calls))
+	}
+	run("0.29.2") // there is a newer one by now
+	if got := <-calls; got != "asked" {
+		t.Errorf("notified about %q first, want asked", got)
+	}
+}
+
 func TestAppUpdateWatcher_Consider_SkipsWhenNotBehind(t *testing.T) {
 	var calls int
 	w := &AppUpdateWatcher{Notify: func(string, string, string) { calls++ }}

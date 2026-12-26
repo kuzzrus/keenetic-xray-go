@@ -20,6 +20,9 @@ import (
 // core: a full one and its successor, side by side for an update, take ~24 MB.
 const tightFlash = 25 << 20
 
+// flashRoom is the free space on /opt. A variable for the tests.
+var flashRoom = func() (int64, error) { return diskspace.Room(optPath(), tightFlash) }
+
 // coreOption is a line of the wizard's core menu.
 type coreOption struct {
 	tag, flavor string // what it stores in the config; tag "" is the default one
@@ -73,8 +76,9 @@ func coreOptions(cfg *config.Config) (opts []coreOption, current int) {
 }
 
 // askXrayCore shows the core menu and returns the arguments for the answer. Enter
-// is what the router is set to; asked again, after a core that did not work out,
-// it is "leave it", and ok is false.
+// is what the router is set to -- on a tight flash with no core on it yet, the
+// biggest one that fits, which ensureXrayCore finds out; asked again, after a core
+// that did not work out, it is "leave it", and ok is false.
 func askXrayCore(reader *bufio.Reader, cfg *config.Config, again bool) (args []string, ok bool) {
 	opts, current := coreOptions(cfg)
 	fmt.Printf("\nКакое ядро xray поставить (сейчас: %s):\n", coreSummary(cfg))
@@ -84,16 +88,19 @@ func askXrayCore(reader *bufio.Reader, cfg *config.Config, again bool) (args []s
 		}
 		fmt.Printf("  %d) %s\n", i+1, o.text)
 	}
-	if free, err := diskspace.FreeBytes(optPath()); err == nil && free < tightFlash {
+	enter := "оставить " + cfg.XrayCoreTag
+	if free, err := flashRoom(); err == nil && free < tightFlash {
 		fmt.Printf("  На %s свободно всего %d МБ — лучше одно из небольших.\n", optPath(), free>>20)
-	}
-	prompt := "[номер — поставить другое, Enter — дальше] > "
-	if !again {
-		enter := "оставить " + cfg.XrayCoreTag
-		if current >= 0 {
-			enter = strconv.Itoa(current + 1)
+		if _, err := xraycore.CachedVersion(xrayBinaryPath()); err != nil && cfg.XrayCoreTag == "" && cfg.XrayCoreFlavor == "" {
+			enter, current = "самое большое из тех, что поместятся", -1
 		}
-		prompt = "[Enter — " + enter + "] > "
+	}
+	if current >= 0 {
+		enter = strconv.Itoa(current + 1)
+	}
+	prompt := "[Enter — " + enter + "] > "
+	if again {
+		prompt = "[номер — поставить другое, Enter — дальше] > "
 	}
 	for {
 		fmt.Print(prompt)
@@ -156,7 +163,7 @@ func promptXrayCore(reader *bufio.Reader, cfg *config.Config) {
 		}
 		switch {
 		case err != nil:
-			fmt.Println("  не вышло:", err)
+			fmt.Println("  не вышло:", cmp.Or(botcontrol.CoreTooBig(err), err))
 		case refused != nil:
 			fmt.Println("  ⚠️ ядро стоит, но не принимает конфиг этого роутера, туннель на нём не поднимется. Ответ ядра:", refused)
 			fmt.Println("     Попробуй другое. Если не берёт ни новое, ни прежнее, дело в самой ссылке.")

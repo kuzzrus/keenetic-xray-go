@@ -1,6 +1,7 @@
 package botcontrol
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 
@@ -111,6 +112,36 @@ func SuperliteObstacle(cfg *config.Config, tag string) string {
 		return fmt.Sprintf("в супер-лёгком ядре нет %s, а здесь он включён", lacksName(lacks))
 	}
 	return fmt.Sprintf("в супер-лёгком ядре нет %s, а это нужно активному профилю «%s»", lacksName(lacks), profile)
+}
+
+// SmallerFlavors are the builds of tag ("" = the default) that run cfg as well as
+// the full one does, the bigger first: what to take where nobody has named a
+// build and the flash has no room for the full one (xraycore.Options.Smaller).
+func SmallerFlavors(cfg *config.Config, tag string) []string {
+	if SuperliteObstacle(cfg, tag) != "" {
+		return []string{xraycore.FlavorLite}
+	}
+	return []string{xraycore.FlavorLite, xraycore.FlavorSuperlite}
+}
+
+// SteppedDown says that there was no room for the build from ("" is the full one)
+// and to is taken instead.
+func SteppedDown(from, to string, why *xraycore.FlashTightError) string {
+	return fmt.Sprintf("%s ядро не поместится (%s), вместо него — %s", flavorLabel(cmp.Or(from, xraycore.FlavorFull)), roomFor(why), flavorLabel(to))
+}
+
+// CoreTooBig is the Russian text of a core that the flash has no room for, nil
+// for any other error.
+func CoreTooBig(err error) error {
+	var tight *xraycore.FlashTightError
+	if !errors.As(err, &tight) || !tight.TooBig {
+		return nil
+	}
+	return fmt.Errorf("это ядро сюда не поместится: %s. Возьмите ядро поменьше или освободите место", roomFor(tight))
+}
+
+func roomFor(t *xraycore.FlashTightError) string {
+	return fmt.Sprintf("с запасом нужно %.1f МБ, а на %s найдётся %.1f", float64(t.Need)/(1<<20), t.Dir, float64(t.Free)/(1<<20))
 }
 
 // SuperliteRefuses is the reason not to switch on something the superlite core

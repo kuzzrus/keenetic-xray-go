@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -206,5 +207,61 @@ func TestRunSetupInteractive_TheCoreChoiceSurvivesTheWizard(t *testing.T) {
 	}
 	if !strings.Contains(out, "ядро:      Xray 26.12.22 (супер-лёгкое)") {
 		t.Errorf("the summary does not name the core:\n%s", out)
+	}
+}
+
+// On a flash that may be too small for the full core, Enter is not "1": it leaves
+// the size to ensureXrayCore, and only a number names a build.
+func TestPromptXrayCore_ATightFlash(t *testing.T) {
+	const enterFits = "[Enter — самое большое из тех, что поместятся]"
+	old := flashRoom
+	t.Cleanup(func() { flashRoom = old })
+	for _, tc := range []struct {
+		name      string
+		free      int64
+		flavor    string
+		installed string
+		input     string
+		asked     string
+		prompt    string
+	}{
+		{"Enter", 7 << 20, "", "", "\n", "", enterFits},
+		{"full by its number", 7 << 20, "", "", "1\n", "--flavor=full", enterFits},
+		{"superlite", 7 << 20, "", "", "3\n", "--flavor=superlite", enterFits},
+		{"one was chosen", 7 << 20, "lite", "", "\n", "", "[Enter — 2]"},
+		{"one is there", 7 << 20, "", "superlite-676eaf6.2", "\n", "", "[Enter — 3]"},
+		{"plenty of room", tightFlash, "", "", "\n", "", "[Enter — 1]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flashRoom = func() (int64, error) { return tc.free, nil }
+			cfg := withActive("tcp")
+			cfg.XrayCoreFlavor = tc.flavor
+			wizardEnv(t, cfg, "")
+			if tc.installed != "" {
+				installedCore(t, "26.12.22", tc.installed)
+			}
+			asked := stubInstallCore(t)
+			out := askCore(t, cfg, tc.input)
+			if want := []string{tc.asked}; !slices.Equal(*asked, want) {
+				t.Errorf("installs = %q, want %q", *asked, want)
+			}
+			if !strings.Contains(out, tc.prompt) || strings.Contains(out, "свободно всего 7 МБ") != (tc.free < tightFlash) {
+				t.Errorf("want the prompt %q and the free space when it is short:\n%s", tc.prompt, out)
+			}
+		})
+	}
+}
+
+func TestPromptXrayCore_ACoreThatDoesNotFitIsSaidSo(t *testing.T) {
+	cfg := withActive("tcp")
+	wizardEnv(t, cfg, "")
+	big := &xraycore.FlashTightError{Dir: "/opt/sbin", Free: 7 << 20, Need: 13 << 20, TooBig: true}
+	asked := stubInstallCore(t, coreAnswer{err: fmt.Errorf("ensuring xray-core: %w", big)})
+	out := askCore(t, cfg, "1\n3\n")
+	if want := []string{"", "--flavor=superlite"}; !slices.Equal(*asked, want) {
+		t.Errorf("installs = %q, want %q", *asked, want)
+	}
+	if !strings.Contains(out, "не вышло: это ядро сюда не поместится: с запасом нужно 13.0 МБ") {
+		t.Errorf("the reason is not in plain words:\n%s", out)
 	}
 }

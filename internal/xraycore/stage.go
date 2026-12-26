@@ -26,6 +26,9 @@ import (
 // That case is reported as a *FlashTightError with InUse set and the caller
 // stops xray first -- which is what the package upgrade already does, its
 // prerm stops the daemon before postinst installs the core.
+//
+// Nor does it help a core that is bigger than the old one and all the free space
+// together: TooBig, and only a smaller build will do.
 const (
 	// assumedAssetBytes stands in for the download size when the server did
 	// not send one: the biggest packed core we publish is ~10.7 MB.
@@ -33,6 +36,10 @@ const (
 	// flashHeadroom is what must stay free after the new core is written
 	// next to the old one: UBIFS reports its free space optimistically.
 	flashHeadroom = 2 << 20
+	// lastHeadroom is what a core may squeeze that down to when there is no
+	// smaller one to take instead: the config and the logs still have to be
+	// written.
+	lastHeadroom = 512 << 10
 	// ramHeadroom is the same for the staging directory.
 	ramHeadroom = 2 << 20
 )
@@ -47,9 +54,15 @@ type FlashTightError struct {
 	RAMFree int64  // free bytes in the staging directory, -1 if unknown
 	RAMFull bool   // the staging directory has no room for the download
 	InUse   bool   // the old core is being executed, so its space cannot be freed
+	// TooBig: not even in place of the old core. Free counts its space in then, and
+	// Need what has to stay free.
+	TooBig bool
 }
 
 func (e *FlashTightError) Error() string {
+	if e.TooBig {
+		return fmt.Sprintf("this core does not fit in %s: it needs %s with a little to spare, and no more than %s can be freed for it -- take a smaller one (--flavor=lite, --flavor=superlite) or make room", e.Dir, mib(e.Need), mib(e.Free))
+	}
 	have := fmt.Sprintf("not enough flash in %s for the old and the new core at once (%s free, ~%s needed)", e.Dir, mib(e.Free), mib(e.Need))
 	switch {
 	case e.RAMFull:
@@ -71,11 +84,12 @@ func assetSize(contentLength int64) int64 {
 	return assumedAssetBytes
 }
 
-func freeBytes(opts Options, path string) (int64, error) {
+// freeBytes is the free space around path, for something that takes want.
+func freeBytes(opts Options, path string, want int64) (int64, error) {
 	if opts.free != nil {
 		return opts.free(path)
 	}
-	return diskspace.FreeBytes(path)
+	return diskspace.Room(path, want)
 }
 
 func coreInUse(opts Options, path string) bool {
@@ -114,7 +128,8 @@ func executableInUse(path string) bool {
 
 // installTight installs the already-opened download into the space the old
 // core occupies. Everything that can fail without touching the old core is done
-// first: the download, its checksum and smoke test in RAM, the in-use check.
+// first: whether it fits at all, the in-use check, the download, its checksum and
+// smoke test in RAM.
 func installTight(opts Options, dest string, resp *http.Response, assetURL, name, base, wantSum string, need, free int64, smoke func(string) error) error {
 	dir := filepath.Dir(dest)
 	stageRoot := opts.StageDir
@@ -122,15 +137,28 @@ func installTight(opts Options, dest string, resp *http.Response, assetURL, name
 		stageRoot = os.TempDir()
 	}
 
-	ramFree, err := freeBytes(opts, stageRoot)
+	ramFree, err := freeBytes(opts, stageRoot, need+ramHeadroom)
 	if err != nil {
 		ramFree = -1 // unknown: try, the write itself will say
 	}
-	// Before downloading anything: a running core cannot be replaced this way.
 	old, statErr := os.Stat(dest)
 	haveOld := statErr == nil
+	// The size first: nobody should stop xray for a core that cannot be kept. One
+	// that the server did not announce is no reason to refuse.
+	room, spare := free, int64(lastHeadroom)
+	if haveOld { // one that already lives with less still gets its updates
+		room, spare = free+old.Size(), min(free, spare)
+	}
+	if len(opts.Smaller) > 0 {
+		spare = flashHeadroom
+	}
+	if resp.ContentLength > 0 && room < need+spare {
+		return &FlashTightError{Dir: dir, Free: room, Need: need + spare, RAMFree: ramFree, TooBig: true}
+	}
+	// Before downloading anything: a running core cannot be replaced this way.
+	inUse := &FlashTightError{Dir: dir, Free: free, Need: need, RAMFree: ramFree, InUse: true}
 	if haveOld && coreInUse(opts, dest) {
-		return &FlashTightError{Dir: dir, Free: free, Need: need, RAMFree: ramFree, InUse: true}
+		return inUse
 	}
 	if ramFree >= 0 && ramFree < need+ramHeadroom {
 		return &FlashTightError{Dir: dir, Free: free, Need: need, RAMFree: ramFree, RAMFull: true}
@@ -168,6 +196,12 @@ func installTight(opts Options, dest string, resp *http.Response, assetURL, name
 	}
 
 	if haveOld {
+		// Once more, the download took its time: an xray started meanwhile keeps the
+		// space of the old core, and then neither the new one could be written nor
+		// the old one put back.
+		if coreInUse(opts, dest) {
+			return inUse
+		}
 		if err := os.Remove(dest); err != nil {
 			return err // nothing lost yet
 		}

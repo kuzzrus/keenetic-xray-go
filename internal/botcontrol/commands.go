@@ -1712,6 +1712,11 @@ func (h *RouterHandler) ensureCore(ctx context.Context) (string, error) {
 	flavor, note := h.coreFlavor(h.Config.XrayCoreTag, h.Config.XrayCoreFlavor)
 	src, err := h.ensureCore0(cctx, xraycore.Options{
 		Dest: h.XrayBinary, Tag: h.Config.XrayCoreTag, Flavor: flavor,
+		Smaller: SmallerFlavors(h.Config, h.Config.XrayCoreTag),
+		Instead: func(to string, why *xraycore.FlashTightError) {
+			note += "\n⚠️ " + SteppedDown(flavor, to, why)
+			flavor = to
+		},
 	})
 	if err != nil {
 		return "", err
@@ -1724,7 +1729,8 @@ func (h *RouterHandler) ensureCore(ctx context.Context) (string, error) {
 
 // ensureCore0 is xraycore.Ensure (unless a test has swapped ensureCoreFn) for
 // this router: a downloaded core has to accept the config the daemon writes
-// before it replaces the installed one.
+// before it replaces the installed one. One that does not, or that the flash has
+// no room for, is explained in Russian.
 func (h *RouterHandler) ensureCore0(ctx context.Context, opts xraycore.Options) (string, error) {
 	opts.Accepts = failover.CoreAccepts(ctx, h.Config, h.XrayBinary)
 	ensure := xraycore.Ensure
@@ -1735,6 +1741,9 @@ func (h *RouterHandler) ensureCore0(ctx context.Context, opts xraycore.Options) 
 	var refused *xraycore.ConfigRefusedError
 	if errors.As(err, &refused) {
 		return "", coreRefusedMessage(refused)
+	}
+	if big := CoreTooBig(err); big != nil {
+		return "", big
 	}
 	return src, err
 }

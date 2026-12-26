@@ -101,6 +101,9 @@ func coreRefusesMessage(cfg *config.Config, refused error) string {
 // Where superlite cannot serve this router, --flavor=superlite is refused, while
 // one from the environment -- install.sh --superlite, said before the links were
 // known -- is stored and gives way to lite, like any stored one.
+//
+// A router without a core and without a flavor chosen gets the biggest build that
+// its flash has room for.
 func ensureXrayCore(args []string) (src string, err error) {
 	prefer := os.Getenv("KEENETIC_XRAY_CORE")
 	tagArg := os.Getenv("KEENETIC_XRAY_CORE_TAG")
@@ -183,11 +186,16 @@ func ensureXrayCore(args []string) (src string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 
-	src, err = xraycore.Ensure(ctx, xraycore.Options{
+	src, err = installXrayCore(ctx, xraycore.Options{
 		Dest:    xrayBinaryPath(),
 		Prefer:  prefer,
 		Tag:     tag,
 		Flavor:  fetch,
+		Smaller: botcontrol.SmallerFlavors(cfg, tag),
+		Instead: func(to string, why *xraycore.FlashTightError) {
+			fmt.Println(botcontrol.SteppedDown(fetch, to, why))
+			fetch = to
+		},
 		Force:   explicit,
 		BaseURL: os.Getenv("KEENETIC_XRAY_CORE_BASE_URL"), // "" -> the real release URL; overridable for a fork or tests
 		Accepts: failover.CoreAccepts(ctx, cfg, xrayBinaryPath()),
@@ -197,9 +205,11 @@ func ensureXrayCore(args []string) (src string, err error) {
 	}
 	if err != nil {
 		// A failed download is worth another try with the same choice, which is why
-		// it was saved first. A core that refuses this router's config is not.
+		// it was saved first. A core that refuses this router's config is not, nor
+		// one that it has no room for.
 		var refused *xraycore.ConfigRefusedError
-		if errors.As(err, &refused) && (cfg.XrayCoreTag != prevTag || cfg.XrayCoreFlavor != prevFlavor) {
+		hopeless := errors.As(err, &refused) || botcontrol.CoreTooBig(err) != nil
+		if hopeless && (cfg.XrayCoreTag != prevTag || cfg.XrayCoreFlavor != prevFlavor) {
 			cfg.XrayCoreTag, cfg.XrayCoreFlavor = prevTag, prevFlavor
 			if serr := cfg.Save(configPath()); serr != nil {
 				fmt.Fprintf(os.Stderr, "keenetic-xray: restoring the xray-core choice: %v\n", serr)
@@ -224,6 +234,9 @@ func ensureXrayCore(args []string) (src string, err error) {
 func coreTooOldMessage(v string) string {
 	return fmt.Sprintf("the installed xray-core %s is older than %s and cannot read the config this version writes, so the tunnel will not start -- replace it: keenetic-xray internal ensure-xray-core --tag=stable", v, xraycore.OldestCore)
 }
+
+// installXrayCore is a variable so that a test can have a flash of any size.
+var installXrayCore = xraycore.Ensure
 
 func installPaths() install.Paths {
 	return install.Paths{

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -380,5 +381,67 @@ func TestSuperliteCore_ARefreshSaysThatItNoLongerFits(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(res.Notes, "\n"), trouble) {
 		t.Errorf("notes = %q, want the trouble among them", res.Notes)
+	}
+}
+
+// stubFlash gives the core command a flash that the full core does not fit on: it
+// answers with what xraycore.Ensure does for room for the named builds only.
+func stubFlash(t *testing.T, fits ...string) (installed *string) {
+	t.Helper()
+	installed = new(string)
+	old := installXrayCore
+	t.Cleanup(func() { installXrayCore = old })
+	installXrayCore = func(_ context.Context, o xraycore.Options) (string, error) {
+		big := &xraycore.FlashTightError{Dir: "/opt/sbin", Free: 7 << 20, Need: 13 << 20, TooBig: true}
+		if o.Flavor != "" {
+			o.Smaller = nil
+		}
+		for {
+			if slices.Contains(fits, o.Flavor) {
+				*installed = o.Flavor
+				return "vendored", nil
+			}
+			if len(o.Smaller) == 0 {
+				return "", big
+			}
+			o.Flavor, o.Smaller = o.Smaller[0], o.Smaller[1:]
+			o.Instead(o.Flavor, big)
+		}
+	}
+	return installed
+}
+
+func TestCmdEnsureXrayCore_TakesTheBiggestThatFits(t *testing.T) {
+	for _, tc := range []struct {
+		name, network string
+		args          []string
+		fits          []string
+		want          string // "" when nothing is installed
+		says          []string
+	}{
+		{"nobody named one", "tcp", nil, []string{"superlite"}, "superlite",
+			[]string{"полное ядро не поместится", "вместо него — облегчённое", "вместо него — супер-лёгкое", xraycore.DefaultTag + ", superlite)"}},
+		{"superlite cannot serve", "ws", nil, []string{"lite", "superlite"}, "lite", []string{xraycore.DefaultTag + ", lite)"}},
+		{"named", "tcp", []string{"--flavor=full"}, []string{"lite", "superlite"}, "", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, load := coreChoiceEnv(t, withActive(tc.network), "")
+			installed := stubFlash(t, tc.fits...)
+			var err error
+			out := captureStdout(t, func() { _, err = ensureXrayCore(tc.args) })
+			if (err == nil) != (tc.want != "") || *installed != tc.want {
+				t.Errorf("installed %q, err = %v, want %q", *installed, err, tc.want)
+			}
+			for _, want := range tc.says {
+				if !strings.Contains(out, want) {
+					t.Errorf("the output lacks %q:\n%s", want, out)
+				}
+			}
+			// What is taken for want of room is not a choice, and one that cannot be
+			// had is not worth another try.
+			if got := load().XrayCoreFlavor; got != "" {
+				t.Errorf("stored flavor %q", got)
+			}
+		})
 	}
 }

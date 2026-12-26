@@ -148,6 +148,12 @@ commands:
 }
 
 func cmdDaemon(args []string) (err error) {
+	// One by hand next to the service would start a second xray on the same
+	// ports, and take the pidfile along when it ends: the watchdog then misses
+	// the daemon and starts another, with one more xray, for good.
+	if pid := otherDaemonPID(); pid != 0 {
+		return fmt.Errorf("демон уже работает (pid %d). Его лог: keenetic-xray logs. Чтобы запустить на переднем плане, сначала останови службу: %s stop", pid, initScript)
+	}
 	dropInstallEnv()
 	// The daemon keeps its own rolling log (and xray-core's stderr) so
 	// `keenetic-xray logs` / the bot's 📜 Логи can show recent activity
@@ -183,13 +189,9 @@ func cmdDaemon(args []string) (err error) {
 		return err
 	}
 
-	d := failover.NewDaemon(failover.Paths{
-		XrayBinary:       xrayBinaryPath(),
-		NaiveBinary:      naiveBinaryPath(),
-		ProductionConfig: productionConfigPath(),
-		PretestConfig:    pretestConfigPath(),
-		XrayStderr:       applog.Tee(dlog),
-	}, cfg)
+	paths := daemonPaths()
+	paths.XrayStderr = applog.Tee(dlog)
+	d := failover.NewDaemon(paths, cfg)
 	d.SetProxyInUse(proxy0PointsHere)
 
 	ctx, cancel := context.WithCancel(context.Background())

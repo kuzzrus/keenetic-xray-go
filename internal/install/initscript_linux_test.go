@@ -26,9 +26,15 @@ import (
 // the kernel report it as `keenetic-xray` in /proc/<pid>/comm, exactly
 // like the real one. `daemon` writes the pidfile the way
 // cmd/keenetic-xray's writeDaemonPIDFile does (PID, then /proc stat
-// field 22) and lingers until SIGTERM; any other invocation is a CLI
-// command that just lingers.
+// field 22) and lingers until SIGTERM; `internal stop-leftovers` notes that it
+// was asked for, and whether the daemon of the pidfile was gone by then; any
+// other invocation is a CLI command that just lingers.
 const fakeDaemon = `#!/bin/sh
+if [ "$1 $2" = "internal stop-leftovers" ]; then
+	read -r pid < "$KEENETIC_XRAY_PID_FILE"
+	if grep -q . "/proc/$pid/cmdline"; then echo alive; else echo gone; fi >> "$KX_LEFTOVERS"
+	exit 0
+fi 2>/dev/null
 if [ "$1" = daemon ]; then
 	read -r stat < /proc/$$/stat
 	set -- ${stat##*) }
@@ -42,6 +48,7 @@ sleep 30
 
 type initEnv struct {
 	dir, bin, pidFile, logDir string
+	leftovers                 string // see fakeDaemon
 	env                       []string
 }
 
@@ -53,6 +60,8 @@ func newInitEnv(t *testing.T, daemonBody string) initEnv {
 		bin:     filepath.Join(dir, "keenetic-xray"),
 		pidFile: filepath.Join(dir, "run", "keenetic-xray.pid"),
 		logDir:  filepath.Join(dir, "log"),
+
+		leftovers: filepath.Join(dir, "leftovers"),
 	}
 	if err := os.WriteFile(e.bin, []byte(daemonBody), 0o755); err != nil {
 		t.Fatal(err)
@@ -63,6 +72,7 @@ func newInitEnv(t *testing.T, daemonBody string) initEnv {
 		"KEENETIC_XRAY_LOG_DIR="+e.logDir,
 		"KEENETIC_XRAY_INIT_LOCK="+filepath.Join(dir, "init.lock"),
 		"KEENETIC_XRAY_START_WAIT=5",
+		"KX_LEFTOVERS="+e.leftovers,
 	)
 	t.Cleanup(func() { e.run(t, "kill") })
 	return e
@@ -238,6 +248,53 @@ func TestInitScript_FailedStartSaysWhy(t *testing.T) {
 	if time.Since(start) > 20*time.Second {
 		t.Errorf("start took %s to give up", time.Since(start))
 	}
+}
+
+// TestInitScript_StopsWhatADeadDaemonLeft: a daemon that is killed does not take
+// its xray along, and with stop or kill there is no next one to end it. So both
+// have the program do it, when the daemon is gone and not before: until then the
+// xray is not a leftover.
+func TestInitScript_StopsWhatADeadDaemonLeft(t *testing.T) {
+	e := newInitEnv(t, fakeDaemon)
+	want := func(after, out, says, asked string) {
+		t.Helper()
+		if !strings.Contains(out, says) || strings.Contains(out, "open") {
+			t.Errorf("%s said %q, want %q and nothing about a file that cannot be opened", after, out, says)
+		}
+		if b, _ := os.ReadFile(e.leftovers); string(b) != asked {
+			t.Errorf("after %s stop-leftovers has been asked for as %q, want %q", after, b, asked)
+		}
+	}
+	start := func() int {
+		t.Helper()
+		if out, code := e.run(t, "start"); code != 0 {
+			t.Fatalf("start: exit %d: %s", code, out)
+		}
+		return e.daemonPID(t)
+	}
+
+	pid := start()
+	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; alive(pid) && i < 250; i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	out, code := e.run(t, "stop")
+	want("stop", out, "not running", "gone\n")
+	if code != 0 {
+		t.Errorf("stop with the daemon dead: exit %d, want 0", code)
+	}
+
+	pid = start()
+	out, code = e.run(t, "kill")
+	want("kill", out, "killed (pid "+strconv.Itoa(pid)+")", "gone\ngone\n")
+	if code != 0 || alive(pid) {
+		t.Errorf("kill: exit %d, daemon alive: %v", code, alive(pid))
+	}
+
+	out, _ = e.run(t, "kill")
+	want("a second kill", out, "not running", "gone\ngone\ngone\n")
 }
 
 // withHook is fakeDaemon plus the restart hook, doing what

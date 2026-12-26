@@ -120,18 +120,10 @@ func TestInitLock_LiveHolderBlocks(t *testing.T) {
 // lockSpyDaemon is fakeDaemon that first copies the init lock's pid file
 // -- start holds the lock while it launches the daemon -- to
 // $KX_LOCK_SEEN.
-const lockSpyDaemon = `#!/bin/sh
-if [ "$1" = daemon ]; then
+var lockSpyDaemon = strings.Replace(fakeDaemon, "if [ \"$1\" = daemon ]; then\n",
+	`if [ "$1" = daemon ]; then
 	cp "$KEENETIC_XRAY_INIT_LOCK/pid" "$KX_LOCK_SEEN" 2>/dev/null
-	read -r stat < /proc/$$/stat
-	set -- ${stat##*) }
-	shift 19
-	printf '%s\n%s\n' "$$" "$1" > "$KEENETIC_XRAY_PID_FILE"
-	trap 'rm -f "$KEENETIC_XRAY_PID_FILE"; exit 0' TERM
-	while :; do sleep 1; done
-fi
-sleep 30
-`
+`, 1)
 
 // TestInitLock_RecordsPIDAndStart: the lock a start holds carries the
 // holder's start time next to its PID -- what makes a reused PID

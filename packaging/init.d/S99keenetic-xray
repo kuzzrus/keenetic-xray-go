@@ -44,14 +44,16 @@ CALLER=${2:-}
 
 # daemon_pid prints the daemon's PID if, and only if, the pidfile points
 # at a live `keenetic-xray daemon` process -- the very one that wrote it.
+# 2>/dev/null comes before the file everywhere here: with a daemon that is
+# gone, or just going, it is opening the file that fails.
 daemon_pid() {
 	[ -r "$PIDFILE" ] || return 1
 	_kx_p='' _kx_tok=''
-	{ read -r _kx_p; read -r _kx_tok; } <"$PIDFILE" 2>/dev/null
+	{ read -r _kx_p; read -r _kx_tok; } 2>/dev/null <"$PIDFILE"
 	case $_kx_p in '' | *[!0-9]*) return 1 ;; esac
-	read -r _kx_comm <"/proc/$_kx_p/comm" 2>/dev/null || return 1
+	read -r _kx_comm 2>/dev/null <"/proc/$_kx_p/comm" || return 1
 	[ "$_kx_comm" = keenetic-xray ] || return 1
-	tr '\0' '\n' <"/proc/$_kx_p/cmdline" 2>/dev/null | grep -qx daemon || return 1
+	tr '\0' '\n' 2>/dev/null <"/proc/$_kx_p/cmdline" | grep -qx daemon || return 1
 	if [ -n "$_kx_tok" ]; then
 		[ "$(proc_start "$_kx_p")" = "$_kx_tok" ] || return 1
 	fi
@@ -62,7 +64,7 @@ daemon_pid() {
 # ticks since boot -- which tells a PID apart from a later process that
 # got the same number. Nothing if it isn't running.
 proc_start() {
-	read -r _kx_stat <"/proc/$1/stat" 2>/dev/null || return 0
+	read -r _kx_stat 2>/dev/null <"/proc/$1/stat" || return 0
 	# Field 22 is the 20th after "(comm) " -- comm may itself contain
 	# spaces or ')', hence cutting at the last ") ".
 	# shellcheck disable=SC2086 # word-splitting the fields is the point
@@ -176,9 +178,19 @@ do_start() {
 	return 1
 }
 
+# stop_leftovers ends the xray, and the naive, of a daemon that died without
+# taking them along: kill -9, the OOM killer, a crash. The next daemon does
+# this when it starts; stop and kill have to mean it without one. Which
+# processes are ours is for the program to tell -- the owner may run an
+# xray of their own, so never a killall here either.
+stop_leftovers() {
+	"$BIN" internal stop-leftovers
+}
+
 do_stop() {
 	if ! _kx_pid=$(daemon_pid); then
 		echo "keenetic-xray: not running"
+		stop_leftovers
 		return 0
 	fi
 	# The verified daemon PID only -- never a name-wide killall. SIGTERM
@@ -222,11 +234,20 @@ status | check)
 	exit 1
 	;;
 kill)
-	_kx_pid=$(daemon_pid) || {
+	if _kx_pid=$(daemon_pid); then
+		kill -9 "$_kx_pid" || exit 1
+		say "killed (pid $_kx_pid)"
+		# Its xray is a leftover only once the daemon is really gone.
+		_kx_i=0
+		while [ "$_kx_i" -lt 5 ] && daemon_pid >/dev/null; do
+			sleep 1
+			_kx_i=$((_kx_i + 1))
+		done
+	else
 		echo "keenetic-xray: not running"
-		exit 0
-	}
-	kill -9 "$_kx_pid" && say "killed (pid $_kx_pid)"
+	fi
+	stop_leftovers
+	exit 0
 	;;
 reconfigure)
 	_kx_pid=$(daemon_pid) || {

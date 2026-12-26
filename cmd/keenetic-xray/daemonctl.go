@@ -175,6 +175,22 @@ func runningDaemonPID() (int, error) {
 	return pid, nil
 }
 
+// otherDaemonPID is the daemon that is running already, 0 if there is none. It
+// looks the way the init script does before it starts one (daemon_pid), with the
+// `daemon` in the command line: one that was killed and not reaped yet has none
+// left, but still its name and its start time.
+func otherDaemonPID() int {
+	pid, err := runningDaemonPID()
+	if err != nil || pid == os.Getpid() {
+		return 0
+	}
+	cmdline, _ := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if !strings.Contains(string(cmdline), "\x00daemon\x00") {
+		return 0
+	}
+	return pid
+}
+
 // offerDaemonRestart restarts the failover daemon through its init
 // script, after a Y/n prompt. Called by applyDaemonChange only once a
 // live reload wasn't possible. Where the init script isn't present (dev

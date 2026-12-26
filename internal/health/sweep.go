@@ -183,7 +183,7 @@ const scratchReadyTimeout = 30 * time.Second
 // LAN can reach it.
 func (s *Sweeper) startScratchXray(ctx context.Context, cfgPath string) (func(), error) {
 	cctx, cancel := context.WithCancel(ctx)
-	c := exec.CommandContext(cctx, s.XrayBinary, "run", "-c", cfgPath)
+	c := exec.CommandContext(cctx, s.XrayBinary, xrayctl.RunArgs(cfgPath)...)
 	if s.Env != nil {
 		c.Env = append(os.Environ(), s.Env...)
 	}

@@ -34,6 +34,8 @@ type fakeTelegram struct {
 	// has no admin right.
 	deleted     []int
 	deleteFails bool
+	// gone is every message_id that can no longer be edited.
+	gone map[int]bool
 }
 
 // sentDocument is one sendDocument upload.
@@ -153,6 +155,12 @@ func newFakeTelegram(t *testing.T) (*httptest.Server, *fakeTelegram) {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			f.mu.Lock()
+			if f.gone[body.MessageID] {
+				f.mu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "description": "Bad Request: message to edit not found"})
+				return
+			}
 			f.edits = append(f.edits, sentMessage{ChatID: body.ChatID, MessageID: body.MessageID, Text: body.Text, Buttons: flattenKB(body.ReplyMarkup)})
 			f.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"message_id": body.MessageID}})

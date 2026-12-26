@@ -2,6 +2,7 @@ package botcontrol
 
 import (
 	"context"
+	"maps"
 	"strings"
 	"time"
 
@@ -27,6 +28,7 @@ type AppUpdateWatcher struct {
 	CurrentVersion string                         // this control server's own version.Version
 	Interval       time.Duration                  // 0 -> DefaultUpdateCheckInterval
 	Notify         func(subject, from, to string) // subject "" == the server itself, else a routerID
+	Announced      map[string]string              // subject -> version somebody else has just told the operator about
 
 	notified map[string]string // subject -> latest version already announced for it
 }
@@ -40,6 +42,7 @@ func (w *AppUpdateWatcher) Run(ctx context.Context) {
 		interval = DefaultUpdateCheckInterval
 	}
 	w.notified = map[string]string{}
+	maps.Copy(w.notified, w.Announced)
 
 	w.check(ctx)
 	ticker := time.NewTicker(interval)
@@ -81,7 +84,7 @@ func (w *AppUpdateWatcher) consider(subject, running, latest string) {
 	if updatecheck.CompareVersions(latest, running) <= 0 {
 		return // already current, or ahead (a dev/dirty build) -- nothing to say
 	}
-	if w.notified[subject] == latest {
+	if updatecheck.CompareVersions(latest, w.notified[subject]) <= 0 {
 		return
 	}
 	w.notified[subject] = latest

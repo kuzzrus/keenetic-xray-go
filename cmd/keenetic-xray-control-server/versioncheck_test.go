@@ -20,7 +20,7 @@ import (
 func TestNotifyIfUpdated_MissingFileStillNotifies(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "last_version.txt")
 	var got string
-	if err := notifyIfUpdated(path, func(s string) { got = s }); err != nil {
+	if _, err := notifyIfUpdated(path, func(s string) { got = s }); err != nil {
 		t.Fatalf("notifyIfUpdated: %v", err)
 	}
 	if got == "" {
@@ -44,7 +44,7 @@ func TestNotifyIfUpdated_EmptyFileStillNotifies(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got string
-	if err := notifyIfUpdated(path, func(s string) { got = s }); err != nil {
+	if _, err := notifyIfUpdated(path, func(s string) { got = s }); err != nil {
 		t.Fatalf("notifyIfUpdated: %v", err)
 	}
 	if got == "" {
@@ -58,7 +58,7 @@ func TestNotifyIfUpdated_UnchangedVersionIsSilent(t *testing.T) {
 		t.Fatal(err)
 	}
 	notified := false
-	if err := notifyIfUpdated(path, func(string) { notified = true }); err != nil {
+	if _, err := notifyIfUpdated(path, func(string) { notified = true }); err != nil {
 		t.Fatalf("notifyIfUpdated: %v", err)
 	}
 	if notified {
@@ -72,7 +72,7 @@ func TestNotifyIfUpdated_ChangedVersionNotifiesAndUpdatesFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	var got string
-	if err := notifyIfUpdated(path, func(s string) { got = s }); err != nil {
+	if _, err := notifyIfUpdated(path, func(s string) { got = s }); err != nil {
 		t.Fatalf("notifyIfUpdated: %v", err)
 	}
 	if got == "" {
@@ -87,5 +87,36 @@ func TestNotifyIfUpdated_ChangedVersionNotifiesAndUpdatesFile(t *testing.T) {
 	}
 	if string(data) != version.String() {
 		t.Errorf("version file after notifying = %q, want it updated to %q", data, version.String())
+	}
+}
+
+// What notifyIfUpdated returns decides whether the bot goes on to the agents.
+func TestNotifyIfUpdated_Updated(t *testing.T) {
+	old := version.Version
+	t.Cleanup(func() { version.Version = old })
+	version.Version = "0.32.131"
+	for name, tc := range map[string]struct {
+		recorded, says string
+		updated        bool
+	}{
+		"a newer version":   {"0.32.130 (abc)", "обновлён", true},
+		"nothing recorded":  {"", "запущен", true},
+		"the same one":      {version.String(), "", false},
+		"undone, went back": {"0.32.132 (abc)", "вернулся на прежнюю", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "last_version.txt")
+			if err := os.WriteFile(path, []byte(tc.recorded), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			said := ""
+			updated, err := notifyIfUpdated(path, func(s string) { said = s })
+			if err != nil || updated != tc.updated {
+				t.Errorf("updated = %v, %v; want %v", updated, err, tc.updated)
+			}
+			if !strings.Contains(said, tc.says) || (said == "") != (tc.says == "") {
+				t.Errorf("said %q, want %q", said, tc.says)
+			}
+		})
 	}
 }

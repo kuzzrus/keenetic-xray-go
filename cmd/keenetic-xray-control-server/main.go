@@ -108,13 +108,15 @@ func run(args []string) error {
 		// The systemd .path unit installed by server-install.sh watches
 		// this file; touching it kicks off the root self-update.
 		SelfUpdatePath: filepath.Join(filepath.Dir(cfg.QueuePath), "update.request"),
+		CurrentVersion: version.Version,
 		UpdateChecker:  &updatecheck.Checker{},
 	}
 
 	// Best-effort: announce a just-completed self-update (see
 	// notifyIfUpdated) -- never fatal to starting up.
 	versionFile := filepath.Join(filepath.Dir(cfg.QueuePath), "last_version.txt")
-	if err := notifyIfUpdated(versionFile, bot.NotifyServer); err != nil {
+	updated, err := notifyIfUpdated(versionFile, bot.NotifyServer)
+	if err != nil {
 		logger.Println("version-change check failed:", err)
 	}
 
@@ -142,12 +144,17 @@ func run(args []string) error {
 	go func() { errCh <- botcontrol.ListenAndServeTLSDynamic(ctx, cfg.ListenAddr, tlsConfig, server) }()
 	go func() { errCh <- bot.Run(ctx) }()
 	go (&botcontrol.OfflineWatcher{Store: store, Notify: bot.NotifyOffline}).Run(ctx)
-	go (&botcontrol.AppUpdateWatcher{
-		Store:          store,
-		Checker:        bot.UpdateChecker,
-		CurrentVersion: version.Version,
-		Notify:         bot.NotifyAppUpdate,
-	}).Run(ctx)
+	go func() {
+		// The agents come after the server: the bot asks first, and the watcher
+		// does not name the same routers again.
+		(&botcontrol.AppUpdateWatcher{
+			Store:          store,
+			Checker:        bot.UpdateChecker,
+			CurrentVersion: version.Version,
+			Notify:         bot.NotifyAppUpdate,
+			Announced:      bot.ServerStarted(updated),
+		}).Run(ctx)
+	}()
 
 	if acmeMgr != nil {
 		logger.Printf("listening on %s (domain %s, ACME cert + fingerprint %s fallback, %d router(s) registered; :80 opens only while the certificate is being issued or renewed)",

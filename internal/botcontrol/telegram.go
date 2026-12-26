@@ -53,6 +53,10 @@ type TelegramBot struct {
 	// root self-update. Empty -> the button isn't configured.
 	SelfUpdatePath string
 
+	// CurrentVersion is this server's own version: the one that "update the
+	// agents on all routers" is about (see telegram_fleet.go).
+	CurrentVersion string
+
 	// UpdateChecker looks up this project's own latest GitHub releases
 	// (the app itself, and mirrored xray-core tags) live, instead of
 	// trusting whatever was compiled into this control-server build.
@@ -82,6 +86,10 @@ type TelegramBot struct {
 
 	selfUpdateMu   sync.Mutex
 	selfUpdateMsgs map[string]pendingMsg // per-router: where "self_update" was last shown, so the later confirmation event can edit it in place
+
+	fleetMu   sync.Mutex
+	fleet     *fleetUpdate  // the "update the agents on all routers" under way, nil if there is none
+	fleetPoll time.Duration // 0 -> defaultFleetPoll
 
 	dnsTopMu sync.Mutex
 	dnsTop   map[string][]dnsTestTopRow // per-router: the last 🧭 DNS test ranking, for "✅ Применить весь топ" (too long for callback_data)
@@ -285,6 +293,9 @@ func (b *TelegramBot) NotifyEvent(routerID string, ev Event) {
 	switch ev.Kind {
 	case "daemon_start":
 		b.clearFlap(routerID)
+		if b.fleetUpdating(routerID) {
+			return // one of these per router would push the table out of sight
+		}
 		b.notify(routerID, ev.Text)
 	case "recovered":
 		if b.flapMuted(routerID) {
@@ -343,8 +354,10 @@ func (b *TelegramBot) rememberSelfUpdateMsg(routerID string, chatID int64, msgID
 // plausibly be the update this event reports on, falling back to an
 // ordinary broadcast otherwise (no click on record at all -- triggered
 // over SSH/CLI instead -- a stale entry, or the edit itself failing,
-// e.g. because Telegram will no longer touch a message old enough).
+// e.g. because Telegram will no longer touch a message old enough). An
+// update of all routers at once has a message of its own to put it in.
 func (b *TelegramBot) notifySelfUpdate(routerID, text string) {
+	inTable := b.fleetReport(routerID, text)
 	b.selfUpdateMu.Lock()
 	m, ok := b.selfUpdateMsgs[routerID]
 	if ok {
@@ -360,7 +373,9 @@ func (b *TelegramBot) notifySelfUpdate(routerID, text string) {
 			return
 		}
 	}
-	b.notify(routerID, text)
+	if !inTable {
+		b.notify(routerID, text)
+	}
 }
 
 // flapMuted reports whether routerID's failover notifications are

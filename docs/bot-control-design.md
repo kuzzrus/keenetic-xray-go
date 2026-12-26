@@ -241,7 +241,8 @@ edit the message to `⏳ команда в очереди…`, then a goroutine 
 "not answered" note). `📦 Установка агента` re-shows the `agent configure`
 line; `🔁 Обновить агент` (`upd:` -> confirm -> `self_update`, re-runs
 `install.sh` on the router) and `🗑 Удалить роутер` ask for confirmation
-first. Callback data is a short `kind:arg` string routed by
+first. For all routers at once see "Updating the agents after the server"
+below. Callback data is a short `kind:arg` string routed by
 `handleCallback`.
 
 Proxy0's on/off has no card button -- it's on by default
@@ -560,7 +561,44 @@ before it existed; staying silent there instead, the original behavior,
 was the actual bug: it meant nobody saw a confirmation on exactly the
 update that mattered most). Silent only on an unchanged version -- a
 plain restart (a reboot, `systemctl restart` for some unrelated reason)
-is not an update and must not be reported as one.
+is not an update and must not be reported as one. An older version than
+the recorded one is `server-install.sh` undoing an update that did not
+hold, and is reported as that.
+
+### Updating the agents after the server
+
+The same new process then asks whether to update the agents on all routers
+(`TelegramBot.ServerStarted`, `telegram_fleet.go`), as the old one is gone
+by the time there is anything to update to. The question lists the routers
+with an older agent than the server, and names those that need nothing; a
+router that has never connected is left out, and with nobody behind the
+bot says so instead of asking. `AppUpdateWatcher` skips what the question
+has just offered, else each of those routers would get its "доступно
+обновление агента" right after it.
+
+`⬆️ Обновить сервер` on a server that is up to date restarts the same
+version, which looks like any other restart. So the button leaves the
+number of its chat in `update.request.by`; the next process takes it (once,
+and only within 20 minutes) and answers that chat alone.
+
+`🔁 Да, обновить` (`updallyes`) queues `self_update` for all of them at
+once -- `Store.EnqueueOnce`, so that a router that is away does not collect
+one per tap -- and turns the question into a table with a line per router,
+which one goroutine redraws as things change:
+
+| Line | When |
+|---|---|
+| ⏳ | the command waits for the router's next poll |
+| 🔴 | so it does, but the router is silent: it updates when it is back |
+| 🔄 | the router has fetched it; then: its heartbeat has the new version |
+| ✅ ⚠️ ♻️ | what the router's `self_update` event says |
+| ⌛ | no word from it within 20 minutes |
+
+The table is complete once no line can change any more, except for the
+silent routers: these report in a message of their own later, like any
+update that was not started from this button. There is one table at a time;
+the same question answered in another chat shows it there too. While it
+runs, `daemon_start` events of its routers are not sent.
 
 ### `setup`: first-run wizard, then a field editor
 

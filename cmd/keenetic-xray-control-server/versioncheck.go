@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/updatecheck"
 	"github.com/kuzzrus/keenetic-xray-go/internal/version"
 )
 
@@ -30,15 +31,20 @@ import (
 // Silent only on an unchanged version (a plain restart -- a reboot, a
 // crash, `systemctl restart` for some unrelated reason -- is not an
 // update and must not be reported as one).
-func notifyIfUpdated(versionFile string, notify func(string)) error {
+//
+// updated is what the bot goes on from (TelegramBot.ServerStarted). An older
+// version than before is not an update but server-install.sh undoing one: the
+// new version got as far as this file and then did not hold.
+func notifyIfUpdated(versionFile string, notify func(string)) (updated bool, err error) {
 	current := version.String()
 	data, err := os.ReadFile(versionFile)
 	prev := ""
 	if err == nil {
 		prev = strings.TrimSpace(string(data))
 	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("reading %s: %w", versionFile, err)
+		return false, fmt.Errorf("reading %s: %w", versionFile, err)
 	}
+	prevVersion, _, _ := strings.Cut(prev, " ") // without the commit
 
 	switch {
 	case prev == "":
@@ -46,8 +52,12 @@ func notifyIfUpdated(versionFile string, notify func(string)) error {
 		// whether that's this feature's own first rollout or a
 		// genuinely fresh install.
 		notify(fmt.Sprintf("✅ Сервер запущен: %s", current))
+		updated = true
+	case updatecheck.CompareVersions(prevVersion, version.Version) > 0:
+		notify(fmt.Sprintf("↩️ Сервер вернулся на прежнюю версию: %s → %s", prev, current))
 	case prev != current:
 		notify(fmt.Sprintf("✅ Сервер обновлён: %s → %s", prev, current))
+		updated = true
 	}
-	return os.WriteFile(versionFile, []byte(current), 0o644)
+	return updated, os.WriteFile(versionFile, []byte(current), 0o644)
 }

@@ -41,3 +41,18 @@ func TestRoom(t *testing.T) {
 		t.Error("expected error for a nonexistent path")
 	}
 }
+
+// Only what seems short is worth writing everything out.
+func TestRoom_SyncsOnlyWhenShort(t *testing.T) {
+	dir := t.TempDir()
+	var synced []string
+	old := syncFS
+	t.Cleanup(func() { syncFS = old })
+	syncFS = func(path string) { synced = append(synced, path) }
+	if _, err := Room(dir, 0); err != nil || len(synced) != 0 {
+		t.Errorf("with room to spare: synced %v (%v)", synced, err)
+	}
+	if _, err := Room(dir, 1<<62); err != nil || len(synced) != 1 || synced[0] != dir {
+		t.Errorf("short of room: synced %v (%v), want %s", synced, err, dir)
+	}
+}

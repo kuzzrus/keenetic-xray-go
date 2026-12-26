@@ -9,6 +9,9 @@
 // `go build ./...`, `go vet`, and the editor tooling work off-target.
 package diskspace
 
+// syncFS is a variable for the test.
+var syncFS = syncFilesystem
+
 // Room is FreeBytes for deciding whether want bytes fit on path. When there seem
 // to be fewer, it has the kernel write out what it still holds in memory and
 // looks again: UBIFS, on a router's internal flash, counts unwritten data as if
@@ -18,6 +21,6 @@ func Room(path string, want int64) (int64, error) {
 	if err != nil || free >= want {
 		return free, err
 	}
-	syncDisks()
+	syncFS(path)
 	return FreeBytes(path)
 }

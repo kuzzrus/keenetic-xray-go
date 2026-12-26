@@ -8,8 +8,6 @@ import (
 	"syscall"
 )
 
-func syncDisks() { syscall.Sync() }
-
 // FreeBytes returns the free space, in bytes, on the filesystem containing
 // path, after resolving symlinks.
 func FreeBytes(path string) (int64, error) {

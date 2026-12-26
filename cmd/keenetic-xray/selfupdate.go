@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -13,6 +15,7 @@ import (
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/botcontrol"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
+	"github.com/kuzzrus/keenetic-xray-go/internal/diskspace"
 	"github.com/kuzzrus/keenetic-xray-go/internal/failover"
 	"github.com/kuzzrus/keenetic-xray-go/internal/selfupdate"
 	"github.com/kuzzrus/keenetic-xray-go/internal/version"
@@ -167,22 +170,128 @@ func trimV(s string) string {
 }
 
 // cmdSelfRollback reinstalls the .ipk recorded in the self-update marker
-// -- the recovery path when an update left the daemon unable to start --
-// then starts whatever is installed, the same way the watchdog hook does
-// and for the same reason (see execInitStart).
+// -- the recovery path when an update left the daemon unable to start.
+// --watchdog is for the copy that the watchdog hook goes on as.
 func cmdSelfRollback(args []string) error {
-	if len(args) != 0 {
+	auto := len(args) == 1 && args[0] == "--watchdog"
+	if len(args) != 0 && !auto {
 		return fmt.Errorf("usage: keenetic-xray internal self-rollback")
 	}
-	if err := runRollback(selfUpdateMarkerPath()); err != nil {
-		fmt.Printf("откат не выполнен: %v\n", err)
+	return rollbackAndStart(auto)
+}
+
+// rollbackAndStart runs the rollback, by hand or from the watchdog (auto), then
+// starts whatever is installed. After a rollback that worked the package's
+// postinst has usually started the daemon already, and then this is a harmless
+// "already running".
+//
+// Never next to an install or another rollback, the watchdog's against one by hand:
+// opkg lets only one of them through, but the other would then start a daemon in the
+// middle of it.
+func rollbackAndStart(auto bool) error {
+	if busy := plannedDowntime(); busy != "" {
+		return fmt.Errorf("откат не начат, сейчас идёт другая работа (%s) — подожди пару минут", busy)
 	}
-	return execInitStart("self-rollback")
+	args, caller := []string{"internal", "self-rollback"}, "self-rollback"
+	if auto {
+		args, caller = append(args, "--watchdog"), "watchdog"
+	}
+	dir := stepOffFlash(args...)
+
+	m, _ := selfupdate.ReadMarker(selfUpdateMarkerPath())
+	_, armed := os.Stat(watchdogScriptPath())
+	err := runRollback(selfUpdateMarkerPath(), dir)
+	switch {
+	case err != nil && auto:
+		fmt.Printf("watchdog: auto-rollback failed (%v) -- starting whatever is installed now\n", err)
+	case err != nil:
+		fmt.Printf("откат не выполнен: %v\n", err)
+	case auto:
+		if nerr := writeAutoRollbackNotice(trimV(version.Version), m.PrevVersion); nerr != nil {
+			fmt.Printf("watchdog: rollback succeeded but couldn't record a notice for the next boot: %v\n", nerr)
+		}
+	}
+	busy := ""
+	if err != nil {
+		busy = plannedDowntime() // an install that began while the package was downloaded
+	}
+	if err != nil && busy == "" && armed == nil {
+		// The prerm of the package that opkg removed took the watchdog down, and the
+		// postinst that sets it up again may not have run. It is what tries once more.
+		// One that its owner has switched off stays off.
+		if _, serr := os.Stat(watchdogScriptPath()); os.IsNotExist(serr) {
+			_ = exec.Command(programPath(), "watchdog", "enable").Run()
+		}
+	}
+	if dir != "" {
+		os.RemoveAll(dir)
+	}
+	if busy != "" {
+		fmt.Printf("%s -- it starts the daemon itself\n", busy)
+		return nil
+	}
+	return execInitStart(caller)
+}
+
+const (
+	// roomyFlash is install.sh's line: with less than this free on /opt, a package
+	// is downloaded into RAM.
+	roomyFlash = 40 << 20
+	// rollbackRAM is what the package and a copy of the program take there, twice.
+	rollbackRAM = 16 << 20
+	// rollbackDir begins the name of the directory of both. That copy knows by it
+	// what it is.
+	rollbackDir = "keenetic-xray-rollback-"
+)
+
+// Variables so that a test can have a flash of any size, and be the copy.
+var (
+	freeSpace = diskspace.FreeBytes
+	ownPath   = os.Executable
+)
+
+// stepOffFlash lets a rollback go on as a copy of this program in RAM. A running
+// program keeps the space of its file, removed by opkg or not, and on ~22 MB of
+// flash the version that is to go back in has no room without it (2026-12-26: the
+// router was left with a third of a program).
+//
+// It returns the directory of that copy, where the package goes as well. "" is for
+// a router with enough flash, or without the RAM: there everything stays as it is.
+func stepOffFlash(args ...string) string {
+	self, err := ownPath()
+	if err != nil {
+		return ""
+	}
+	if dir := filepath.Dir(self); strings.HasPrefix(filepath.Base(dir), rollbackDir) {
+		return dir // this is the copy
+	}
+	if free, err := freeSpace(optPath()); err != nil || free >= roomyFlash {
+		return ""
+	}
+	if free, err := freeSpace(os.TempDir()); err != nil || free < rollbackRAM {
+		return ""
+	}
+	dir, err := os.MkdirTemp("", rollbackDir)
+	if err != nil {
+		return ""
+	}
+	copied := filepath.Join(dir, "keenetic-xray")
+	b, err := os.ReadFile(self)
+	if err == nil {
+		err = os.WriteFile(copied, b, 0o700)
+	}
+	if err != nil {
+		os.RemoveAll(dir)
+		return ""
+	}
+	err = execProgram(copied, args...) // comes back only if it failed
+	fmt.Printf("откат: копия программы в %s не запускается (%v), продолжаю без неё\n", dir, err)
+	return dir
 }
 
 // runRollback runs selfupdate.Rollback for both callers, the watchdog
 // hook and `internal self-rollback`, with opkg's output kept in its own
-// log file (rollbackLogPath).
+// log file (rollbackLogPath). dir is what stepOffFlash returned.
 //
 // It also ignores the signals an init script's stop can send while opkg
 // runs the package's prerm. The init script shipped since 2026-09-27
@@ -190,15 +299,20 @@ func cmdSelfRollback(args []string) error {
 // possibly the very version being rolled back to, if a later step
 // reinstalls it -- killed every process named keenetic-xray, this one
 // included, mid-install (N2).
-func runRollback(markerPath string) error {
+func runRollback(markerPath, dir string) error {
 	signal.Ignore(syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
 	defer signal.Reset(syscall.SIGTERM, syscall.SIGHUP, syscall.SIGPIPE)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	return selfupdate.Rollback(ctx, markerPath, selfupdate.RollbackOptions{
+	opts := selfupdate.RollbackOptions{
 		OpkgLog: rollbackLogPath(),
+		Program: programPath(),
 		Log:     func(format string, a ...any) { fmt.Printf(format+"\n", a...) },
-	})
+	}
+	if dir != "" {
+		opts.DownloadPath = filepath.Join(dir, "rollback.ipk")
+	}
+	return selfupdate.Rollback(ctx, markerPath, opts)
 }
 
 // autoRollbackMarkerWindow mirrors watchPostUpdate's own 15-minute
@@ -248,8 +362,18 @@ func plannedDowntime() string {
 		return "opkg is running (an install or update in progress)"
 	case processMentions("ensure-xray-core"):
 		return "the xray core is being replaced"
+	case anyProcess("cmdline", isRollback):
+		return "a rollback is under way"
 	}
 	return ""
+}
+
+// isRollback recognises a rollback that may still be downloading by its command
+// line; a watchdog hook without one is over in no time. What runs the program for
+// somebody, like `timeout 300 keenetic-xray internal self-rollback`, does not count.
+func isRollback(cmdline string) bool {
+	args := strings.Split(cmdline, "\x00")
+	return len(args) > 2 && args[1] == "internal" && (args[2] == "self-rollback" || args[2] == "watchdog-restart-hook")
 }
 
 type watchdogAction int
@@ -324,15 +448,8 @@ func cmdWatchdogRestartHook(args []string) error {
 	case watchdogRollback:
 		fmt.Printf("watchdog: daemon down with an unresolved update marker (%s -> %s, started %s ago) -- rolling back instead of restarting\n",
 			m.PrevVersion, trimV(version.Version), time.Since(m.StartedAt).Round(time.Second))
-		if err := runRollback(markerPath); err != nil {
-			fmt.Printf("watchdog: auto-rollback failed (%v) -- starting whatever is installed now\n", err)
-		} else if nerr := writeAutoRollbackNotice(trimV(version.Version), m.PrevVersion); nerr != nil {
-			fmt.Printf("watchdog: rollback succeeded but couldn't record a notice for the next boot: %v\n", nerr)
-		}
+		return rollbackAndStart(true)
 	}
-	// Both an ordinary restart and the end of a rollback land here. The
-	// rolled-back package's postinst has usually started the daemon
-	// already, and then this is a harmless "already running".
 	return execInitStart("watchdog")
 }
 
@@ -348,14 +465,15 @@ func processMentions(text string) bool {
 	return anyProcess("cmdline", func(cmdline string) bool { return strings.Contains(cmdline, text) })
 }
 
-// anyProcess reports whether match holds for this file of any /proc/<pid>.
+// anyProcess reports whether match holds for this file of any /proc/<pid> but our
+// own.
 func anyProcess(file string, match func(string) bool) bool {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return false
 	}
 	for _, e := range entries {
-		if _, err := strconv.Atoi(e.Name()); err != nil {
+		if pid, err := strconv.Atoi(e.Name()); err != nil || pid == os.Getpid() {
 			continue
 		}
 		if b, err := os.ReadFile("/proc/" + e.Name() + "/" + file); err == nil && match(string(b)) {

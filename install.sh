@@ -132,18 +132,28 @@ done
 # keenetic-xray already runs (an update, a reinstall), through its own
 # tunnel. Each try's stdout output is buffered (curl_once), so one that
 # dies half-way can't leave its partial output in front of the next's.
+#
+# Once keenetic-xray is there curl may go (3 MB of flash): it downloads by
+# itself then, the same three ways (v0.32.130 and later).
 fetch() {
     url="$1"
     out="${2:-}"
-    if ! command -v curl >/dev/null 2>&1; then
-        if [ -n "$out" ]; then
-            wget -q -T 180 "$url" -O "$out"
-        else
-            wget -qO- -T 180 "$url"
-        fi
+    if command -v curl >/dev/null 2>&1; then
+        fetch_curl "$url" "$out"
         return
     fi
-    fetch_curl "$url" "$out"
+    if [ -x /opt/sbin/keenetic-xray ]; then
+        if [ -n "$out" ]; then
+            /opt/sbin/keenetic-xray internal fetch "$url" -o "$out" && return 0
+        else
+            /opt/sbin/keenetic-xray internal fetch "$url" && return 0
+        fi
+    fi
+    if [ -n "$out" ]; then
+        wget -q -T 180 "$url" -O "$out"
+    else
+        wget -qO- -T 180 "$url"
+    fi
 }
 
 fetch_curl() {
@@ -259,5 +269,27 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
     echo "keenetic-xray: sha256sum not found -- installing without checksum verification" >&2
 fi
+
+# opkg removes the installed version first and unpacks the new one after that: if
+# it turns out not to fit then, the router is left with neither. The package takes
+# about what the program inside does, which comes packed. The old one makes room,
+# unless it is still running somewhere after the package has stopped the daemon.
+fits() {
+    [ -f /opt/sbin/keenetic-xray ] || return 0 # a first install: nothing to lose
+    if [ -z "$OPT_FREE" ] || [ "$OPT_FREE" -ge 40960 ]; then return 0; fi
+    [ "$TMP_DIR" = /tmp ] || sync # df counts what is not written yet at its worst
+    fi_have="$(free_kb /opt)"
+    fi_need=$(($(wc -c <"$TMP_IPK") / 1024 + 512))
+    fi_hint=""
+    for fi_pid in $(ls -l /proc/[0-9]*/exe 2>/dev/null | sed -n 's|.*/proc/\([0-9]*\)/exe -> .*sbin/keenetic-xray$|\1|p'); do
+        tr '\0' '\n' <"/proc/$fi_pid/cmdline" 2>/dev/null | grep -qx daemon && continue
+        fi_hint=" Закройте keenetic-xray в других окнах SSH, он держит место."
+    done
+    [ -n "$fi_hint" ] || fi_have=$((fi_have + $(wc -c </opt/sbin/keenetic-xray) / 1024))
+    [ "$fi_have" -lt "$fi_need" ] || return 0
+    echo "keenetic-xray: на /opt не хватит места для обновления: нужно $fi_need КБ, найдётся $fi_have.$fi_hint Установленная версия не тронута." >&2
+    return 1
+}
+fits || exit 1
 
 opkg install "$TMP_IPK"

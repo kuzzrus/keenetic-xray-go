@@ -42,7 +42,7 @@ curl -fsSL https://raw.githubusercontent.com/kuzzrus/keenetic-xray-go/main/insta
 curl -fsSL https://raw.githubusercontent.com/kuzzrus/keenetic-xray-go/main/install.sh | sh
 ```
 
-Нет `curl`? Сначала выполните `opkg update && opkg install curl`.
+Нет `curl`? Сначала выполните `opkg update && opkg install curl`. После установки его [можно удалить](docs/reference.md#установка) — освободится около 3 МБ.
 
 Мастер спросит и про ядро xray. На роутере, где мало памяти, выбирайте облегчённое: оно умеет то же самое. Супер-лёгкое ещё меньше, но знает только VLESS (TCP и XHTTP) и NaiveProxy. Не знаете, что влезет, — нажмите Enter: встанет самое большое из тех, что поместятся. А если старая ссылка на новом ядре не заработала — прежнее, `v26.11.9`. Вместе с `--sub` это флаги `--lite`, `--superlite` и `--xray-core-tag=v26.11.9`.
 

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 )
@@ -18,3 +19,6 @@ func execInitStart(caller string) error {
 	}
 	return nil
 }
+
+// execProgram: no exec off Unix, and no router either.
+var execProgram = func(string, ...string) error { return errors.ErrUnsupported }

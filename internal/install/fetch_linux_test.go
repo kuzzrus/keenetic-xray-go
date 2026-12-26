@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -108,5 +109,128 @@ func TestInstallFetch_Ladder(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Once keenetic-xray is installed curl may be removed, for 3 MB of flash: an update
+// then downloads with the program itself.
+func TestInstallFetch_WithoutCurl(t *testing.T) {
+	if os.Getenv("KX_TEST_SHELL") != "" {
+		t.Skip("a busybox may take its own wget before the one on PATH")
+	}
+	src, err := os.ReadFile(filepath.Join("..", "..", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	program := filepath.Join(dir, "keenetic-xray")
+	funcs := strings.ReplaceAll(shellFuncs(t, string(src), "fetch"), "/opt/sbin/keenetic-xray", program)
+	const asIs = "#!/bin/sh\n" + `[ "$1 $2 $3" = "internal fetch https://example.invalid/x" ] || exit 9
+if [ "$4" = -o ]; then echo "from the program" > "$5"; else echo "from the program"; fi
+`
+	cases := map[string]struct{ program, want string }{
+		"it downloads":                  {asIs, "from the program\n"},
+		"too old to":                    {"#!/bin/sh\necho usage >&2; exit 1\n", "from wget\n"},
+		"a first install, nothing here": {"", "from wget\n"},
+	}
+	// PATH holds nothing but this wget, so there is no curl
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wget := "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -O ] && out=\"$2\"; shift; done\n" +
+		"if [ -n \"${out:-}\" ]; then echo from wget > \"$out\"; else echo from wget; fi\n"
+	if err := os.WriteFile(filepath.Join(bin, "wget"), []byte(wget), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range cases {
+		os.Remove(program)
+		if tc.program != "" {
+			if err := os.WriteFile(program, []byte(tc.program), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, out := range []string{"", filepath.Join(dir, "out")} {
+			sh := shell()
+			at, err := exec.LookPath(sh[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(at, append(sh[1:], "-c", "set -eu\n"+funcs+"fetch https://example.invalid/x \"$OUT\"\n")...)
+			cmd.Env = []string{"PATH=" + bin, "OUT=" + out}
+			got, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("%s, to %q: %v", name, out, err)
+			}
+			if out != "" {
+				got, _ = os.ReadFile(out)
+			}
+			if string(got) != tc.want {
+				t.Errorf("%s, to %q: %q, want %q", name, out, got, tc.want)
+			}
+		}
+	}
+}
+
+// opkg removes the installed version before it unpacks the new one: an update that
+// does not fit has to be refused before that.
+func TestInstallFits(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("..", "..", "install.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]struct {
+		freeKB    int
+		installed bool
+		running   string // what runs from the installed program
+		want      bool
+	}{
+		"in the place of the old one":           {600, true, "daemon", true},
+		"nothing runs":                          {600, true, "", true},
+		"not even there":                        {400, true, "daemon", false},
+		"a menu is open and keeps its place":    {600, true, "daemon menu", false},
+		"a menu is open, the daemon is down":    {600, true, "menu", false},
+		"a menu is open, there is room for two": {4000, true, "daemon menu", true},
+		"a first install":                       {100, false, "", true},
+		"plenty of flash":                       {50000, true, "daemon menu", true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			program, ipk := filepath.Join(dir, "sbin", "keenetic-xray"), filepath.Join(dir, "new.ipk")
+			_ = os.Mkdir(filepath.Join(dir, "sbin"), 0o755)
+			for path, there := range map[string]bool{program: tc.installed, ipk: true} {
+				if there {
+					if err := os.WriteFile(path, make([]byte, 3000<<10), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			for i, command := range strings.Fields(tc.running) {
+				proc := filepath.Join(dir, "proc", strconv.Itoa(i+1))
+				if err := os.MkdirAll(proc, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(program, filepath.Join(proc, "exe")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(proc, "cmdline"), []byte(program+"\x00"+command+"\x00"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fn := shellFuncs(t, string(src), "fits")
+			fn = strings.NewReplacer("/opt/sbin/keenetic-xray", program, "/proc/", dir+"/proc/").Replace(fn)
+			free := strconv.Itoa(tc.freeKB)
+			sh := shell()
+			script := "set -eu\nfree_kb() { echo " + free + "; }\n" + fn + "fits || exit 1\necho went on\n"
+			cmd := exec.Command(sh[0], append(sh[1:], "-c", script)...)
+			cmd.Env = append(os.Environ(), "OPT_FREE="+free, "TMP_DIR=/tmp", "TMP_IPK="+ipk)
+			var stderr strings.Builder
+			cmd.Stderr = &stderr
+			out, _ := cmd.Output()
+			if got := string(out) == "went on\n"; got != tc.want || (stderr.Len() == 0) != tc.want {
+				t.Errorf("went on = %v, want %v; stderr: %s", got, tc.want, stderr.String())
+			}
+		})
 	}
 }

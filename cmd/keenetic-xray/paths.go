@@ -57,6 +57,11 @@ func selfUpdateMarkerPath() string {
 	return envOr("KEENETIC_XRAY_SELFUPDATE_MARKER", logDir()+"/self-update.json")
 }
 
+// programPath is where the package puts this program.
+func programPath() string {
+	return envOr("KEENETIC_XRAY_PROGRAM", "/opt/sbin/keenetic-xray")
+}
+
 // rollbackLogPath is where a rollback's opkg run writes its output --
 // a file of its own, never a pipe into the process that started it (N2;
 // see internal/selfupdate's opkgInstallToFile).

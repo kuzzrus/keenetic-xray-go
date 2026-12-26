@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"os/signal"
+	"strconv"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -24,6 +27,20 @@ func runTestHelperProcess() {
 	switch os.Getenv("XRAYCTL_TEST_BEHAVIOR") {
 	case "sleep":
 		time.Sleep(time.Hour) // blocks until killed by the supervisor
+	case "stubborn": // like wait, but only SIGKILL ends it
+		signal.Ignore(syscall.SIGTERM)
+		fallthrough
+	case "wait": // says that it is there, and who it is
+		if err := os.WriteFile(os.Getenv("XRAYCTL_TEST_PIDFILE"), []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+			os.Exit(3)
+		}
+		time.Sleep(time.Hour)
+	case "daemon": // supervises an xray: daemon <binary> <config>
+		sup := &Supervisor{BinaryPath: os.Args[2], ConfigPath: os.Args[3], Env: helperEnv("wait")}
+		if err := sup.Start(); err != nil {
+			os.Exit(3)
+		}
+		time.Sleep(time.Hour)
 	case "exit0":
 		os.Exit(0)
 	case "exit1":

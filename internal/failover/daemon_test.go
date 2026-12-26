@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
+	"github.com/kuzzrus/keenetic-xray-go/internal/xrayctl"
 )
 
 // naiveProfile is a minimal valid naive profile for the sidecar-lifecycle
@@ -28,6 +29,27 @@ func naiveProfile(remark string) config.Profile {
 		User:     "alice",
 		Password: "s3cret",
 	}
+}
+
+// helperPaths and naiveConfig are what the FAILOVER_TEST_HELPER=daemon of TestMain
+// runs on. Its xray and naive have names of their own, so that a test can count
+// them.
+func helperPaths(dir string) Paths {
+	return Paths{
+		XrayBinary:       filepath.Join(dir, "xray"),
+		NaiveBinary:      filepath.Join(dir, "naive"),
+		ProductionConfig: filepath.Join(dir, "production.json"),
+		PretestConfig:    filepath.Join(dir, "pretest.json"),
+		SweepConfig:      filepath.Join(dir, "sweep.json"),
+		Env:              []string{"FAILOVER_TEST_HELPER=1"},
+	}
+}
+
+func naiveConfig() *config.Config {
+	cfg := config.Default()
+	cfg.Profiles = []config.Profile{naiveProfile("solo")}
+	cfg.PrimaryIndex, cfg.BackupIndex = 0, 0
+	return cfg
 }
 
 // waitUntil polls cond until it's true or timeout elapses. Supervisor.Start
@@ -61,6 +83,9 @@ func TestMain(m *testing.M) {
 	switch os.Getenv("FAILOVER_TEST_HELPER") {
 	case "1":
 		time.Sleep(time.Hour)
+		return
+	case "daemon": // a whole daemon, for a test to kill
+		_ = NewDaemon(helperPaths(os.Getenv("FAILOVER_TEST_DIR")), naiveConfig()).Run(context.Background())
 		return
 	case "crash-on-tun":
 		// An xray-core that cannot bring up the TUN inbound: exits at
@@ -175,10 +200,9 @@ func TestDaemon_Run_SingleProfile(t *testing.T) {
 
 // TestDaemon_Run_SingleNaiveProfile is TestDaemon_Run_SingleProfile's
 // sibling for a naive primary: proves Run's real end-to-end wiring --
-// SwitchLiveTo at startup, the shutdown defer added alongside
-// d.actions.prod.Stop() -- actually starts and stops a production naive
-// sidecar, not just that the lower-level realActions methods do in
-// isolation.
+// SwitchLiveTo at startup, stopAll on the way out -- actually starts and
+// stops a production naive sidecar, not just that the lower-level
+// realActions methods do in isolation.
 func TestDaemon_Run_SingleNaiveProfile(t *testing.T) {
 	dir := t.TempDir()
 	cfg := config.Default()
@@ -223,7 +247,53 @@ func TestDaemon_Run_SingleNaiveProfile(t *testing.T) {
 	}
 
 	if d.actions.prodNaive != nil && d.actions.prodNaive.Running() {
-		t.Error("expected the naive sidecar to be stopped once Run returned (Run's shutdown defer)")
+		t.Error("expected the naive sidecar to be stopped once Run returned (Run's stopAll)")
+	}
+}
+
+// TestDaemon_Run_StopsWhatItStarted: also on the ways out that come before
+// production is up. The daemon of a fresh install starts without a profile, and
+// the first `setup` is applied live; an ordinary stop then left that xray running,
+// for the next daemon to put a second one next to it.
+func TestDaemon_Run_StopsWhatItStarted(t *testing.T) {
+	for name, atStart := range map[string]*config.Config{
+		"the profile comes later": config.Default(),
+		"xray cannot be started":  naiveConfig(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			paths := helperPaths(dir)
+			paths.XrayBinary, paths.NaiveBinary = os.Args[0], os.Args[0]
+			hasXray := atStart.Primary() == nil
+			if !hasXray {
+				paths.ProductionConfig = filepath.Join(dir, "missing", "production.json")
+			}
+			d := NewDaemon(paths, atStart)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- d.Run(ctx) }()
+			if !d.ReloadConfig(ctx, naiveConfig()) {
+				t.Fatal("the daemon did not take the config")
+			}
+			var xray, naive *xrayctl.Supervisor
+			d.do(ctx, func(context.Context) { xray, naive = d.actions.prod, d.actions.prodNaive })
+			if naive == nil {
+				t.Fatal("no naive has been started")
+			}
+			waitUntil(t, 10*time.Second, func() bool { return naive.Running() && xray.Running() == hasXray })
+
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(20 * time.Second):
+				t.Fatal("Run did not return after cancel")
+			}
+			if xray.Running() || naive.Running() {
+				t.Errorf("after Run: xray running: %v, naive running: %v", xray.Running(), naive.Running())
+			}
+		})
 	}
 }
 

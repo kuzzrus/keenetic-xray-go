@@ -24,7 +24,7 @@ import (
 // scripts call -- not meant for interactive use.
 func cmdInternal(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: keenetic-xray internal {postinst-setup|needs-setup|prerm-cleanup|ensure-xray-core|ensure-naive-core|self-rollback|watchdog-restart-hook|fetch} [args]")
+		return fmt.Errorf("usage: keenetic-xray internal {postinst-setup|needs-setup|prerm-cleanup|ensure-xray-core|ensure-naive-core|self-rollback|watchdog-restart-hook|stop-leftovers|fetch} [args]")
 	}
 	switch args[0] {
 	case "postinst-setup":
@@ -41,6 +41,8 @@ func cmdInternal(args []string) error {
 		return cmdSelfRollback(args[1:])
 	case "watchdog-restart-hook":
 		return cmdWatchdogRestartHook(args[1:])
+	case "stop-leftovers":
+		return cmdStopLeftovers()
 	case "fetch":
 		return cmdFetch(args[1:])
 	default:

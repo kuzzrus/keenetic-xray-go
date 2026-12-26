@@ -32,7 +32,7 @@ const (
 type Supervisor struct {
 	BinaryPath string
 	ConfigPath string
-	Args       []string  // explicit argv (after BinaryPath); nil -> ["run", "-c", ConfigPath] (xray's own invocation)
+	Args       []string  // explicit argv (after BinaryPath); nil -> RunArgs(ConfigPath) (xray's own invocation)
 	Name       string    // for logging, e.g. "production" or "pretest"
 	Stderr     io.Writer // where the child's stdout+stderr go; nil discards them. xray-core's default "log" handler (LogType_Console, used whenever the config's "log" section omits explicit access/error file paths -- ours does) writes both access and error/warning output to the child's stdout, not stderr, so this must capture stdout too or xray's own startup diagnostics vanish silently.
 	Env        []string  // extra env vars for the child; nil inherits the parent's environment
@@ -143,7 +143,7 @@ func (s *Supervisor) superviseLoop(ctx context.Context, stopped chan struct{}) {
 func (s *Supervisor) runOnce(ctx context.Context) error {
 	args := s.Args
 	if args == nil {
-		args = []string{"run", "-c", s.ConfigPath}
+		args = RunArgs(s.ConfigPath)
 	}
 	cmd := exec.CommandContext(ctx, s.BinaryPath, args...)
 	cmd.Stdout = s.stderrOrDiscard()

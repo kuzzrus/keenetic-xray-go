@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 )
@@ -28,6 +29,9 @@ func TestMain(m *testing.M) {
 	case "no-tun":
 		fmt.Println(`Failed to start: infra/conf: failed to load inbound detour config: unknown protocol "tun"`)
 		os.Exit(255)
+	case "wait": // running, as an xray or a naive
+		time.Sleep(time.Hour)
+		os.Exit(0)
 	}
 	os.Exit(m.Run())
 }

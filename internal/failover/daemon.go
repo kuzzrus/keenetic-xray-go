@@ -23,6 +23,7 @@ type Paths struct {
 	NaiveBinary      string // vendored `naive` binary; only needed when a naive profile is in play (see ensureNaiveSidecar)
 	ProductionConfig string
 	PretestConfig    string
+	SweepConfig      string    // the quality sweep's scratch config (internal/health); only to find an xray left running on it
 	Env              []string  // extra env vars for the supervised xray-core processes; nil inherits the parent's environment (test hook, see xrayctl.Supervisor.Env)
 	XrayStderr       io.Writer // where supervised xray-core stderr goes; nil discards it
 }
@@ -282,9 +283,16 @@ func (a *realActions) probeTimeout() time.Duration {
 // (there's no validation guarding against a manually-configured overlap,
 // consistent with how those existing ports aren't cross-checked either).
 func (a *realActions) naiveProdPort() int    { return naiveProdPort(a.cfg) }
-func (a *realActions) naivePretestPort() int { return a.cfg.Failover.PretestPort + 3 }
+func (a *realActions) naivePretestPort() int { return naivePretestPort(a.cfg) }
 
-func naiveProdPort(cfg *config.Config) int { return cfg.Failover.PretestPort + 2 }
+func naiveProdPort(cfg *config.Config) int    { return cfg.Failover.PretestPort + 2 }
+func naivePretestPort(cfg *config.Config) int { return cfg.Failover.PretestPort + 3 }
+
+// naiveListenArg is the first argument of a sidecar, and the one it is known by
+// (see leftovers): the others change with the profile.
+func naiveListenArg(port int) string {
+	return "--listen=socks://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+}
 
 // ensureNaiveSidecar reconciles a naive sidecar Supervisor against the
 // profile that's about to go live at a role: nil when p isn't a naive
@@ -317,7 +325,7 @@ func (a *realActions) ensureNaiveSidecar(existing *xrayctl.Supervisor, p *config
 	sup := &xrayctl.Supervisor{
 		BinaryPath: a.paths.NaiveBinary,
 		Args: []string{
-			"--listen=socks://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
+			naiveListenArg(port),
 			"--proxy=" + proxyURL,
 			"--log",
 		},
@@ -331,12 +339,7 @@ func (a *realActions) ensureNaiveSidecar(existing *xrayctl.Supervisor, p *config
 	return sup, nil
 }
 
-// stopProdNaive tears down the production naive sidecar, if any. A
-// separate method (rather than a bare field deref) so Daemon.Run's
-// shutdown defer, evaluated at defer-statement time but executed at
-// Run-return time, reads whatever a.prodNaive was most recently
-// (re)assigned to by SwitchLiveTo -- not whatever it was when the defer
-// was registered.
+// stopProdNaive tears down the production naive sidecar, if any.
 func (a *realActions) stopProdNaive() {
 	if a.prodNaive != nil {
 		a.prodNaive.Stop()
@@ -477,6 +480,13 @@ func (a *realActions) StopIsolatedPretest(ctx context.Context) error {
 		a.pretestNaive = nil
 	}
 	return nil
+}
+
+// stopAll ends every process that is supervised here.
+func (a *realActions) stopAll() {
+	_ = a.StopIsolatedPretest(context.Background())
+	a.stopProdNaive()
+	a.prod.Stop()
 }
 
 // wgInboundOpts builds the xray `wireguard` inbound options from the WG
@@ -955,6 +965,15 @@ func (d *Daemon) RebindInbound(ctx context.Context) bool {
 // see cmd/keenetic-xray's signalDaemonReload/applyDaemonChange, which
 // SIGHUPs this process's pidfile after saving.
 func (d *Daemon) Run(ctx context.Context) error {
+	// Before anything of ours is started, and also with nothing to start.
+	StopLeftovers(d.actions.paths, d.cfg, func(format string, a ...any) {
+		fmt.Printf("failover: "+format+"\n", a...)
+	})
+	// Whichever way this ends. Without a primary, too: a `setup` that comes while
+	// it waits for one has production started (ReloadConfig), and stopping the
+	// daemon used to leave that xray running -- after every fresh install.
+	defer d.actions.stopAll()
+
 	if d.cfg.Primary() == nil {
 		fmt.Println("failover: no primary profile configured yet -- run `keenetic-xray setup`, then restart this daemon")
 		// FAIL-01: still serve do()-routed commands here instead of a bare
@@ -984,8 +1003,6 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if err := d.startProduction(ctx); err != nil {
 		return err
 	}
-	defer d.actions.prod.Stop()
-	defer d.actions.stopProdNaive()
 	d.emit(Event{At: time.Now(), Kind: EventDaemonStart})
 
 	// Single-profile mode: no backup (or backup == primary) -> just keep
@@ -1014,7 +1031,6 @@ func (d *Daemon) Run(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
-			_ = d.actions.StopIsolatedPretest(ctx)
 			return ctx.Err()
 		case <-ticker.C:
 			d.machine.Tick(ctx)
@@ -1037,9 +1053,10 @@ var (
 //
 // A failed first start used to return from Run -- and with it end the
 // whole daemon, bot and reconcile included -- over things as fixable as
-// a missing xray-core binary or a port still held by an orphaned xray
-// (2026-09-27 external review, BOOT-03). The router was then left with
-// no daemon at all, and nothing but SSH to find out why. Now the daemon
+// a missing xray-core binary (2026-09-27 external review, BOOT-03). The
+// router was then left with no daemon at all, and nothing but SSH to find
+// out why. (The other example of that review, a port still held by an
+// orphaned xray, is what Run's StopLeftovers is for.) Now the daemon
 // stays up, keeps serving commands while it waits -- so the bot can
 // still install the core or switch profile, and a ReloadConfig can land
 // -- and tries again. Returns nil once production is up, or ctx's error.

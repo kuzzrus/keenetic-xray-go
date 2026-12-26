@@ -129,3 +129,27 @@ func TestRollback_AFailedInstallIsUndone(t *testing.T) {
 		})
 	}
 }
+
+// Another opkg is at work and has removed the package already: it is not ours to
+// put back into the middle of that.
+func TestRollback_LeavesAnotherInstallAlone(t *testing.T) {
+	fakeOpkg(t, `rm -f "$PROGRAM"
+echo "Collected errors:"
+echo " * opkg_conf_load: Could not lock /opt/tmp/opkg.lock: Resource temporarily unavailable."
+exit 255
+`)
+	marker, _, opts := rollbackFixture(t)
+	t.Setenv("PROGRAM", opts.Program)
+	if err := os.WriteFile(opts.Program, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := Rollback(context.Background(), marker, opts); err == nil {
+		t.Fatal("no error")
+	}
+	if _, err := os.Stat(opts.Program); !os.IsNotExist(err) {
+		t.Error("wrote into another opkg's install")
+	}
+	if lockedOut(fmt.Errorf("exit status 255\nwarning: cron: [* opkg_conf_load: Could not lock /opt/tmp/opkg.lock]\n * No space left on device")) {
+		t.Error("the postinst's own trouble with the lock was taken for ours")
+	}
+}

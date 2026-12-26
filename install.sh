@@ -281,12 +281,11 @@ fits() {
     fi_have="$(free_kb /opt)"
     fi_need=$(($(wc -c <"$TMP_IPK") / 1024 + 512))
     fi_hint=""
-    # shellcheck disable=SC2010 # it is where the links lead to that counts, not their names
-    if [ "$(ls -l /proc/[0-9]*/exe 2>/dev/null | grep -c 'sbin/keenetic-xray$')" -gt 1 ]; then
+    for fi_pid in $(ls -l /proc/[0-9]*/exe 2>/dev/null | sed -n 's|.*/proc/\([0-9]*\)/exe -> .*sbin/keenetic-xray$|\1|p'); do
+        tr '\0' '\n' <"/proc/$fi_pid/cmdline" 2>/dev/null | grep -qx daemon && continue
         fi_hint=" Закройте keenetic-xray в других окнах SSH, он держит место."
-    else
-        fi_have=$((fi_have + $(wc -c </opt/sbin/keenetic-xray) / 1024))
-    fi
+    done
+    [ -n "$fi_hint" ] || fi_have=$((fi_have + $(wc -c </opt/sbin/keenetic-xray) / 1024))
     [ "$fi_have" -lt "$fi_need" ] || return 0
     echo "keenetic-xray: на /opt не хватит места для обновления: нужно $fi_need КБ, найдётся $fi_have.$fi_hint Установленная версия не тронута." >&2
     return 1

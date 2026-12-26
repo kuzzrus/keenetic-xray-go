@@ -182,15 +182,17 @@ func TestInstallFits(t *testing.T) {
 	cases := map[string]struct {
 		freeKB    int
 		installed bool
-		inUse     int // processes that run from the installed program
+		running   string // what runs from the installed program
 		want      bool
 	}{
-		"in the place of the old one":           {600, true, 1, true},
-		"not even there":                        {400, true, 1, false},
-		"a menu is open and keeps its place":    {600, true, 2, false},
-		"a menu is open, there is room for two": {4000, true, 2, true},
-		"a first install":                       {100, false, 0, true},
-		"plenty of flash":                       {50000, true, 5, true},
+		"in the place of the old one":           {600, true, "daemon", true},
+		"nothing runs":                          {600, true, "", true},
+		"not even there":                        {400, true, "daemon", false},
+		"a menu is open and keeps its place":    {600, true, "daemon menu", false},
+		"a menu is open, the daemon is down":    {600, true, "menu", false},
+		"a menu is open, there is room for two": {4000, true, "daemon menu", true},
+		"a first install":                       {100, false, "", true},
+		"plenty of flash":                       {50000, true, "daemon menu", true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -204,12 +206,15 @@ func TestInstallFits(t *testing.T) {
 					}
 				}
 			}
-			for i := range tc.inUse {
+			for i, command := range strings.Fields(tc.running) {
 				proc := filepath.Join(dir, "proc", strconv.Itoa(i+1))
 				if err := os.MkdirAll(proc, 0o755); err != nil {
 					t.Fatal(err)
 				}
 				if err := os.Symlink(program, filepath.Join(proc, "exe")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(proc, "cmdline"), []byte(program+"\x00"+command+"\x00"), 0o644); err != nil {
 					t.Fatal(err)
 				}
 			}

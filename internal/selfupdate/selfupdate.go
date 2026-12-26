@@ -211,7 +211,9 @@ func Rollback(ctx context.Context, markerPath string, o RollbackOptions) error {
 	ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), opkgLimit)
 	defer cancel()
 	if err := install(ictx, dest); err != nil {
-		installed.putBack(logf)
+		if !lockedOut(err) {
+			installed.putBack(logf)
+		}
 		return err
 	}
 	_ = ClearMarker(markerPath)
@@ -258,6 +260,18 @@ func inUse(program os.FileInfo) bool {
 		}
 		cmdline, _ := os.ReadFile(filepath.Join(filepath.Dir(exe), "cmdline"))
 		if !strings.Contains(string(cmdline), "\x00daemon\x00") {
+			return true
+		}
+	}
+	return false
+}
+
+// lockedOut reports whether opkg gave way to another one: it has touched nothing,
+// and what is missing now is the other's to put there. The same words inside a line
+// are about the package's postinst, which cannot install cron from within opkg.
+func lockedOut(err error) bool {
+	for _, line := range strings.Split(err.Error(), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "* opkg_conf_load: Could not lock") {
 			return true
 		}
 	}

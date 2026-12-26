@@ -80,18 +80,30 @@ func TestPlannedDowntime_ARollbackThatIsStillDownloading(t *testing.T) {
 	if busy := plannedDowntime(); busy != "" {
 		t.Skip("something of the kind is going on here:", busy)
 	}
-	for _, args := range [][]string{{"internal", "self-rollback", "--watchdog"}, {"internal", "watchdog-restart-hook"}} {
-		// sh -c <script> <$0> <$1>...: the arguments show in its command line as they do in the program's
-		c := exec.Command("sh", append([]string{"-c", "sleep 30; :", "keenetic-xray"}, args...)...)
+	// a shell that goes by the program's name, and takes "internal" for its script
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "internal"), []byte("sleep 30; :\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"self-rollback", "--watchdog"}, {"self-rollback"}, {"watchdog-restart-hook"}} {
+		c := exec.Command("sh")
+		c.Args, c.Dir = append([]string{"/opt/sbin/keenetic-xray", "internal"}, args...), dir
 		if err := c.Start(); err != nil {
 			t.Fatal(err)
 		}
 		busy := plannedDowntime()
+		err := rollbackAndStart(false)
 		_ = c.Process.Kill()
 		_ = c.Wait()
 		if !strings.Contains(busy, "rollback") {
 			t.Errorf("%q: plannedDowntime = %q", args, busy)
 		}
+		if err == nil || !strings.Contains(err.Error(), "не начат") {
+			t.Errorf("%q: a second rollback next to it: %v, want it refused", args, err)
+		}
+	}
+	if isRollback("timeout\x00300\x00keenetic-xray\x00internal\x00self-rollback\x00") {
+		t.Error("what runs the rollback was taken for another one")
 	}
 }
 

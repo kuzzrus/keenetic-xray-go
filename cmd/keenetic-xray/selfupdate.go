@@ -184,7 +184,14 @@ func cmdSelfRollback(args []string) error {
 // starts whatever is installed. After a rollback that worked the package's
 // postinst has usually started the daemon already, and then this is a harmless
 // "already running".
+//
+// Never next to an install or another rollback, the watchdog's against one by hand:
+// opkg lets only one of them through, but the other would then start a daemon in the
+// middle of it.
 func rollbackAndStart(auto bool) error {
+	if busy := plannedDowntime(); busy != "" {
+		return fmt.Errorf("откат не начат, сейчас идёт другая работа (%s) — подожди пару минут", busy)
+	}
 	args, caller := []string{"internal", "self-rollback"}, "self-rollback"
 	if auto {
 		args, caller = append(args, "--watchdog"), "watchdog"
@@ -192,6 +199,7 @@ func rollbackAndStart(auto bool) error {
 	dir := stepOffFlash(args...)
 
 	m, _ := selfupdate.ReadMarker(selfUpdateMarkerPath())
+	_, armed := os.Stat(watchdogScriptPath())
 	err := runRollback(selfUpdateMarkerPath(), dir)
 	switch {
 	case err != nil && auto:
@@ -203,15 +211,24 @@ func rollbackAndStart(auto bool) error {
 			fmt.Printf("watchdog: rollback succeeded but couldn't record a notice for the next boot: %v\n", nerr)
 		}
 	}
+	busy := ""
 	if err != nil {
+		busy = plannedDowntime() // an install that began while the package was downloaded
+	}
+	if err != nil && busy == "" && armed == nil {
 		// The prerm of the package that opkg removed took the watchdog down, and the
 		// postinst that sets it up again may not have run. It is what tries once more.
+		// One that its owner has switched off stays off.
 		if _, serr := os.Stat(watchdogScriptPath()); os.IsNotExist(serr) {
 			_ = exec.Command(programPath(), "watchdog", "enable").Run()
 		}
 	}
 	if dir != "" {
 		os.RemoveAll(dir)
+	}
+	if busy != "" {
+		fmt.Printf("%s -- it starts the daemon itself\n", busy)
+		return nil
 	}
 	return execInitStart(caller)
 }
@@ -345,10 +362,18 @@ func plannedDowntime() string {
 		return "opkg is running (an install or update in progress)"
 	case processMentions("ensure-xray-core"):
 		return "the xray core is being replaced"
-	case processMentions("internal\x00self-rollback"), processMentions("internal\x00watchdog-restart-hook"):
-		return "a rollback is under way" // still downloading: a hook without one is over in no time
+	case anyProcess("cmdline", isRollback):
+		return "a rollback is under way"
 	}
 	return ""
+}
+
+// isRollback recognises a rollback that may still be downloading by its command
+// line; a watchdog hook without one is over in no time. What runs the program for
+// somebody, like `timeout 300 keenetic-xray internal self-rollback`, does not count.
+func isRollback(cmdline string) bool {
+	args := strings.Split(cmdline, "\x00")
+	return len(args) > 2 && args[1] == "internal" && (args[2] == "self-rollback" || args[2] == "watchdog-restart-hook")
 }
 
 type watchdogAction int

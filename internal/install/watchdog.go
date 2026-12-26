@@ -174,6 +174,8 @@ mv "$MARKER" "$MARKER.shell-rollback"
 [ -n "$url" ] || exit 0
 echo "$(date '+%%Y-%%m-%%d %%H:%%M:%%S') the binary cannot run -- rolling back to $url" >>"$LOG"
 ipk="${LOG%%/*}/rollback.ipk"
+# In RAM where there is room: a small flash does not hold it next to the program.
+[ "$({ df -Pk /tmp || df -k /tmp; } | awk 'NR==2 {print $4}')" -ge 8192 ] 2>/dev/null && ipk="/tmp/keenetic-xray-rollback.$$.ipk"
 if { curl -fsSL --connect-timeout 15 --max-time 180 -o "$ipk" "$url" || wget -q -T 180 -O "$ipk" "$url"; } >>"$LOG" 2>&1 &&
 	opkg install --force-downgrade --force-reinstall "$ipk" >>"$LOG" 2>&1; then
 	echo "$(date '+%%Y-%%m-%%d %%H:%%M:%%S') rollback installed" >>"$LOG"

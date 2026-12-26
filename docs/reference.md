@@ -322,6 +322,22 @@ curl -fsSL https://raw.githubusercontent.com/kuzzrus/keenetic-xray-go/main/insta
 `curl`, не `wget`: busybox-`wget` на части Keenetic не умеет `https://`
 вообще. Нет `curl` — сначала `opkg update && opkg install curl`.
 
+После установки `curl` больше не нужен. Если на роутере мало места, его можно
+удалить — освободится около 3 МБ:
+
+```bash
+opkg remove --autoremove curl
+```
+
+В конце `opkg` напишет `No packages removed.`, хотя пакеты удалены. Дальше
+программа всё качает сама, в том числе по кнопке `🔁 Обновить агент` и при
+откате (с v0.32.130; более старым версиям для этого нужен `curl`). Обновить
+её по SSH без `curl`:
+
+```bash
+keenetic-xray internal fetch https://raw.githubusercontent.com/kuzzrus/keenetic-xray-go/main/install.sh | sh
+```
+
 Флаги: `--no-proxy0` — не трогать `Proxy0`, `--mini` — вариант Mini
 (по умолчанию Full), `--lite` / `--superlite` — облегчённое или супер-лёгкое
 ядро, `--xray-core-tag=v26.11.9` — прежняя версия ядра для старой ссылки (или
@@ -361,6 +377,11 @@ keenetic-xray setup     # вставить vless:// ссылку или URL по
 боте). `.ipk` с v0.16.0 UPX-упакован; отдельные `keenetic-xray-linux-<arch>`
 в релизе — распакованные бинари на случай, если UPX-стаб не заведётся на
 конкретном ядре.
+
+**Откат.** Если после обновления кнопкой демон не поднялся, watchdog сам вернёт
+прежнюю версию; руками — `keenetic-xray internal self-rollback`. Когда на `/opt`
+меньше 40 МБ, пакет качается в оперативную память. Если прежней версии не хватит
+места, откат не начнётся и установленная версия останется на месте.
 
 ---
 

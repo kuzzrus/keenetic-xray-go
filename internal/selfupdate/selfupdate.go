@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/diskspace"
 	"github.com/kuzzrus/keenetic-xray-go/internal/netfetch"
 )
 
@@ -132,10 +133,25 @@ func NewMarker(version string, runOpkg func(args ...string) (string, error)) (Ma
 type RollbackOptions struct {
 	DownloadPath string // where the .ipk is fetched to; "" -> /opt/keenetic-xray-rollback.ipk
 	OpkgLog      string // where opkg's own output goes; "" -> /opt/var/log/keenetic-xray/rollback.log
+	Program      string // the installed program; "" -> /opt/sbin/keenetic-xray
+	OpkgDir      string // opkg's own files; "" -> /opt/lib/opkg
 	Fetch        func(ctx context.Context, url, dest string) error
 	OpkgInstall  func(ctx context.Context, ipkPath string) error
 	Log          func(string, ...any)
+
+	free func(dir string, want int64) (int64, error) // test seam; nil -> diskspace.Room
 }
+
+const (
+	// maxIPK bounds the download; the package is 2.5-3.5 MB.
+	maxIPK = 64 << 20
+	// flashHeadroom has to stay free next to the program that is going back in.
+	flashHeadroom = 512 << 10
+	// opkgLimit is for opkg and the package's postinst alone. What a slow download
+	// has left of the caller's time is not enough: opkg killed half-way has removed
+	// one version and not installed the other.
+	opkgLimit = 10 * time.Minute
+)
 
 // Rollback downloads the marked .ipk and reinstalls it (forcing the
 // downgrade, since opkg won't step back a version on its own). The
@@ -156,7 +172,14 @@ func Rollback(ctx context.Context, markerPath string, o RollbackOptions) error {
 	}
 	fetch := o.Fetch
 	if fetch == nil {
-		fetch = curlOrWget
+		fetch = func(ctx context.Context, url, dest string) error { return netfetch.Save(ctx, url, dest, maxIPK) }
+	}
+	program, opkgDir := o.Program, o.OpkgDir
+	if program == "" {
+		program = "/opt/sbin/keenetic-xray"
+	}
+	if opkgDir == "" {
+		opkgDir = "/opt/lib/opkg"
 	}
 	install := o.OpkgInstall
 	if install == nil {
@@ -179,14 +202,161 @@ func Rollback(ctx context.Context, markerPath string, o RollbackOptions) error {
 	if err := verifyIPK(ctx, fetch, m, dest, logf); err != nil {
 		return err
 	}
+	if err := fits(dest, program, o.free); err != nil {
+		return err
+	}
 
 	logf("откат: opkg install %s (форс-даунгрейд до %s)", filepath.Base(dest), m.PrevVersion)
-	if err := install(ctx, dest); err != nil {
+	installed := save(program, opkgDir)
+	ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), opkgLimit)
+	defer cancel()
+	if err := install(ictx, dest); err != nil {
+		installed.putBack(logf)
 		return err
 	}
 	_ = ClearMarker(markerPath)
 	logf("откат до %s выполнен — демон перезапустит postinst пакета", m.PrevVersion)
 	return nil
+}
+
+// fits refuses a rollback that the flash has no room for. opkg removes the old
+// package first and unpacks the new one after that, so finding out from opkg costs
+// the router its program: that is what happened on ~22 MB of flash (2026-12-26).
+func fits(ipk, program string, free func(string, int64) (int64, error)) error {
+	if free == nil {
+		free = diskspace.Room
+	}
+	pkg, err := os.Stat(ipk)
+	if err != nil {
+		return err
+	}
+	// The program inside is packed, so it takes about what the package does.
+	need := pkg.Size() + flashHeadroom
+	have, err := free(filepath.Dir(program), need)
+	if err != nil {
+		return nil // no way to tell
+	}
+	if old, err := os.Stat(program); err == nil && !inUse(old) {
+		have += old.Size()
+	}
+	if have < need {
+		return fmt.Errorf("на %s не хватит места: нужно %.1f МБ, найдётся %.1f — установленная версия не тронута",
+			filepath.Dir(program), float64(need)/(1<<20), float64(have)/(1<<20))
+	}
+	return nil
+}
+
+// inUse reports whether something runs from the program and is going to: this very
+// process, or `keenetic-xray menu` in somebody's SSH window. Its space is taken for
+// as long as that lives, removed or not. The daemon does not count: the package
+// stops it.
+func inUse(program os.FileInfo) bool {
+	exes, _ := filepath.Glob("/proc/[0-9]*/exe")
+	for _, exe := range exes {
+		if fi, err := os.Stat(exe); err != nil || !os.SameFile(fi, program) {
+			continue
+		}
+		cmdline, _ := os.ReadFile(filepath.Join(filepath.Dir(exe), "cmdline"))
+		if !strings.Contains(string(cmdline), "\x00daemon\x00") {
+			return true
+		}
+	}
+	return false
+}
+
+// saved is the installed package as it was before opkg, all of it: an opkg that
+// fails half-way has removed every file, the init script too, and may have emptied
+// its own list of what is installed.
+type saved struct {
+	program, status savedFile
+	others          []savedFile
+}
+
+type savedFile struct {
+	path string
+	mode os.FileMode
+	data []byte // nil if it could not be read
+}
+
+func save(program, opkgDir string) saved {
+	s := saved{program: saveFile(program), status: saveFile(filepath.Join(opkgDir, "status"))}
+	paths, _ := filepath.Glob(filepath.Join(opkgDir, "info", "keenetic-xray.*"))
+	list, _ := os.ReadFile(filepath.Join(opkgDir, "info", "keenetic-xray.list"))
+	for _, line := range strings.Split(string(list), "\n") {
+		if p, _, _ := strings.Cut(line, "\t"); p != "" && p != program {
+			paths = append(paths, p)
+		}
+	}
+	for _, p := range paths {
+		s.others = append(s.others, saveFile(p))
+	}
+	return s
+}
+
+func saveFile(path string) savedFile {
+	f := savedFile{path: path}
+	if fi, err := os.Stat(path); err == nil && fi.Mode().IsRegular() {
+		f.mode = fi.Mode().Perm()
+		f.data, _ = os.ReadFile(path)
+	}
+	return f
+}
+
+// intact reports whether a package is there, this one or the other: nothing is
+// missing, and the program runs.
+func (s saved) intact() bool {
+	for _, f := range s.others {
+		if _, err := os.Stat(f.path); f.data != nil && err != nil {
+			return false
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, s.program.path, "version").Run() == nil
+}
+
+// putBack undoes a failed opkg. With the package intact opkg had not begun, or was
+// through with the files: then only its list can be in need of it.
+func (s saved) putBack(logf func(string, ...any)) {
+	intact := s.intact()
+	var lost []savedFile
+	if fi, err := os.Stat(s.status.path); !intact || err != nil || fi.Size() == 0 {
+		lost = append(lost, s.status)
+	}
+	if !intact {
+		if s.program.data != nil {
+			os.Remove(s.program.path) // what is there of it takes the space of the whole one
+		}
+		lost = append(append(lost, s.others...), s.program)
+	}
+	whole := true
+	for _, f := range lost {
+		if err := f.putBack(); err != nil {
+			whole = false
+			logf("откат: вернуть %s на место не вышло: %v", f.path, err)
+		}
+	}
+	if !intact && whole {
+		logf("откат: вернул на место версию, которая стояла")
+	}
+}
+
+func (f savedFile) putBack() error {
+	if f.data == nil {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(f.path), 0o755); err != nil {
+		return err
+	}
+	tmp := f.path + ".tmp"
+	defer os.Remove(tmp) // a no-op once renamed
+	if err := os.WriteFile(tmp, f.data, f.mode); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, f.mode); err != nil { // whatever the umask
+		return err
+	}
+	return os.Rename(tmp, f.path)
 }
 
 // ChecksumsURL is the release's checksums.txt, which release.yml extends
@@ -297,31 +467,4 @@ func tailLines(path string, n int) string {
 		lines = lines[len(lines)-n:]
 	}
 	return strings.Join(lines, "\n")
-}
-
-// curlOrWget mirrors install.sh's fetch(): curl first (some routers'
-// busybox wget can't do HTTPS), wget as the fallback. Bounded either way
-// -- a stalled download must not hold a rollback, and the router
-// waiting on it, open-ended. A curl that fails gets install.sh's two
-// more tries: IPv4 with a small TLS ClientHello, then the router's own
-// tunnel when one is up (see internal/netfetch).
-func curlOrWget(ctx context.Context, url, dest string) error {
-	if _, err := exec.LookPath("curl"); err != nil {
-		return exec.CommandContext(ctx, "wget", "-q", "-T", "180", url, "-O", dest).Run()
-	}
-	tries := [][]string{nil, {"-4", "--curves", "X25519"}}
-	if netfetch.TunnelSOCKS != nil {
-		if addr := netfetch.TunnelSOCKS(); addr != "" {
-			tries = append(tries, []string{"--proxy", "socks5h://" + addr})
-		}
-	}
-	var err error
-	for _, extra := range tries {
-		args := append([]string{"-fsSL", "--connect-timeout", "15", "--max-time", "180"}, extra...)
-		args = append(args, url, "-o", dest)
-		if err = exec.CommandContext(ctx, "curl", args...).Run(); err == nil || ctx.Err() != nil {
-			return err
-		}
-	}
-	return err
 }

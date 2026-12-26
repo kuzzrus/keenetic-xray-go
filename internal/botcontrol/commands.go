@@ -1571,7 +1571,11 @@ func (h *RouterHandler) selfUpdate() (string, error) {
 		// backslash-heavy t.TempDir() paths in tests to work at all.
 		rmLock = "; rm -f '" + h.SelfUpdateLock + "'"
 	}
-	fetch, fetchEnv := selfUpdateFetch(url, tmpScript, h.Config.Failover.SOCKSPort)
+	self := ""
+	if _, err := exec.LookPath("curl"); err != nil {
+		self, _ = selfExe()
+	}
+	fetch, fetchEnv := selfUpdateFetch(url, tmpScript, h.Config.Failover.SOCKSPort, self)
 	cmd := "sleep 2; " + fetch + " && " + fetchEnv + "sh " + tmpScript + "; rc=$?; rm -f " + tmpScript + rmLock + "; exit $rc"
 	// See selfUpdateOverallTimeout's own doc comment for why this needs
 	// its own fresh, independent deadline rather than reusing whatever
@@ -1642,7 +1646,13 @@ func (h *RouterHandler) selfUpdate() (string, error) {
 // own tunnel. The same ladder as install.sh's own fetch() and
 // internal/netfetch. env hands install.sh that tunnel for its own
 // downloads (KEENETIC_XRAY_FETCH_PROXY), prefixed to its `sh`.
-func selfUpdateFetch(url, dest string, socksPort int) (fetch, env string) {
+//
+// self, when set, is this program, and downloads it all by itself: on a router
+// whose owner has removed curl to save 3 MB of flash. install.sh does the same.
+func selfUpdateFetch(url, dest string, socksPort int, self string) (fetch, env string) {
+	if self != "" {
+		return "'" + self + "' internal fetch " + url + " -o " + dest, ""
+	}
 	try := func(extra string) string {
 		return "curl -fsSL --connect-timeout 10 --max-time 60 " + extra + url + " -o " + dest
 	}

@@ -2007,7 +2007,7 @@ func TestRouterHandler_Diag(t *testing.T) {
 // tunnel -- and hands install.sh that tunnel for its own fetches. With no
 // SOCKS port, the tunnel step and the env are left out.
 func TestSelfUpdateFetch_Ladder(t *testing.T) {
-	fetch, env := selfUpdateFetch("https://example.invalid/install.sh", "/tmp/x.sh", 1080)
+	fetch, env := selfUpdateFetch("https://example.invalid/install.sh", "/tmp/x.sh", 1080, "")
 	for _, want := range []string{
 		"curl -fsSL --connect-timeout 10 --max-time 60 https://example.invalid/install.sh -o /tmp/x.sh",
 		"-4 --curves X25519 https://example.invalid/install.sh",
@@ -2029,9 +2029,61 @@ func TestSelfUpdateFetch_Ladder(t *testing.T) {
 		}
 	}
 
-	fetch, env = selfUpdateFetch("https://example.invalid/install.sh", "/tmp/x.sh", 0)
+	fetch, env = selfUpdateFetch("https://example.invalid/install.sh", "/tmp/x.sh", 0, "")
 	if strings.Contains(fetch, "--proxy") || env != "" || strings.Count(fetch, " || ") != 1 {
 		t.Errorf("without a SOCKS port: fetch %q, env %q", fetch, env)
+	}
+}
+
+// A router without curl (its owner may remove it, for 3 MB of flash) still has to
+// be able to update: the program downloads install.sh itself.
+func TestRouterHandler_SelfUpdate_WithoutCurl(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("no sh here")
+	}
+	dir := t.TempDir()
+	// the stand-in for this program: "downloads" an install.sh, and says what it was asked
+	self := filepath.Join(dir, "keenetic-xray")
+	fake := "#!/bin/sh\necho \"asked: $1 $2 $3\"\necho 'echo installed' > \"$5\"\n"
+	if err := os.WriteFile(self, []byte(fake), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// nothing but what the chain itself needs is on PATH
+	bin := filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"sh", "sleep", "rm"} {
+		p, err := exec.LookPath(tool)
+		if err != nil || os.Symlink(p, filepath.Join(bin, tool)) != nil {
+			t.Skip("cannot build a PATH without curl here:", tool, err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	origExe := selfExe
+	selfExe = func() (string, error) { return self, nil }
+	t.Cleanup(func() { selfExe = origExe })
+
+	logged := make(chan string, 1)
+	h := &RouterHandler{
+		Config:        config.Default(),
+		InstallURL:    "https://example.invalid/install.sh",
+		SelfUpdateLog: filepath.Join(dir, "self-update.log"),
+		Logf:          func(f string, a ...any) { logged <- fmt.Sprintf(f, a...) },
+	}
+	if _, err := h.selfUpdate(); err != nil {
+		t.Fatal(err, sh)
+	}
+	select {
+	case got := <-logged:
+		for _, want := range []string{"install.sh finished", "asked: internal fetch https://example.invalid/install.sh", "installed"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("the update did not get to %q:\n%s", want, got)
+			}
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("the update never ended")
 	}
 }
 

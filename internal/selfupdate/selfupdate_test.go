@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -237,5 +238,80 @@ func TestChecksumsURL(t *testing.T) {
 		if got := ChecksumsURL(v); got != want {
 			t.Errorf("ChecksumsURL(%q) = %q, want %q", v, got, want)
 		}
+	}
+}
+
+// opkg removes the old package before it unpacks the new one: with too little flash
+// for that a rollback leaves a router without a program (2026-12-26, ~22 MB of
+// flash). Better none at all.
+func TestRollback_RefusedWhereItDoesNotFit(t *testing.T) {
+	const pkg, old = 3 << 20, 3 << 20
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name    string
+		free    int64
+		err     error
+		running bool // the program that is being replaced is the one that does it
+		wantErr bool
+	}{
+		{"in the place of the old one", 600 << 10, nil, false, false},
+		{"not even there", 400 << 10, nil, false, true},
+		{"the running program keeps its place", 600 << 10, nil, true, true},
+		{"room for both", 4 << 20, nil, true, false},
+		{"no telling", 0, errors.New("no statfs here"), false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			marker, program := filepath.Join(dir, "self-update.json"), filepath.Join(dir, "keenetic-xray")
+			if tc.running {
+				if runtime.GOOS != "linux" {
+					t.Skip("needs /proc")
+				}
+				program = self
+			} else if err := os.WriteFile(program, make([]byte, old), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			writeMarkerT(t, marker, Marker{PrevVersion: "0.32.128", IPKURL: "https://host/x.ipk", StartedAt: time.Now()})
+			installed := false
+			ipk := filepath.Join(dir, "rb.ipk")
+			err := Rollback(context.Background(), marker, RollbackOptions{
+				DownloadPath: ipk, Program: program, OpkgDir: filepath.Join(dir, "opkg"),
+				Fetch:       func(_ context.Context, _, dest string) error { return os.WriteFile(dest, make([]byte, pkg), 0o644) },
+				OpkgInstall: func(context.Context, string) error { installed = true; return nil },
+				free:        func(string, int64) (int64, error) { return tc.free, tc.err },
+			})
+			if (err != nil) != tc.wantErr || installed == tc.wantErr {
+				t.Errorf("err = %v, opkg ran = %v; want refused = %v", err, installed, tc.wantErr)
+			}
+			if _, serr := os.Stat(ipk); !os.IsNotExist(serr) {
+				t.Error("the downloaded package was left behind")
+			}
+		})
+	}
+}
+
+// A download that took most of the caller's time must not have opkg killed half-way.
+func TestRollback_OpkgHasItsOwnTime(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "self-update.json")
+	writeMarkerT(t, marker, Marker{PrevVersion: "0.32.128", IPKURL: "https://host/x.ipk", StartedAt: time.Now()})
+	ctx, cancel := context.WithCancel(context.Background())
+	var left time.Duration
+	err := Rollback(ctx, marker, RollbackOptions{
+		DownloadPath: filepath.Join(dir, "rb.ipk"), Program: filepath.Join(dir, "none"), OpkgDir: filepath.Join(dir, "opkg"),
+		Fetch: func(_ context.Context, _, dest string) error { return writeRaw(dest, "ipk") },
+		OpkgInstall: func(ictx context.Context, _ string) error {
+			cancel()
+			until, _ := ictx.Deadline()
+			left = time.Until(until)
+			return ictx.Err()
+		},
+	})
+	if err != nil || left < 5*time.Minute {
+		t.Errorf("err = %v, %s left for opkg; want it to outlive the caller's deadline", err, left)
 	}
 }

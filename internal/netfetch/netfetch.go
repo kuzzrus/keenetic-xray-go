@@ -121,6 +121,23 @@ func socksTransport(addr string) http.RoundTripper {
 	return t
 }
 
+// way is one step of the chain.
+type way struct {
+	name string
+	rt   http.RoundTripper
+}
+
+// ways lists the chain's steps, the direct one first.
+func ways() []way {
+	ws := []way{{"напрямую", direct}, {"IPv4 + X25519", smallHello}}
+	if TunnelSOCKS != nil {
+		if addr := TunnelSOCKS(); addr != "" {
+			ws = append(ws, way{"через туннель " + addr, viaSOCKS(addr)})
+		}
+	}
+	return ws
+}
+
 type chain struct{}
 
 func (chain) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -129,17 +146,7 @@ func (chain) RoundTrip(req *http.Request) (*http.Response, error) {
 		return resp, err // got through, or the caller gave up: nothing to fall back to
 	}
 	errs := []error{fmt.Errorf("напрямую: %w", err)}
-	type step struct {
-		name string
-		rt   http.RoundTripper
-	}
-	steps := []step{{"IPv4 + X25519", smallHello}}
-	if TunnelSOCKS != nil {
-		if addr := TunnelSOCKS(); addr != "" {
-			steps = append(steps, step{"через туннель " + addr, viaSOCKS(addr)})
-		}
-	}
-	for _, s := range steps {
+	for _, s := range ways()[1:] {
 		again, rerr := replay(req)
 		if rerr != nil {
 			errs = append(errs, rerr)

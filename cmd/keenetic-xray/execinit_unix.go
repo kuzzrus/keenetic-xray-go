@@ -23,3 +23,9 @@ import (
 func execInitStart(caller string) error {
 	return syscall.Exec(initScript, []string{initScript, "start", caller}, os.Environ())
 }
+
+// execProgram goes on as the program at path, and returns only if that fails. A
+// variable for the test.
+var execProgram = func(path string, args ...string) error {
+	return syscall.Exec(path, append([]string{path}, args...), os.Environ())
+}

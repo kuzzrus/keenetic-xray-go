@@ -338,7 +338,7 @@ func TestWatchdogScript_ShellRollbackWhenTheBinaryCannotRun(t *testing.T) {
 
 	tick()
 	log, _ := os.ReadFile(logFile)
-	for _, want := range []string{"rolling back to " + srv.URL, "opkg install --force-downgrade --force-reinstall", "rollback installed"} {
+	for _, want := range []string{"rolling back to " + srv.URL, "opkg install --force-downgrade --force-reinstall /tmp/keenetic-xray-rollback.", "rollback installed"} {
 		if !strings.Contains(string(log), want) {
 			t.Errorf("log lacks %q:\n%s", want, log)
 		}
@@ -349,7 +349,9 @@ func TestWatchdogScript_ShellRollbackWhenTheBinaryCannotRun(t *testing.T) {
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Error("the marker survived: a still-broken build would be reinstalled on every tick")
 	}
-	if _, err := os.Stat(filepath.Join(e.logDir, "rollback.ipk")); !os.IsNotExist(err) {
-		t.Error("the downloaded .ipk was left behind")
+	_, ipk, _ := strings.Cut(string(log), "--force-reinstall ")
+	ipk, _, _ = strings.Cut(ipk, "\n")
+	if _, err := os.Stat(ipk); !os.IsNotExist(err) {
+		t.Errorf("the downloaded %s was left behind", ipk)
 	}
 }

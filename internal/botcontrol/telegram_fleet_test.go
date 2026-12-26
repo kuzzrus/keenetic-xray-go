@@ -255,6 +255,41 @@ func TestUpdateAll_EveryRouterIsDone(t *testing.T) {
 	}
 }
 
+// A failure that passes is no reason for a second table, and not for losing the
+// last one either, even if that comes at the end of the time for the whole run.
+func TestUpdateAll_EditFailsForAWhile(t *testing.T) {
+	for name, started := range map[string]time.Time{
+		"while it runs": time.Now(),
+		"at the end":    time.Now().Add(-selfUpdateMsgMaxAge - time.Second),
+	} {
+		t.Run(name, func(t *testing.T) {
+			b, fake := fleetBot(t)
+			b.initClient()
+			fake.busy = 3
+			row := &fleetRow{id: "home", name: "Дом"}
+			row.cmd, _ = b.Store.EnqueueOnce("home", ActionSelfUpdate)
+			if _, err := b.Store.Dequeue("home"); err != nil {
+				t.Fatal(err)
+			}
+			b.fleet = &fleetUpdate{started: started, rows: []*fleetRow{row}, views: []*fleetView{{chatID: 1, msgID: 7}}}
+			done := make(chan struct{})
+			f := b.fleet
+			go func() { b.followFleet(t.Context(), f); close(done) }()
+			want := "Дом — ⌛ ответа нет"
+			if name == "while it runs" {
+				fake.waitForText(t, 1, 7, "Дом — 🔄 обновляется")
+				b.NotifyEvent("home", Event{Kind: "self_update", Text: "✅ готово"})
+				want = "Дом — ✅ готово"
+			}
+			got := fake.waitForText(t, 1, 7, want)
+			<-done
+			if len(got.Buttons) == 0 || len(fake.sentTo(1)) != 0 {
+				t.Errorf("buttons %q, new messages %+v; want the last table in the same message", got.Buttons, fake.sentTo(1))
+			}
+		})
+	}
+}
+
 func TestFleetLine(t *testing.T) {
 	for name, tc := range map[string]struct {
 		fetched bool

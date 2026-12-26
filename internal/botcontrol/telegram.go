@@ -711,8 +711,16 @@ func htmlPre(s string) string {
 // place. Returns false if the edit failed (e.g. the message is too old);
 // "message is not modified" counts as success.
 func (b *TelegramBot) editMessageText(ctx context.Context, chatID int64, messageID int, text string, kb inlineKeyboard) bool {
+	ok, _ := b.tryEditMessageText(ctx, chatID, messageID, text, kb)
+	return ok
+}
+
+// tryEditMessageText is editMessageText that also tells a message that cannot be
+// edited (refused: deleted, for one) from a failure that may pass (a timeout, a
+// rate limit).
+func (b *TelegramBot) tryEditMessageText(ctx context.Context, chatID int64, messageID int, text string, kb inlineKeyboard) (ok, refused bool) {
 	if messageID == 0 {
-		return false
+		return false, true
 	}
 	text = truncateForTelegram(text)
 	payload := map[string]any{"chat_id": chatID, "message_id": messageID, "text": text}
@@ -722,12 +730,16 @@ func (b *TelegramBot) editMessageText(ctx context.Context, chatID int64, message
 	data, err := b.apiPost(ctx, "editMessageText", payload)
 	if err != nil {
 		if bytes.Contains(data, []byte("message is not modified")) {
-			return true
+			return true, false
 		}
 		b.logger().Printf("telegram: editMessageText: %s", b.scrubToken(err))
-		return false
+		var answer struct {
+			Code int `json:"error_code"`
+		}
+		_ = json.Unmarshal(data, &answer)
+		return false, answer.Code == http.StatusBadRequest
 	}
-	return true
+	return true, false
 }
 
 // answerCallback acknowledges a callback query so Telegram stops showing

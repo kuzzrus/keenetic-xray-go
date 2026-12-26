@@ -237,10 +237,11 @@ func (b *TelegramBot) followFleet(ctx context.Context, f *fleetUpdate) {
 		every = defaultFleetPoll
 	}
 	var (
-		text  string
-		over  bool
-		views []*fleetView
-		kb    inlineKeyboard
+		text   string
+		over   bool
+		overAt time.Time
+		views  []*fleetView
+		kb     inlineKeyboard
 	)
 	for {
 		if !over {
@@ -248,6 +249,7 @@ func (b *TelegramBot) followFleet(ctx context.Context, f *fleetUpdate) {
 			if text, over = b.fleetTable(f); over {
 				b.fleet = nil // what a router says from now on is a message of its own again
 				kb = afterUpdateAllKB()
+				overAt = time.Now()
 			}
 			views = slices.Clone(f.views)
 			b.fleetMu.Unlock()
@@ -256,7 +258,7 @@ func (b *TelegramBot) followFleet(ctx context.Context, f *fleetUpdate) {
 		for _, v := range views {
 			shown = b.showFleetTable(ctx, v, text, kb) && shown
 		}
-		if over && (shown || time.Since(f.started) > selfUpdateMsgMaxAge) {
+		if over && (shown || time.Since(overAt) > selfUpdateMsgMaxAge) {
 			return
 		}
 		select {
@@ -268,12 +270,17 @@ func (b *TelegramBot) followFleet(ctx context.Context, f *fleetUpdate) {
 }
 
 // showFleetTable puts the table into the message, or into a new one if that is
-// gone, and reports whether it is there now.
+// gone, and reports whether it is there now. Any other failure is for the next
+// try: a new message would leave the old one behind with a table that has stopped.
 func (b *TelegramBot) showFleetTable(ctx context.Context, v *fleetView, text string, kb inlineKeyboard) bool {
 	if v.shown == text {
 		return true
 	}
-	if !b.editMessageText(ctx, v.chatID, v.msgID, text, kb) {
+	ok, refused := b.tryEditMessageText(ctx, v.chatID, v.msgID, text, kb)
+	if !ok {
+		if !refused {
+			return false
+		}
 		id := b.sendMessageKB(ctx, v.chatID, text, kb)
 		if id == 0 {
 			return false

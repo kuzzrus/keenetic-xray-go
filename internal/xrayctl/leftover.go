@@ -109,12 +109,18 @@ func findLeftovers(kinds []Leftover) []leftProcess {
 
 // hasDaemon reports whether the parent of a process is a daemon that is running:
 // this one, or another that sees to its own. An orphan has been given to init.
+// Only the start of the name counts: the files of a release are called
+// keenetic-xray-linux-<arch>, and one can be run as it is.
 func hasDaemon(st procStat) bool {
 	if st.parent == os.Getpid() {
 		return true
 	}
 	parent, ok := readStat(st.parent)
-	return ok && parent.name == "keenetic-xray"
+	if !ok || !strings.HasPrefix(parent.name, "keenetic-xray") {
+		return false
+	}
+	cmdline, _ := os.ReadFile("/proc/" + strconv.Itoa(st.parent) + "/cmdline")
+	return strings.Contains(string(cmdline), "\x00daemon\x00")
 }
 
 func (p leftProcess) running() bool {

@@ -101,21 +101,25 @@ func TestStopLeftovers(t *testing.T) {
 	defer sup.Stop()
 	others["our own child"] = started(t, pidFile)
 
-	// And what another daemon does. The kernel names a process after the file it
-	// was started by, here a symlink.
-	name := filepath.Join(dir, "keenetic-xray")
-	if err := os.Symlink(naive, name); err != nil {
-		t.Fatal(err)
+	// And what other daemons do. The kernel names a process after the file it was
+	// started by, here a symlink.
+	run := func(name string) (*exec.Cmd, int) {
+		t.Helper()
+		if err := os.Symlink(naive, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+		pidFile := filepath.Join(dir, name+".pid")
+		daemon := exec.Command(filepath.Join(dir, name), "daemon", xray, production)
+		daemon.Env = append(append(os.Environ(), helperEnv("daemon")...), "XRAYCTL_TEST_PIDFILE="+pidFile)
+		if err := daemon.Start(); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = daemon.Process.Kill(); _ = daemon.Wait() })
+		return daemon, started(t, pidFile)
 	}
-	pidFile = filepath.Join(dir, "grandchild.pid")
-	daemon := exec.Command(name, xray, production)
-	daemon.Env = append(append(os.Environ(), helperEnv("daemon")...), "XRAYCTL_TEST_PIDFILE="+pidFile)
-	if err := daemon.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = daemon.Process.Kill(); _ = daemon.Wait() }()
-	supervised := started(t, pidFile)
+	daemon, supervised := run("keenetic-xray")
 	others["the child of a daemon that is running"] = supervised
+	_, others["the child of a daemon run from the file of a release"] = run("keenetic-xray-linux-arm64")
 
 	var log strings.Builder
 	logf := func(format string, a ...any) { fmt.Fprintf(&log, format+"\n", a...) }

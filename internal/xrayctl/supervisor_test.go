@@ -35,8 +35,8 @@ func runTestHelperProcess() {
 			os.Exit(3)
 		}
 		time.Sleep(time.Hour)
-	case "daemon": // supervises an xray: <binary> <config>
-		sup := &Supervisor{BinaryPath: os.Args[1], ConfigPath: os.Args[2], Env: helperEnv("wait")}
+	case "daemon": // supervises an xray: daemon <binary> <config>
+		sup := &Supervisor{BinaryPath: os.Args[2], ConfigPath: os.Args[3], Env: helperEnv("wait")}
 		if err := sup.Start(); err != nil {
 			os.Exit(3)
 		}

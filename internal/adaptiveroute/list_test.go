@@ -201,6 +201,7 @@ func TestLabelsCoverEveryReasonTheClassifierEmits(t *testing.T) {
 	for _, r := range []string{
 		"silent-syn", "closed-no-reply", "quic-no-reply", "tcp-stall", "late-stall",
 		"judged-good", "judged-failed", "ok-failed", "ok-refresh", "block-widen", "excluded",
+		"frozen", "works-directly",
 		ReasonRestored, ReasonL7SNI,
 	} {
 		if got := ReasonLabel(r); got == r || got == "" {
@@ -240,6 +241,10 @@ func TestCountsSummaryRU(t *testing.T) {
 	c[EventBlock], c[EventExcluded] = 1, 2
 	if got := c.SummaryRU(); !strings.HasSuffix(got, "· подсетей 1 · исключено 2") {
 		t.Errorf("SummaryRU with blocks and exclusions = %q", got)
+	}
+	c[EventCheck], c[EventFrozen], c[EventCleared], c[EventUnclear] = 20, 3, 1, 5
+	if got := c.SummaryRU(); !strings.HasSuffix(got, "· исключено 2 · проверено напрямую 20 (замирают 3, вернул напрямую 1)") {
+		t.Errorf("SummaryRU with direct checks = %q", got)
 	}
 	if (Counts{}).Quiet() != true || c.Quiet() {
 		t.Error("Quiet misreports")

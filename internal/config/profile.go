@@ -736,6 +736,14 @@ type AdaptiveRouteConfig struct {
 	// the russia-ip-exclusion-plan memory for the incident this closes.
 	DisableRussianExclusion bool `json:"disable_russian_ip_exclusion,omitempty"`
 
+	// DisableDirectCheck keeps the router from trying the direct path itself
+	// (internal/directpath): when an address looks blocked or a connection may
+	// have been frozen, and now and then for the addresses in the tunnel. false
+	// (the zero value) has it on. Without it the classifier knows only what the
+	// clients' own connections show, which is nothing at all about a freeze.
+	// Live within one tick, like OKTTLHours.
+	DisableDirectCheck bool `json:"disable_direct_check,omitempty"`
+
 	// BlockThreshold overrides internal/classifier.Config.BlockThreshold:
 	// how many individually-confirmed addresses inside the same network
 	// (BlockCIDRBits, a /24) must accumulate before ClrBlockPromote
@@ -811,6 +819,14 @@ const DefaultBlockThreshold = 4
 // plain constant rather than importing internal/classifier here, same
 // reasoning as DefaultOKTTLHours/DefaultBlockThreshold.
 const DefaultKnownRangeMinPrefixBits = 18
+
+// DirectCheckRU says whether the direct checks are on, and what that means.
+func (a AdaptiveRouteConfig) DirectCheckRU() string {
+	if a.DisableDirectCheck {
+		return "проверка прямого пути: выкл — роутер судит только по соединениям клиентов"
+	}
+	return "проверка прямого пути: вкл — роутер сам пробует открыть подозрительные адреса мимо туннеля"
+}
 
 func (a AdaptiveRouteConfig) EffectivePort() int {
 	if a.Port > 0 {

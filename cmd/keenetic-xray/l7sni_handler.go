@@ -163,6 +163,7 @@ type l7sniHandler struct {
 	qreasm    *l7sni.QUICReassembler
 	sharedIPs *l7sniSharedIPTracker
 	stats     *l7sniStats
+	names     *hostNames // for the direct checks of adaptive routing
 
 	// redirect puts ip into the adaptive-routing ipset for ttl; dropFlow
 	// tears down the triggering connection's conntrack entry so it
@@ -179,6 +180,7 @@ func newL7SNIHandler(stats *l7sniStats) *l7sniHandler {
 		qreasm:    l7sni.NewQUICReassembler(l7sniReassembleMaxAge, l7sniQUICMaxFlights),
 		sharedIPs: newL7SNISharedIPTracker(),
 		stats:     stats,
+		names:     clientNames,
 		redirect: func(ctx context.Context, ip string, ttl time.Duration) error {
 			return adaptiveroute.AddIP(ctx, adaptiveRouteIPSet, ip, ttl)
 		},
@@ -269,6 +271,7 @@ func (h *l7sniHandler) handleTCP(ctx context.Context, src, dst [4]byte, sport, d
 	default:
 		return
 	}
+	h.names.saw(src, dst, sport, host, h.now())
 
 	if !snap.hasNames() {
 		// Nothing to match against: the sighting is counted, and that is all
@@ -336,6 +339,7 @@ func (h *l7sniHandler) handleQUIC(ctx context.Context, src, dst [4]byte, sport, 
 	}
 	h.stats.inc(statQUICName)
 	h.stats.seenName("quic", info.Host, info.ECH)
+	h.names.saw(src, dst, sport, info.Host, now)
 
 	previousHost, shared := h.sharedIPs.note(dst, info.Host, now)
 	if !snap.matchesName(info.Host) {

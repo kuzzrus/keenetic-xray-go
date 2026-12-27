@@ -446,8 +446,11 @@ func TestAdaptiveScreen_OffersTheNewLists(t *testing.T) {
 	if !cb["adxO:home"] || !cb["adxX:home"] {
 		t.Errorf("adaptive screen keyboard = %v, want the two list entry points", cb)
 	}
+	if !cb["adchk:home:on"] || !cb["adchk:home:off"] {
+		t.Errorf("adaptive screen keyboard = %v, want the switch for the direct checks", cb)
+	}
 	text := adaptiveRouteScreenText("home")
-	for _, want := range []string{"Что перенаправлено", "Исключения", "transport adaptive list"} {
+	for _, want := range []string{"Что перенаправлено", "Исключения", "transport adaptive list", "transport adaptive check"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("adaptive screen text lacks %q", want)
 		}

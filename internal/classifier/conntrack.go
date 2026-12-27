@@ -35,6 +35,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 // Flow mirrors upstream's ct_flow (src/conntrack.h) -- one parsed line
@@ -45,6 +46,7 @@ type Flow struct {
 	Src, Dst       string
 	SPort, DPort   uint
 	RSPort, RDPort uint   // reply-direction ports
+	RDst           string // where the replies go: this router's own address on the way out, once it has masqueraded the connection
 	TCPState       string // tcp only: SYN_SENT/ESTABLISHED/CLOSE/...
 	OP, OB         uint64 // original-direction packets/bytes
 	RP, RB         uint64 // reply-direction packets/bytes
@@ -58,9 +60,9 @@ const DefaultConntrackPath = "/proc/net/nf_conntrack"
 
 // ParseConntrackLine parses one /proc/net/nf_conntrack line, mirroring
 // upstream's conntrack_parse_line (src/conntrack.c) field for field:
-//   - only the *first* src=/dst= pair is kept (the original-direction
-//     tuple) -- a NAT'd/bidirectional entry repeats both with the reply
-//     tuple, of which this only needs the ports;
+//   - the first src=/dst= pair is the original direction's. A NAT'd/
+//     bidirectional entry repeats both with the reply tuple, of which this
+//     needs only the ports and, unlike upstream, the dst;
 //   - sport=/dport=/packets=/bytes= alternate original then reply on
 //     their second occurrence;
 //   - the TCP state is read positionally, the 6th whitespace-separated
@@ -94,6 +96,8 @@ func ParseConntrackLine(line string) (Flow, bool) {
 		case strings.HasPrefix(tok, "dst="):
 			if !seenDst {
 				f.Dst, seenDst = tok[4:], true
+			} else {
+				f.RDst = tok[4:]
 			}
 		case strings.HasPrefix(tok, "sport="):
 			v, _ := strconv.ParseUint(tok[6:], 10, 32)
@@ -168,12 +172,19 @@ func ScanConntrack(path string) ([]Flow, error) {
 	// bufio.Scanner's default 64KiB max line length is already far more
 	// generous than upstream's own fixed 4KiB fgets() buffer -- no real
 	// nf_conntrack line comes anywhere close to either.
-	var flows []Flow
+	last := lastScan.Load()
+	flows := make([]Flow, 0, last+last/8)
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		if flow, ok := ParseConntrackLine(sc.Text()); ok {
 			flows = append(flows, flow)
 		}
 	}
+	lastScan.Store(int64(len(flows)))
 	return flows, sc.Err()
 }
+
+// lastScan is how many flows the latest scan has found. The next one will find
+// about as many: growing the list step by step instead makes twice the garbage,
+// and that twice a second.
+var lastScan atomic.Int64

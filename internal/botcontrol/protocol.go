@@ -115,6 +115,9 @@ const (
 	// widening happens at all, this one is how far it's allowed to go.
 	// Applies live within one classify tick, no restart.
 	ActionAdaptiveRouteSetKnownRangeWidth = "adrt_kwid"
+	// ActionAdaptiveRouteSetCheck: args[0] = "on" or "off" -- whether the
+	// router tries the direct path itself. Live within one classify tick.
+	ActionAdaptiveRouteSetCheck = "adrt_check"
 	// ActionAdaptiveRouteList: no args -> what is in the redirect set right
 	// now and why, as "#" header lines (counts, counters) plus one
 	// tab-separated line per entry. Machine-readable, for the bot's

@@ -171,13 +171,13 @@ var adaptiveRouteFailedOpen atomic.Bool
 const adaptiveRouteOpTimeout = 5 * time.Second
 
 // transportAdaptive is `keenetic-xray transport adaptive {show|on|off|flush|
-// list|excluded|exclude|include}` -- Susanin Phase 2's native per-IP
+// list|excluded|exclude|include|check}` -- Susanin Phase 2's native per-IP
 // adaptive routing (see docs/HANDOFF-susanin.md): a conntrack classifier
 // (internal/classifier) feeding an iptables REDIRECT rule
 // (internal/adaptiveroute) into xray's dokodemo-door inbound, riding
 // whatever vless/naive profile is already the live egress. list shows what
 // is redirected and why; exclude/include/excluded manage the operator's
-// never-route list (adaptiveroute.Exclusions).
+// never-route list (adaptiveroute.Exclusions); check switches the direct checks.
 func transportAdaptive(cfg *config.Config, args []string) error {
 	action := "show"
 	if len(args) > 0 {
@@ -201,8 +201,10 @@ func transportAdaptive(cfg *config.Config, args []string) error {
 		return adaptiveRouteExclude(args[1:])
 	case "include":
 		return adaptiveRouteInclude(args[1:])
+	case "check":
+		return adaptiveRouteCheck(cfg, args[1:])
 	default:
-		return fmt.Errorf("usage: keenetic-xray transport adaptive {show|on|off|flush|list|excluded|exclude <ip|cidr>...|include <ip|cidr>...}")
+		return fmt.Errorf("usage: keenetic-xray transport adaptive {show|on|off|flush|list|excluded|exclude <ip|cidr>...|include <ip|cidr>...|check <on|off>}")
 	}
 }
 
@@ -457,6 +459,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 	prevExcluded := 0
 	snapshotPath := adaptiveRouteSnapshotPath()
 	seedAdaptiveNotes(state, time.Now())
+	checks := newDirectChecks(clientNames)
 
 	t := time.NewTicker(classifyInterval)
 	defer t.Stop()
@@ -482,6 +485,16 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 			if line, ok := adaptiveSummaryLine(time.Now()); ok {
 				logf("%s", line)
 			}
+			continue
+		case r := <-checks.results:
+			if cfg, err := cfgWatch.Get(); err != nil || !cfg.AdaptiveRoute.Enabled || failedOpen {
+				continue // switched off, or failed open, while it was under way
+			}
+			now := time.Now()
+			if line := noteDirectCheck(r, now); line != "" {
+				logf("%s", line)
+			}
+			applyAdaptiveRouteActions(ctx, classifier.ClrChecked(clsCfg, state, r, now), logf)
 			continue
 		case <-t.C:
 		}
@@ -542,6 +555,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 		clsCfg.ExcludedRangeLookup = exclusionLookupFor(cfg)
 		clsCfg.ExcludedRangeOverlap = exclusionOverlapFor(cfg)
 		warnIfExclusionInert(clsCfg, &inertWarnedAt, logf)
+		checks.settings(cfg, clsCfg)
 
 		now := time.Now()
 
@@ -575,6 +589,9 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 		recordLapsed(state, state.Expire(now), now, logf)
 
 		applyAdaptiveRouteActions(ctx, actions, logf)
+		for _, a := range classifier.ClrCheck(clsCfg, state, flows, now) {
+			checks.start(ctx, a)
+		}
 		_, _ = adaptiveroute.SnapshotIfDirty(snapshotPath, now, adaptiveSnapshotInterval)
 	}
 }

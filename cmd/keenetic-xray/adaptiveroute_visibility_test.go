@@ -105,6 +105,49 @@ func TestNoteAdaptiveAction_ConfirmationKeepsWhatTrippedIt(t *testing.T) {
 	}
 }
 
+// An address found to freeze connections: what the log, the counters and the
+// list say about it, from the check to the confirmation.
+func TestNoteAdaptiveAction_WhatTheChecksFound(t *testing.T) {
+	now := time.Now()
+	base := hourCounts(now)
+	const ip, frozen = "198.51.100.31", "198.51.100.32"
+	t.Cleanup(func() { adaptiveroute.ForgetNote(ip); adaptiveroute.ForgetNote(frozen) })
+	wantNote := func(ip, tier, reason, host string) {
+		t.Helper()
+		if n, ok := adaptiveroute.LookupNote(ip); !ok || n.Tier != tier || n.Reason != reason || n.Host != host || n.Client != "192.168.1.50" {
+			t.Errorf("note = %+v, %v, want %s, %s, %q and the client kept", n, ok, tier, reason, host)
+		}
+	}
+
+	a := probationAction(frozen, classifier.ReasonFrozen)
+	a.TTL, a.Name = 30*time.Minute, "site.example"
+	if line := noteAdaptiveAction(a, now); line != "adaptive-route: redirecting 198.51.100.32 [probation 30m: frozen, client 192.168.1.50 tcp/443]" {
+		t.Errorf("line = %q", line)
+	}
+	wantNote(frozen, adaptiveroute.TierProbation, "frozen", "site.example")
+
+	noteAdaptiveAction(probationAction(ip, classifier.ReasonTCPStall), now)
+	proven := classifier.Action{Kind: classifier.ActionAddIP, IP: ip, TTL: 30 * time.Minute, Tier: classifier.TierProbation, Reason: classifier.ReasonProven, Name: "site.example"}
+	if line := noteAdaptiveAction(proven, now); line != "adaptive-route: 198.51.100.31 is of no use directly, so it stays [probation 30m]" {
+		t.Errorf("line = %q", line)
+	}
+	wantNote(ip, adaptiveroute.TierProbation, "tcp-stall", "site.example")
+	noteAdaptiveAction(classifier.Action{Kind: classifier.ActionAddIP, IP: ip, TTL: 6 * time.Hour, Tier: classifier.TierConfirmed, Reason: classifier.ReasonJudgedGood}, now)
+	wantNote(ip, adaptiveroute.TierConfirmed, "tcp-stall", "site.example")
+	if line := noteAdaptiveAction(classifier.Action{Kind: classifier.ActionRemoveIP, IP: ip, Reason: classifier.ReasonWorksDirectly}, now); line != "adaptive-route: no longer redirecting 198.51.100.31 [works-directly]" {
+		t.Errorf("line = %q", line)
+	}
+
+	got := hourCounts(now)
+	for ev, want := range map[adaptiveroute.Event]int{
+		adaptiveroute.EventProbation: 2, adaptiveroute.EventConfirmed: 1, adaptiveroute.EventFrozen: 1, adaptiveroute.EventCleared: 1, adaptiveroute.EventFailed: 0,
+	} {
+		if d := got.Of(ev) - base.Of(ev); d != want {
+			t.Errorf("event %d moved by %d, want %d", ev, d, want)
+		}
+	}
+}
+
 func TestNoteAdaptiveAction_RemoveForgetsTheNoteAndNamesTheReason(t *testing.T) {
 	now := time.Now()
 	ip := "198.51.100.40"
@@ -226,12 +269,13 @@ func TestSummaryLineFor(t *testing.T) {
 	var h adaptiveroute.Counts
 	h[adaptiveroute.EventProbation], h[adaptiveroute.EventConfirmed], h[adaptiveroute.EventLapsed] = 5, 2, 3
 	line, ok := summaryLineFor(h)
-	want := "adaptive-route: last hour: 5 probations -> 2 confirmed, 3 lapsed without a verdict, 0 failed; 0 subnets widened, 0 excluded"
+	want := "adaptive-route: last hour: 5 probations -> 2 confirmed, 3 lapsed without a verdict, 0 failed; 0 subnets widened, 0 excluded; 0 checked directly: 0 frozen, 0 taken back, 0 unclear"
 	if !ok || line != want {
 		t.Errorf("summary = %q, %v\nwant      %q", line, ok, want)
 	}
 	h[adaptiveroute.EventFailed], h[adaptiveroute.EventBlock], h[adaptiveroute.EventExcluded] = 1, 2, 4
-	if line, _ := summaryLineFor(h); !strings.HasSuffix(line, "1 failed; 2 subnets widened, 4 excluded") {
+	h[adaptiveroute.EventCheck], h[adaptiveroute.EventFrozen], h[adaptiveroute.EventCleared], h[adaptiveroute.EventUnclear] = 20, 6, 7, 8
+	if line, _ := summaryLineFor(h); !strings.HasSuffix(line, "1 failed; 2 subnets widened, 4 excluded; 20 checked directly: 6 frozen, 7 taken back, 8 unclear") {
 		t.Errorf("summary = %q", line)
 	}
 }

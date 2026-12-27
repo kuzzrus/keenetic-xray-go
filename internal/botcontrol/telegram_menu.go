@@ -231,6 +231,8 @@ func adaptiveRouteScreenText(id string) string {
 		"заблокированными (соединение не открывается, сброшено в ответ на запрос или замерло) — " +
 		"без списка доменов. Такой адрес сначала пускается в туннель на пробу: пришли через него " +
 		"данные — остаётся там на часы, не пришли — возвращается на прямой путь. " +
+		"Заодно роутер сам пробует открыть его напрямую (и адреса соединений, замерших в самом " +
+		"начале): открылся — туннель не нужен. " +
 		"Пойманный адрес идёт через REDIRECT в локальный xray и едет тем же каналом " +
 		"(vless/naive), что уже активен по failover. QUIC (UDP/443) к такому адресу не " +
 		"пересылается: роутер сразу отвечает отказом (ICMP), и браузер или приложение " +
@@ -243,16 +245,14 @@ func adaptiveRouteScreenText(id string) string {
 		"`transport adaptive list` — что сейчас перенаправлено и почему (то же, что 📋 ниже)\n" +
 		"`explain <имя|ip>` — идёт ли сайт в туннель и почему (в боте: /why " + id + " <имя|ip>)\n" +
 		"`transport adaptive excluded|exclude <ip|сеть>|include <ip|сеть>` — список исключений\n" +
+		"`transport adaptive check on|off` — проверка напрямую: вкл/выкл\n" +
 		"`keenetic-xray logs 200 | grep adaptive-route` — лог классификатора\n" +
 		"`tail -f /opt/var/log/keenetic-xray/daemon.log` — живой лог на лету, что куда редиректится прямо сейчас\n" +
 		"`/opt/etc/init.d/S99keenetic-xray restart` — полный рестарт демона\n\n" +
-		"⚠️ Если в тоннель улетает то, что и так прекрасно работает напрямую — обычно свой же " +
-		"ложноположительный улов классификатора, залипший в подтверждённых на несколько часов " +
-		"(подтверждённый адрес держится в ipset до своего TTL независимо от рестарта демона и от " +
-		"выкл/вкл — сам по себе не отпускает). Кнопка 🧹 Очистить список ниже чистит и список " +
-		"адресов, и сохранённое состояние классификатора, и сама перезапускает демон (иначе " +
-		"классификатор в памяти всё ещё будет думать, что старое подтверждено, и не станет спешить " +
-		"переподтверждать заново) — коротко мигнёт соединение, это ожидаемо.\n\n" +
+		"⚠️ Если в туннель уходит то, что и так работает напрямую — это ложный улов классификатора: " +
+		"подтверждённый адрес держится до своего TTL, рестарт демона и выкл/вкл его не отпускают. " +
+		"Кнопка 🧹 Очистить список чистит и адреса, и память классификатора, и сама перезапускает " +
+		"демон — соединение коротко мигнёт, это ожидаемо.\n\n" +
 		"📋 Что перенаправлено — что в туннеле сейчас и почему: пробы (адрес на минуту пущен в туннель, смотрим, " +
 		"поможет ли), подтверждённые и забранные подсети, с устройством из LAN, которое их вызвало. Сверху счётчики " +
 		"за час и сутки: сколько проб подтвердилось, сколько истекло без вердикта, сколько не помогло.\n" +
@@ -287,6 +287,7 @@ func adaptiveRouteScreenKB(id string) inlineKeyboard {
 			{Text: "8", CallbackData: "adblk:" + id + ":8"}, {Text: "16", CallbackData: "adblk:" + id + ":16"}},
 		{{Text: "Потолок: /24", CallbackData: "adwid:" + id + ":24"}, {Text: "/20", CallbackData: "adwid:" + id + ":20"},
 			{Text: "/18 (по умолч.)", CallbackData: "adwid:" + id + ":18"}, {Text: "/16", CallbackData: "adwid:" + id + ":16"}},
+		{{Text: "Проверка напрямую: вкл", CallbackData: "adchk:" + id + ":on"}, {Text: "Откл", CallbackData: "adchk:" + id + ":off"}},
 		{{Text: "🔍 L7 SNI и QUIC", CallbackData: "adxQ:" + id}},
 		{{Text: "📋 Что перенаправлено", CallbackData: "adxO:" + id}, {Text: "🚫 Исключения", CallbackData: "adxX:" + id}},
 		{{Text: "🧹 Очистить список", CallbackData: "act:adrt_flush:" + id}},
@@ -647,6 +648,13 @@ func (b *TelegramBot) handleCallback(ctx context.Context, cb tgCallbackQuery) {
 			return
 		}
 		b.enqueueCardArgs(ctx, cb, id, ActionAdaptiveRouteSetKnownRangeWidth, []string{n})
+	case strings.HasPrefix(data, "adchk:"):
+		id, on, ok := strings.Cut(strings.TrimPrefix(data, "adchk:"), ":")
+		if !ok {
+			b.editCB(ctx, cb, "плохая кнопка", mainMenuKB())
+			return
+		}
+		b.enqueueCardArgs(ctx, cb, id, ActionAdaptiveRouteSetCheck, []string{on})
 	case strings.HasPrefix(data, "corem:"):
 		id := strings.TrimPrefix(data, "corem:")
 		if !b.Store.HasRouter(id) {

@@ -31,6 +31,9 @@ func TestParseConntrackLine_TCP(t *testing.T) {
 	if f.RSPort != 443 || f.RDPort != 54321 {
 		t.Errorf("reply sport/dport = %d/%d, want 443/54321 (the second occurrence)", f.RSPort, f.RDPort)
 	}
+	if f.RDst != "192.168.1.5" {
+		t.Errorf("reply dst = %q, want 192.168.1.5 (the second occurrence)", f.RDst)
+	}
 	if f.CTMark != 0 {
 		t.Errorf("CTMark = %d, want 0", f.CTMark)
 	}

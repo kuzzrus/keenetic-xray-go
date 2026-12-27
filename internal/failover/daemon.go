@@ -172,9 +172,7 @@ func newRealActions(paths Paths, cfg *config.Config) *realActions {
 // processes one thing at a time, so a Tick running that long delays
 // every other daemon interaction (ForceSwitch, Snapshot -- the latter is
 // what the bot-control agent's heartbeat reads) for just as long. A slow
-// first attempt eating the whole budget leaves no room for this call's
-// own retries/fallbacks -- that's fine, since the next Tick tries fresh
-// regardless.
+// first URL cannot eat the whole budget: Probe asks the next one meanwhile.
 func (a *realActions) ProbeLive(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, a.probeTimeout())
 	defer cancel()

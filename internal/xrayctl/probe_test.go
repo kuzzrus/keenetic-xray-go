@@ -3,6 +3,7 @@ package xrayctl
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -208,6 +209,111 @@ func TestProbe_FallsBackToSecondURL(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("Probe: %v, want the fallback URL to save it", err)
+	}
+}
+
+// hangingServer accepts connections and never says a word, not even in a TLS
+// handshake. The channel gets a value for every connection that is closed again.
+func hangingServer(t *testing.T) (addr string, closed <-chan bool) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	gone := make(chan bool, 10)
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				_, _ = io.Copy(io.Discard, conn)
+				conn.Close()
+				gone <- true
+			}()
+		}
+	}()
+	return ln.Addr().String(), gone
+}
+
+// One server's way to the first URL was congested, and three routers left that
+// server although the second URL answered through it at once: a check had as
+// much time in all as the first URL alone was given.
+func TestProbe_HangingURLLeavesTimeForTheNext(t *testing.T) {
+	t.Parallel()
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer good.Close()
+	socksAddr := fakeSOCKS5Server(t)
+
+	for _, scheme := range []string{"http", "https"} {
+		addr, closed := hangingServer(t)
+		const timeout = 2400 * time.Millisecond
+		ctx, cancel := context.WithTimeout(context.Background(), timeout) // as internal/failover does
+		start := time.Now()
+		err := Probe(ctx, ProbeOptions{
+			SOCKSAddr: socksAddr, URL: scheme + "://" + addr, FallbackURLs: []string{good.URL},
+			Retries: 1, RetryDelay: 100 * time.Millisecond, Timeout: timeout,
+		})
+		took := time.Since(start)
+		cancel()
+		if err != nil || took > timeout*3/4 {
+			t.Errorf("%s: %v after %v, want the second URL to have answered by then", scheme, err, took)
+		}
+		// Nobody waits for the first one any more, so its connection has to go.
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s: the connection to the hanging server is still there", scheme)
+		}
+	}
+}
+
+func TestProbe_AsksTheNextURLOnlyWhenItHasTo(t *testing.T) {
+	t.Parallel()
+	const timeout = 2400 * time.Millisecond // so the second URL is asked after 800 ms
+	var delay atomic.Int64
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(time.Duration(delay.Load()))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer first.Close()
+	var asked atomic.Int64
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked.Add(1)
+		<-r.Context().Done()
+	}))
+	defer second.Close()
+	socksAddr := fakeSOCKS5Server(t)
+
+	for _, c := range []struct {
+		delay time.Duration
+		want  int64
+	}{{0, 0}, {1400 * time.Millisecond, 1}} { // slow, and still the first to answer
+		delay.Store(int64(c.delay))
+		err := Probe(context.Background(), ProbeOptions{
+			SOCKSAddr: socksAddr, URL: first.URL, FallbackURLs: []string{second.URL}, Timeout: timeout,
+		})
+		if err != nil || asked.Load() != c.want {
+			t.Errorf("first URL answers after %v: %v, and the second was asked %d times, want %d", c.delay, err, asked.Load(), c.want)
+		}
+	}
+}
+
+func TestProbe_AllURLsHang(t *testing.T) {
+	t.Parallel()
+	a, _ := hangingServer(t)
+	b, _ := hangingServer(t)
+	start := time.Now()
+	err := Probe(context.Background(), ProbeOptions{
+		SOCKSAddr: fakeSOCKS5Server(t), URL: "http://" + a, FallbackURLs: []string{"https://" + b}, Timeout: 600 * time.Millisecond,
+	})
+	// The second has its full timeout as well, from 200 ms on.
+	if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || took < 600*time.Millisecond || took > 3*time.Second {
+		t.Errorf("%v after %v, want a timeout after 800 ms", err, took)
 	}
 }
 

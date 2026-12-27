@@ -9,7 +9,7 @@ func TestParseDelegatedASNs_PicksOnlyTheRequestedCountry(t *testing.T) {
 	in := strings.Join([]string{
 		"2|ripencc|1700000000|12345|19830101|20260916|+0000", // header
 		"ripencc|*|asn|*|9999|summary",                       // summary row
-		"ripencc|RU|asn|214891|1|20240516|allocated",
+		"ripencc|RU|asn|64500|1|20240516|allocated",
 		"ripencc|DE|asn|3320|1|19930901|allocated",         // wrong country
 		"ripencc|RU|ipv4|2.56.24.0|512|20190821|allocated", // wrong type
 		"# a comment",
@@ -19,8 +19,8 @@ func TestParseDelegatedASNs_PicksOnlyTheRequestedCountry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || !got[214891] {
-		t.Errorf("got %v, want exactly {214891}", got)
+	if len(got) != 1 || !got[64500] {
+		t.Errorf("got %v, want exactly {64500}", got)
 	}
 }
 
@@ -45,15 +45,15 @@ func TestParseDelegatedASNs_ExpandsABlock(t *testing.T) {
 }
 
 // TestParseIPToASN_TheIncidentAddress is the regression this whole
-// second layer exists for. 138.124.255.106 is registered to Russia only
-// at RIPE's per-inetnum layer; the delegated-stats row covering it says
-// CH, so the registry layer alone never sees it and the veto never
-// fired -- the user's own Russian-hosted backup VPN server kept being
-// swept into the tunnel. Its origin AS214891 *is* plainly RU in the same
-// delegated-stats files, which is what makes this recoverable at all.
+// second layer exists for: a server registered to Russia only at RIPE's
+// per-inetnum layer. The delegated-stats row covering it says CH, so the
+// registry layer alone never sees it and the veto never fired -- the
+// server kept being swept into the tunnel. Its origin AS *is* plainly RU
+// in the same delegated-stats files, which is what makes this
+// recoverable at all.
 func TestParseIPToASN_TheIncidentAddress(t *testing.T) {
-	in := "138.124.254.0\t138.124.255.255\t214891\tRU\tDENALE-NET"
-	nets, rejected, err := parseIPToASN(strings.NewReader(in), "RU", map[uint64]bool{214891: true})
+	in := "198.51.100.0\t198.51.101.255\t64500\tRU\tEXAMPLE-NET"
+	nets, rejected, err := parseIPToASN(strings.NewReader(in), "RU", map[uint64]bool{64500: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,11 +61,11 @@ func TestParseIPToASN_TheIncidentAddress(t *testing.T) {
 		t.Errorf("rejected %d rows, want 0", rejected)
 	}
 	got := renderNets(nets)
-	if want := []string{"138.124.254.0/23"}; !equal(got, want) {
+	if want := []string{"198.51.100.0/23"}; !equal(got, want) {
 		t.Fatalf("got %v, want %v", got, want)
 	}
-	if !covers(nets, "138.124.255.106") {
-		t.Error("the produced range does not contain 138.124.255.106 -- the exact address this layer exists to cover")
+	if !covers(nets, "198.51.101.106") {
+		t.Error("the produced range does not contain 198.51.101.106, an address in the middle of it")
 	}
 }
 

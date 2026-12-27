@@ -30,32 +30,30 @@ func TestEmbedded_MatchesRealAddresses(t *testing.T) {
 	}
 }
 
-// TestEmbedded_CoversTheIncidentAddress is the regression that made the
-// ASN layer necessary, asserted against the shipped data file rather
-// than a fixture -- a unit test on hand-written input cannot notice the
-// real list losing this range again.
+// TestEmbedded_HasTheASNLayer is the regression that made the ASN layer
+// necessary, asserted against the shipped data file rather than a
+// fixture -- a unit test on hand-written input cannot notice the real
+// list losing such ranges again.
 //
-// 138.124.255.106 is the user's own Russian-hosted backup VPN server.
-// The delegated-stats row covering it reads CH (a legacy 1993 block
-// sub-assigned to a Russian customer and never restated at the registry
-// layer), so for as long as this file came from delegated-stats alone it
-// contained nothing at all in 138.124.0.0/16 and the veto never fired.
-// Its origin AS214891 is plainly RU in those same files, which is what
-// cmd/georanges-gen's second layer now picks up. See that command's doc
+// The registry files do not give 72.56.0.0/20 to Russia, so for as long
+// as this list came from them alone it contained nothing at all in
+// 72.0.0.0/8 and the veto could not fire there. The networks announcing
+// it are plainly RU in those same files, which is what
+// cmd/georanges-gen's second layer picks up. See that command's doc
 // comment and the russia-ip-exclusion-plan memory.
-func TestEmbedded_CoversTheIncidentAddress(t *testing.T) {
+func TestEmbedded_HasTheASNLayer(t *testing.T) {
 	table := Embedded()
-	const incident = "138.124.255.106"
-	cidr, ok := table.Lookup(incident)
+	const addr = "72.56.1.1"
+	cidr, ok := table.Lookup(addr)
 	if !ok {
-		t.Fatalf("Lookup(%s): no match -- the ASN layer is missing from the shipped list", incident)
+		t.Fatalf("Lookup(%s): no match -- the ASN layer is missing from the shipped list", addr)
 	}
-	t.Logf("%s matched %s", incident, cidr)
+	t.Logf("%s matched %s", addr, cidr)
 
-	// And the block-level veto has to see it too: a neighbour's /24
-	// promotion is what actually dragged this address into the tunnel.
-	if !table.Overlaps("138.124.255.0/24") {
-		t.Error("Overlaps(138.124.255.0/24) = false -- a neighbouring promotion would still sweep the address in")
+	// And the block-level veto has to see it too: it was a neighbour's /24
+	// promotion that dragged a server in Russia into the tunnel.
+	if !table.Overlaps("72.56.1.0/24") {
+		t.Error("Overlaps(72.56.1.0/24) = false -- a neighbouring promotion would still sweep the address in")
 	}
 }
 

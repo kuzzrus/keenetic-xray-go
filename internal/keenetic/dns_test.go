@@ -14,7 +14,7 @@ dns-proxy
     route object-group domain-list0 Proxy0 auto
     route object-group keenetic-xray-yt Wireguard4 auto
     tls upstream 9.9.9.9 sni dns.quad9.net
-    https upstream https://adg.iiadmin.info/dns-query/router dnsm
+    https upstream https://dns.example.net/dns-query/router dnsm
     https upstream https://dns.google/dns-query dnsm
 !
 mdns
@@ -42,7 +42,7 @@ func TestReadDNSUpstreams(t *testing.T) {
 		t.Fatalf("HTTPS = %+v", live.HTTPS)
 	}
 	// sorted: adg... before dns.google
-	if live.HTTPS[0].URL != "https://adg.iiadmin.info/dns-query/router" || live.HTTPS[1].URL != "https://dns.google/dns-query" {
+	if live.HTTPS[0].URL != "https://dns.example.net/dns-query/router" || live.HTTPS[1].URL != "https://dns.google/dns-query" {
 		t.Errorf("HTTPS = %+v", live.HTTPS)
 	}
 }
@@ -51,7 +51,7 @@ func TestApplyDNS_AddsAndRemovesOnlyManaged(t *testing.T) {
 	sent := dnsFake(t)
 
 	// Want: keep Google DoH, add Cloudflare DoT, drop the Quad9 DoT
-	// (it's managed). The user's adg.iiadmin.info DoH is NOT in the
+	// (it's managed). The operator's own dns.example.net DoH is NOT in the
 	// managed set -> must survive.
 	rep, err := ApplyDNS(context.Background(), DNSDesired{
 		TLS:              []DNSUpstreamTLS{{IP: "1.1.1.1", SNI: "one.one.one.one"}},
@@ -74,7 +74,7 @@ func TestApplyDNS_AddsAndRemovesOnlyManaged(t *testing.T) {
 			t.Errorf("expected command %q in:\n%s", w, joined)
 		}
 	}
-	if strings.Contains(joined, "iiadmin") {
+	if strings.Contains(joined, "dns.example.net") {
 		t.Errorf("touched the user's own DoH upstream:\n%s", joined)
 	}
 	if strings.Contains(joined, "dns-proxy https upstream https://dns.google/dns-query dnsm") {
@@ -135,7 +135,7 @@ func TestClearDNS(t *testing.T) {
 		!strings.Contains(joined, "no dns-proxy https upstream https://dns.google/dns-query") {
 		t.Errorf("ClearDNS should remove both managed upstreams:\n%s", joined)
 	}
-	if strings.Contains(joined, "iiadmin") {
+	if strings.Contains(joined, "dns.example.net") {
 		t.Errorf("ClearDNS touched an unmanaged upstream:\n%s", joined)
 	}
 }

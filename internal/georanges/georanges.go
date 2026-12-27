@@ -10,9 +10,8 @@
 // DPI blocks, and a Russian-hosted false positive (a LAN health-check
 // probing an unrelated protocol, a transient stall, ...) should never
 // have been eligible in the first place. See the russia-ip-exclusion-plan
-// memory for the incident this closes (the user's own Russian-hosted
-// backup VPN server kept getting swept into the tunnel) and the
-// data-source evaluation.
+// memory for the incident this closes (a server hosted in Russia kept
+// getting swept into the tunnel) and the data-source evaluation.
 //
 // Deliberately its own package rather than a second table inside
 // internal/knownranges: same fetch+cache+parse+singleton shape (and
@@ -177,7 +176,7 @@ func CurrentLen() int { return current.Load().Len() }
 // a promoted neighbour's /24 (or, via a known-range match, its /18) was
 // therefore still swept into the tunnel with the veto working exactly
 // as designed and never consulted. Mixed legacy space makes that the
-// normal case rather than a corner one: 138.124.0.0/17 alone is split
+// normal case rather than a corner one: one such /17 alone is split
 // between 36 ASNs, 7 of them Russian, across 82 separate /24s.
 //
 // Returns false for an unparseable or non-IPv4 cidr -- a caller that

@@ -184,7 +184,7 @@ func TestAdaptiveRouteClassifyLoop_HonorsResetMarker(t *testing.T) {
 	}
 
 	stale := classifier.NewState()
-	stale.OK[0]["138.124.255.106"] = time.Now().Add(time.Hour)
+	stale.OK[0]["198.51.100.7"] = time.Now().Add(time.Hour)
 	if err := classifier.SaveState(statePath, stale); err != nil {
 		t.Fatal(err)
 	}

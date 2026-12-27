@@ -6,14 +6,14 @@ import (
 	"testing"
 )
 
-// A running-config modeled on the real `buba` output: four hand-made WG
+// A running-config modeled on a real router's output: four hand-made WG
 // interfaces (0..3), none of them ours.
 const wgRC = `interface Wireguard0
     description "\xd0\x9a\xd0\xbe\xd0\xbc\xd0\xbf_awg"
     security-level public
     ip address 10.8.10.2 255.255.255.255
-    wireguard peer w+P9JKLsp/aZWZcAkO0HhgbEIkyDt1nTHZqRbK6KdUA=
-        endpoint ccl.852654.xyz:443
+    wireguard peer Hx4dHBsaGRgXFhUUExIREA8ODQwLCgkIBwYFBAMCAQA=
+        endpoint vpn.example.net:443
         connect
     !
     down
@@ -26,7 +26,7 @@ interface Wireguard1
     up
 !
 interface Wireguard2
-    description Bubadom
+    description Home
     ip address 10.8.0.67 255.255.255.0
 !
 interface Wireguard3

@@ -910,10 +910,10 @@ func TestProfileImportKey_Naive(t *testing.T) {
 func TestConfig_UpsertProfile_MatchesByImportKeyNotUUID(t *testing.T) {
 	c := &Config{}
 	first := Profile{
-		Remark: "🇷🇺-Роутер|📊405.50GB", UUID: "929467d7-7048-4ff2-8f77-f4bef0522c23",
-		Address: "iiadmin.info", Port: 443, Network: "xhttp", Security: "reality",
-		SNI: "iiadmin.info", Path: "/", Mode: "auto",
-		Fingerprint: "edge", PublicKey: "hg4eus4ztjbggu6hjI-j3Iq06fqxrvMkyfD-3wGadBI", ShortID: "945fa0",
+		Remark: "🇷🇺 one|📊405.50GB", UUID: "11111111-2222-3333-4444-555555555555",
+		Address: "vpn.example.com", Port: 443, Network: "xhttp", Security: "reality",
+		SNI: "vpn.example.com", Path: "/", Mode: "auto",
+		Fingerprint: "edge", PublicKey: "old-public-key", ShortID: "aa11",
 	}
 	idx := c.UpsertProfile(first)
 	if idx != 0 || len(c.Profiles) != 1 {
@@ -923,11 +923,11 @@ func TestConfig_UpsertProfile_MatchesByImportKeyNotUUID(t *testing.T) {
 	// Same endpoint, reissued credentials (different link, e.g. 🔗
 	// Источники pinned on top of the shared subscription).
 	reissued := first
-	reissued.Remark = "🇷🇺-Роутер|📊489.78GB"
-	reissued.UUID = "e1b3c36b-c20c-4076-973a-964df4a36f7e"
+	reissued.Remark = "🇷🇺 one|📊489.78GB"
+	reissued.UUID = "66666666-7777-8888-9999-000000000000"
 	reissued.Fingerprint = "chrome"
-	reissued.PublicKey = "Euo9L-qNgLhXcm1xHYb8oTqDL7VvX9cQM5RUL8OnPlY"
-	reissued.ShortID = "1b60111267"
+	reissued.PublicKey = "new-public-key"
+	reissued.ShortID = "bb22"
 
 	idx = c.UpsertProfile(reissued)
 	if idx != 0 || len(c.Profiles) != 1 {
@@ -940,8 +940,8 @@ func TestConfig_UpsertProfile_MatchesByImportKeyNotUUID(t *testing.T) {
 	// A genuinely different endpoint must still append, not collide.
 	other := first
 	other.Remark = "🇷🇺|📊496.13GB"
-	other.Address = "ccr.852654.xyz"
-	other.SNI = "ccr.852654.xyz"
+	other.Address = "other.example.net"
+	other.SNI = "other.example.net"
 	idx = c.UpsertProfile(other)
 	if idx != 1 || len(c.Profiles) != 2 {
 		t.Fatalf("after distinct endpoint insert: idx=%d len=%d, want 1,2", idx, len(c.Profiles))

@@ -29,28 +29,24 @@
 // Delegated-stats records the country of the *top-level allocation* and
 // never restates it when a block is sub-assigned to a customer in
 // another country. Legacy space carved up in the 1990s is therefore
-// systematically mis-attributed. The row covering 138.124.255.106 reads
-//
-//	ripencc|CH|ipv4|138.124.240.0|4096|19930901|assigned
-//
-// -- Switzerland -- while RIPE's own database puts "country: RU" on that
-// /24, and the surrounding legacy /17 is in practice split between 36
+// systematically mis-attributed. One row of 4096 addresses reads "CH",
+// Switzerland, while RIPE's own database puts "country: RU" on a /24 in
+// it, and the surrounding legacy /17 is in practice split between 36
 // ASNs, 7 of them Russian, across 82 separate /24s. The registry layer
-// sees none of that, so the veto never fired on the user's own
-// Russian-hosted backup VPN server and it kept being swept into the
-// tunnel -- the incident in the russia-ip-exclusion-plan memory.
+// sees none of that, so the veto never fired on a server in that /24 and
+// it kept being swept into the tunnel -- the incident in the
+// russia-ip-exclusion-plan memory.
 //
 // The fix reuses data this command already downloads. The same
 // delegated-stats files also record which country every *AS number* is
-// registered to -- AS214891, the origin of that /24, is plainly
-// "ripencc|RU|asn|214891|1|20240516|allocated" -- so the only missing
-// piece is a prefix-to-origin-ASN map. iptoasn.com publishes exactly
-// that: rebuilt hourly, one 7 MB file, public domain (PDDL v1.0). That
-// combination is why it wins over the alternatives evaluated alongside
-// it -- Loyalsoldier/geoip's plain-text ru.txt is CC-BY-SA-4.0
-// (share-alike on a data file this MIT repo redistributes) and rebuilt
-// only daily; bgp.tools' full table is 76 MB and non-commercial-use
-// only.
+// registered to -- the one announcing that /24 is plainly "RU" there --
+// so the only missing piece is a prefix-to-origin-ASN map. iptoasn.com
+// publishes exactly that: rebuilt hourly, one 7 MB file, public domain
+// (PDDL v1.0). That combination is why it wins over the alternatives
+// evaluated alongside it -- Loyalsoldier/geoip's plain-text ru.txt is
+// CC-BY-SA-4.0 (share-alike on a data file this MIT repo redistributes)
+// and rebuilt only daily; bgp.tools' full table is 76 MB and
+// non-commercial-use only.
 //
 // A row is accepted only when iptoasn *and* the delegated-stats files
 // agree the ASN is Russian. iptoasn derives its own country column the

@@ -18,9 +18,9 @@ type ProbeOptions struct {
 	SOCKSAddr string // e.g. "127.0.0.1:1080"
 	URL       string // primary health-check target, e.g. https://www.gstatic.com/generate_204
 
-	// FallbackURLs are tried in order, only if URL's attempts all fail --
-	// insurance against one target being the thing that's actually down
-	// or throttled, independent of the tunnel.
+	// FallbackURLs are asked in order, each when the one before it has failed
+	// or is taking its time (see Probe) -- insurance against one target being
+	// the thing that's actually down or throttled, independent of the tunnel.
 	FallbackURLs []string
 
 	// Retries is how many extra attempts to make against the *same* URL
@@ -38,6 +38,14 @@ type ProbeOptions struct {
 // ping or a raw TCP connect to the VLESS server wouldn't prove the
 // VLESS/TLS/auth path actually works, and ICMP is often filtered
 // independently of tunnel health.
+//
+// A URL that hangs must not use up the time of the others. Asked strictly one
+// after the other, they did: on 2026-12-27 the way from one server to Google
+// was congested, the first URL is Google's, and three routers left that server
+// for their backups every few minutes, while the second URL answered through it
+// in 0.1 s. So the next one is asked as soon as the one before it has failed or
+// has had its share of opts.Timeout, and then the first good answer counts,
+// whoever gives it.
 func Probe(ctx context.Context, opts ProbeOptions) error {
 	urls := make([]string, 0, 1+len(opts.FallbackURLs))
 	if opts.URL != "" {
@@ -48,14 +56,42 @@ func Probe(ctx context.Context, opts ProbeOptions) error {
 		return fmt.Errorf("no probe URL configured")
 	}
 
-	var lastErr error
-	for _, u := range urls {
-		lastErr = probeWithRetries(ctx, opts.SOCKSAddr, u, opts.Timeout, opts.Retries, opts.RetryDelay)
-		if lastErr == nil {
-			return nil
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel() // whatever is still waiting for its answer
+	var (
+		share    = opts.Timeout / time.Duration(len(urls)+1)
+		overdue  <-chan time.Time
+		waiting  int
+		answered = make(chan error, len(urls))
+	)
+	ask := func() {
+		u := urls[0]
+		urls, overdue = urls[1:], nil
+		waiting++
+		go func() {
+			answered <- probeWithRetries(ctx, opts.SOCKSAddr, u, opts.Timeout, opts.Retries, opts.RetryDelay)
+		}()
+		if len(urls) > 0 && share > 0 {
+			overdue = time.After(share)
 		}
 	}
-	return lastErr
+	ask()
+	for {
+		select {
+		case err := <-answered:
+			waiting--
+			switch {
+			case err == nil:
+				return nil
+			case len(urls) > 0:
+				ask()
+			case waiting == 0:
+				return err
+			}
+		case <-overdue:
+			ask()
+		}
+	}
 }
 
 // probeWithRetries attempts one URL up to retries+1 times, waiting
@@ -96,12 +132,19 @@ const probeIdleConnTimeout = 10 * time.Second
 // before returning: this Client is never reused for a second request
 // (one GET per call), so anything still idle at that point is
 // definitely done being useful.
+//
+// Nor may a connection that has not got that far outlive the call. A Transport
+// goes on with a dial that nobody waits for any more, and a TLS handshake that
+// hangs has no end. The context it hands to DialContext does not end with the
+// request, so dialSOCKS5 gets one that ends with this call.
 func probeOnce(ctx context.Context, socksAddr, url string, timeout time.Duration) error {
+	call, end := context.WithCancel(context.Background())
+	defer end()
 	client := &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
 			IdleConnTimeout: probeIdleConnTimeout,
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
 				host, portStr, err := net.SplitHostPort(addr)
 				if err != nil {
 					return nil, fmt.Errorf("splitting dial address %q: %w", addr, err)
@@ -110,7 +153,7 @@ func probeOnce(ctx context.Context, socksAddr, url string, timeout time.Duration
 				if err != nil {
 					return nil, fmt.Errorf("invalid port in dial address %q: %w", addr, err)
 				}
-				return dialSOCKS5(ctx, socksAddr, host, port)
+				return dialSOCKS5(call, socksAddr, host, port)
 			},
 		},
 	}
@@ -136,7 +179,8 @@ func probeOnce(ctx context.Context, socksAddr, url string, timeout time.Duration
 
 // dialSOCKS5 performs a minimal SOCKS5 CONNECT handshake (RFC 1928) with
 // no authentication, then returns a connection to targetHost:targetPort
-// tunneled through the SOCKS5 proxy at proxyAddr. This project has no
+// tunneled through the SOCKS5 proxy at proxyAddr. The end of ctx closes the
+// connection, during the handshake and at any time after it. This project has no
 // third-party dependencies, so it implements just enough of SOCKS5 to
 // reach Xray's local SOCKS5 inbound -- not a general-purpose client.
 func dialSOCKS5(ctx context.Context, proxyAddr, targetHost string, targetPort int) (net.Conn, error) {
@@ -145,9 +189,7 @@ func dialSOCKS5(ctx context.Context, proxyAddr, targetHost string, targetPort in
 	if err != nil {
 		return nil, fmt.Errorf("connecting to SOCKS5 proxy %s: %w", proxyAddr, err)
 	}
-	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
-	}
+	context.AfterFunc(ctx, func() { conn.Close() })
 
 	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil { // VER=5, 1 method, no-auth
 		conn.Close()
@@ -208,6 +250,5 @@ func dialSOCKS5(ctx context.Context, proxyAddr, targetHost string, targetPort in
 		return nil, fmt.Errorf("SOCKS5 connect reply address: %w", err)
 	}
 
-	_ = conn.SetDeadline(time.Time{}) // clear the handshake deadline; the caller owns timeouts from here
 	return conn, nil
 }

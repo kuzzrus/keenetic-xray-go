@@ -433,9 +433,10 @@ type FailoverConfig struct {
 	CooldownCycles            int    `json:"cooldown_cycles"`
 	RollbackBackoffSeconds    int    `json:"rollback_backoff_seconds"`
 	HealthCheckURL            string `json:"health_check_url"`
-	// HealthCheckFallbackURLs are tried, in order, only if HealthCheckURL's
-	// attempts all fail -- insurance against that one endpoint being the
+	// HealthCheckFallbackURLs are asked, in order, when HealthCheckURL fails
+	// or takes too long -- insurance against that one endpoint being the
 	// thing that's actually down or throttled, independent of the tunnel.
+	// One answer from any of them is enough.
 	HealthCheckFallbackURLs []string `json:"health_check_fallback_urls,omitempty"`
 	// CheckRetries/CheckRetryDelaySeconds: extra attempts against the same
 	// URL, within a single Tick, before moving to the next URL or counting

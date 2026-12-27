@@ -33,6 +33,16 @@ const (
 	EventBlock
 	// EventExcluded: an entry was dropped because the operator excluded it.
 	EventExcluded
+	// EventCheck: the router tried an address directly itself.
+	EventCheck
+	// EventFrozen: ... and found that the provider freezes connections to it.
+	// Counted as an EventProbation as well.
+	EventFrozen
+	// EventCleared: ... or that it works, and took it out of the redirect.
+	EventCleared
+	// EventUnclear: ... or could not tell.
+	EventUnclear
+	// The bot and the router count on the order (parseCounts): new ones go last.
 	numEvents
 )
 
@@ -171,7 +181,7 @@ type Note struct {
 	Client string // LAN source of the triggering flow, "" when unknown
 	Proto  string // "tcp" | "udp", "" when unknown
 	DPort  uint
-	Host   string // the hostname the address was matched by (l7sni only)
+	Host   string // the hostname the address was matched by (l7sni), or checked under
 	At     time.Time
 }
 

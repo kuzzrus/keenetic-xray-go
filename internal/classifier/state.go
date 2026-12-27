@@ -86,6 +86,10 @@ type State struct {
 	direct  directWatch
 	tunnel  tunnelWatch
 	doubts  map[string]doubt // by address, those on probation or lately so
+
+	checks   map[string]check    // by address, those accused of something: see ClrCheck
+	idle     map[site]pause      // these work, though connections to them may look stuck
+	checking map[string]checkRun // by address, the checks under way
 }
 
 // NewState returns an empty, ready-to-use State.
@@ -93,6 +97,10 @@ func NewState() *State {
 	s := &State{
 		tunnel: tunnelWatch{waits: map[string]tunnelWait{}},
 		doubts: map[string]doubt{},
+
+		checks:   map[string]check{},
+		idle:     map[site]pause{},
+		checking: map[string]checkRun{},
 	}
 	for i := 0; i < 2; i++ {
 		s.Test[i] = ttlSet{}
@@ -165,7 +173,7 @@ func (s *State) Expire(now time.Time) []Lapsed {
 	for i := 0; i < 2; i++ {
 		udp := i == 1
 		for _, addr := range s.Test[i].expire(now) {
-			gone = append(gone, Lapsed{Addr: addr, UDP: udp, Tier: TierProbation, InDoubt: s.doubts[addr].helped.After(s.doubts[addr].begun)})
+			gone = append(gone, Lapsed{Addr: addr, UDP: udp, Tier: TierProbation, InDoubt: s.doubts[addr].answered()})
 		}
 		for _, addr := range s.OK[i].expire(now) {
 			gone = append(gone, Lapsed{Addr: addr, UDP: udp, Tier: TierConfirmed})
@@ -184,6 +192,17 @@ func (s *State) Expire(now time.Time) []Lapsed {
 	for dst, d := range s.doubts {
 		if _, tier := s.tierOf(dst, now); tier == "" && now.Sub(d.helped) > secondTry {
 			delete(s.doubts, dst)
+		}
+	}
+	for dst, c := range s.checks {
+		if _, tier := s.tierOf(dst, now); tier == "" && now.Sub(c.cleared) > clearedFor {
+			delete(s.checks, dst)
+		}
+	}
+	for at, p := range s.idle {
+		// Not as soon as it is over: the next one depends on how many there were.
+		if now.Sub(p.until) > pauseWorks[0] {
+			delete(s.idle, at)
 		}
 	}
 	return gone

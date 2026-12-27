@@ -329,6 +329,8 @@ func (h *RouterHandler) handle(ctx context.Context, cmd Command) (string, error)
 		return h.adaptiveRouteSetBlockThreshold(cmd.Args)
 	case ActionAdaptiveRouteSetKnownRangeWidth:
 		return h.adaptiveRouteSetKnownRangeWidth(cmd.Args)
+	case ActionAdaptiveRouteSetCheck:
+		return h.adaptiveRouteSetCheck(cmd.Args)
 	case ActionAdaptiveRouteList:
 		return h.adaptiveRouteList(ctx)
 	case ActionAdaptiveRouteExclude:

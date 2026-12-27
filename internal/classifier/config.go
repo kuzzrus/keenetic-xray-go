@@ -43,6 +43,21 @@ type Config struct {
 	WatchTTL        time.Duration // ClrSoft's late-stall watch window
 	WatchRetryBelow time.Duration // confirm a late-stall by what the client sent in the last this long of the watch window
 
+	// ClrCheck: how the router tries the direct path itself. MaxChecks is how
+	// many addresses at a time, 0 for not at all. WANAddr is the address that its
+	// own connections to the internet leave with, "" while there is none: only
+	// what the clients send the same way can be checked. Both are live settings,
+	// set by the caller.
+	MaxChecks  int
+	WANAddr    string
+	StuckAfter time.Duration // a connection that has been silent for this long may be stuck
+	ProvenTTL  time.Duration // how long a probation lasts once the direct path is known to be useless, and until that is checked again
+
+	// NameOf, when set, is the host name that f had asked for (sure), or else
+	// one that somebody has asked f's destination for lately; "" when nobody has
+	// seen any. For ClrCheck: what becomes of a connection may depend on it.
+	NameOf func(f Flow) (name string, sure bool)
+
 	// ClrBlockPromote: once at least BlockThreshold distinct addresses
 	// inside the same BlockCIDRBits-bit network are individually
 	// confirmed (state.OK, not just provisional state.Test) as needing
@@ -176,6 +191,10 @@ func DefaultConfig() Config {
 		CooldownOKTTL:   30 * time.Second,
 		WatchTTL:        8 * time.Second,
 		WatchRetryBelow: 4 * time.Second,
+
+		StuckAfter: 2 * time.Second,
+		// The client may not try again before its user comes back to the page.
+		ProvenTTL: 30 * time.Minute,
 
 		BlockCIDRBits:  24,
 		BlockThreshold: 4,

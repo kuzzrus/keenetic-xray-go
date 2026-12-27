@@ -31,9 +31,9 @@ func TestNormalizeHostname(t *testing.T) {
 		{"user@example.com", "", false},
 	}
 	for _, tc := range cases {
-		got, ok := normalizeHostname(tc.in)
+		got, ok := NormalizeHostname(tc.in)
 		if got != tc.want || ok != tc.ok {
-			t.Errorf("normalizeHostname(%q) = %q, %v, want %q, %v", tc.in, got, ok, tc.want, tc.ok)
+			t.Errorf("NormalizeHostname(%q) = %q, %v, want %q, %v", tc.in, got, ok, tc.want, tc.ok)
 		}
 	}
 }
@@ -58,13 +58,13 @@ func TestExtractHTTPHost_InvalidHostIsRejected(t *testing.T) {
 // as ".".
 func TestNormalizeHostname_RejectsEmptyLabels(t *testing.T) {
 	for _, in := range []string{"..", "...", ".example.com", "a..b", "example..com", "."} {
-		if got, ok := normalizeHostname(in); ok {
-			t.Errorf("normalizeHostname(%q) = %q, true, want it rejected", in, got)
+		if got, ok := NormalizeHostname(in); ok {
+			t.Errorf("NormalizeHostname(%q) = %q, true, want it rejected", in, got)
 		}
 	}
 	for _, in := range []string{"a.b", "x", "a-b.c_d.example"} {
-		if _, ok := normalizeHostname(in); !ok {
-			t.Errorf("normalizeHostname(%q) rejected", in)
+		if _, ok := NormalizeHostname(in); !ok {
+			t.Errorf("NormalizeHostname(%q) rejected", in)
 		}
 	}
 }

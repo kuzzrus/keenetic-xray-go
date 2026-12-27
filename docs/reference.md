@@ -192,6 +192,31 @@ mode stream-up` глобально переопределяет `xhttp` `mode` (
 mangle с меткой `keenetic-xray-mss` (пресеты 1400 / 1280 / off). Действует,
 только пока `Proxy0` включён; `iptables` доустанавливается через `opkg` (см. «Зависимости ставятся сами»).
 
+**Адаптивная маршрутизация.** `keenetic-xray transport adaptive on` обходится
+без списка доменов: демон следит за соединениями устройств и адрес, который
+напрямую не отвечает, пускает через туннель на пробу. Пришли данные — адрес
+остаётся там на 6 часов (срок настраивается в боте), не пришли — возвращается
+на прямой путь.
+
+Кроме того, роутер сам пробует открыть такой адрес мимо туннеля: если всё
+открылось, туннель был ни при чём, и адрес сразу возвращается. Так же
+проверяются соединения, которые замолчали в самом начале. Часть провайдеров
+пропускает к зарубежным хостингам 25 пакетов, а дальше молча теряет всё:
+страница начинает грузиться и виснет, а по самому соединению не понять,
+оборвано оно или сайту просто больше нечего сказать. Первая загрузка при этом
+всё-таки повиснет — после повтора страница откроется через туннель.
+
+Проверка — одно соединение с вашего домашнего адреса и запрос заголовков
+главной страницы (`HEAD /`). Сайты, с которых устройства и так нормально
+качают, роутер не проверяет. Остальные — когда соединение с ними замолчало;
+если всё хорошо, в следующий раз не раньше чем через час, потом через 6 часов
+и через сутки. Адреса в туннеле, пока ими пользуются, — через полчаса и дальше
+дважды за срок (по умолчанию раз в 3 часа).
+
+Точнее всего проверка с включённым `l7sni`: тогда известно имя сайта, а
+блокировка часто зависит от имени. Выключить: `keenetic-xray transport adaptive
+check off` или кнопкой в боте.
+
 **Имя по первым пакетам (`l7sni`).** `keenetic-xray transport l7sni on`
 включает перехват начала новых соединений через NFLOG — TLS SNI и HTTP
 Host. Если имя входит в один из ваших списков маршрутов, IP назначения
@@ -500,7 +525,7 @@ keenetic-xray failover {show|set <key> <value>}
 keenetic-xray routes {list|show [name]|new <name> [entries…]|add <name> <entries…>|scan <domain>… [--add <name>]|del <name> <entries…>|rm <name>|enable <name>|disable <name>|set <name> [--iface=Proxy0|Wireguard4] [--exclusive]|apply}
 keenetic-xray routes preset {list|show <name>|add <name> [--ip] [--iface=…] [--exclusive]|sync [<name>|--all]|update}
 keenetic-xray dns {show|test|list|preset <id>[,<id>…] [--dot|--doh|--both]|set dot <ip> <sni> …|set doh <url> …|off}
-keenetic-xray transport {show|mode auto|packet-up|stream-up|stream-one|mode-clear|mss <1200..1452|auto|off>|wg {show|on|off}|tun {show|on|off|mtu}|adaptive {show|on|off|flush|list|excluded|exclude <ip|cidr>…|include <ip|cidr>…}|l7sni {show|on|off|quic {off|observe|act}|stats}}
+keenetic-xray transport {show|mode auto|packet-up|stream-up|stream-one|mode-clear|mss <1200..1452|auto|off>|wg {show|on|off}|tun {show|on|off|mtu}|adaptive {show|on|off|flush|list|excluded|exclude <ip|cidr>…|include <ip|cidr>…|check {on|off}}|l7sni {show|on|off|quic {off|observe|act}|stats}}
 keenetic-xray rci {show|probe [url]|enable [url]|disable|token [<токен>|clear]}
 ```
 

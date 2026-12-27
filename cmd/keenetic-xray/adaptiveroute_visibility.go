@@ -75,8 +75,16 @@ func noteAdaptiveAction(a classifier.Action, now time.Time) string {
 		note := adaptiveroute.Note{Addr: a.IP, Tier: string(a.Tier), Reason: a.Reason, At: now}
 		switch a.Tier {
 		case classifier.TierProbation:
+			if a.Reason == classifier.ReasonProven {
+				note.Reason, note.Host = "", a.Name // as for TierConfirmed below
+				adaptiveroute.NoteAdded(note)
+				return fmt.Sprintf("adaptive-route: %s is of no use directly, so it stays [probation %s]", what, shortTTL(a.TTL))
+			}
 			adaptiveroute.RecordEvent(adaptiveroute.EventProbation, now)
-			note.Client, note.Proto, note.DPort = a.Flow.Src, a.Flow.Proto, a.Flow.DPort
+			if a.Reason == classifier.ReasonFrozen {
+				adaptiveroute.RecordEvent(adaptiveroute.EventFrozen, now)
+			}
+			note.Client, note.Proto, note.DPort, note.Host = a.Flow.Src, a.Flow.Proto, a.Flow.DPort, a.Name
 			adaptiveroute.NoteAdded(note)
 			line := fmt.Sprintf("adaptive-route: redirecting %s [probation %s: %s", what, shortTTL(a.TTL), a.Reason)
 			if f := flowText(a.Flow); f != "" {
@@ -86,7 +94,7 @@ func noteAdaptiveAction(a classifier.Action, now time.Time) string {
 		case classifier.TierConfirmed:
 			// The note keeps what originally tripped the address -- that is
 			// what the list is for; "it was judged good" is the tier itself.
-			note.Reason = ""
+			note.Reason, note.Host = "", a.Name
 			adaptiveroute.NoteAdded(note)
 			if a.Reason == classifier.ReasonOKRefresh {
 				return fmt.Sprintf("adaptive-route: refreshed %s [confirmed %s]", what, shortTTL(a.TTL))
@@ -105,6 +113,8 @@ func noteAdaptiveAction(a classifier.Action, now time.Time) string {
 			adaptiveroute.RecordEvent(adaptiveroute.EventFailed, now)
 		case classifier.ReasonExcluded:
 			adaptiveroute.RecordEvent(adaptiveroute.EventExcluded, now)
+		case classifier.ReasonWorksDirectly:
+			adaptiveroute.RecordEvent(adaptiveroute.EventCleared, now)
 		}
 		adaptiveroute.ForgetNote(a.IP)
 		if a.Reason == "" {
@@ -178,9 +188,10 @@ func summaryLineFor(h adaptiveroute.Counts) (line string, ok bool) {
 	if h.Quiet() {
 		return "", false
 	}
-	return fmt.Sprintf("adaptive-route: last hour: %d probations -> %d confirmed, %d lapsed without a verdict, %d failed; %d subnets widened, %d excluded",
+	return fmt.Sprintf("adaptive-route: last hour: %d probations -> %d confirmed, %d lapsed without a verdict, %d failed; %d subnets widened, %d excluded; %d checked directly: %d frozen, %d taken back, %d unclear",
 		h.Of(adaptiveroute.EventProbation), h.Of(adaptiveroute.EventConfirmed), h.Of(adaptiveroute.EventLapsed),
-		h.Of(adaptiveroute.EventFailed), h.Of(adaptiveroute.EventBlock), h.Of(adaptiveroute.EventExcluded)), true
+		h.Of(adaptiveroute.EventFailed), h.Of(adaptiveroute.EventBlock), h.Of(adaptiveroute.EventExcluded),
+		h.Of(adaptiveroute.EventCheck), h.Of(adaptiveroute.EventFrozen), h.Of(adaptiveroute.EventCleared), h.Of(adaptiveroute.EventUnclear)), true
 }
 
 // applyExclusionChange enforces a never-route list the classify loop just saw

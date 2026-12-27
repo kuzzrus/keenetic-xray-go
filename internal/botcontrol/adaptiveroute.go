@@ -96,6 +96,7 @@ func (h *RouterHandler) adaptiveRouteShow(ctx context.Context) (string, error) {
 	} else {
 		b.WriteString(", укрупнение блоков: выкл")
 	}
+	b.WriteString("\n" + a.DirectCheckRU())
 	b.WriteString(l7sniLine)
 
 	if !keenetic.Available() {
@@ -347,6 +348,19 @@ func (h *RouterHandler) adaptiveRouteSetBlockThreshold(args []string) (string, e
 		return "укрупнение блоков отключено — в туннель будут попадать только точные подтверждённые адреса", nil
 	}
 	return fmt.Sprintf("порог укрупнения блока: %d адресов", n), nil
+}
+
+// adaptiveRouteSetCheck switches the direct checks
+// (AdaptiveRoute.DisableDirectCheck), live like the settings around it.
+func (h *RouterHandler) adaptiveRouteSetCheck(args []string) (string, error) {
+	if len(args) != 1 || (args[0] != "on" && args[0] != "off") {
+		return "", fmt.Errorf("usage: adrt_check <on|off>")
+	}
+	h.Config.AdaptiveRoute.DisableDirectCheck = args[0] == "off"
+	if err := h.Config.Save(h.ConfigPath); err != nil {
+		return "", err
+	}
+	return h.Config.AdaptiveRoute.DirectCheckRU(), nil
 }
 
 // adaptiveRouteSetKnownRangeWidth caps how wide a promoted block may

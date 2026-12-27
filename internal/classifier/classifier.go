@@ -25,6 +25,9 @@ const (
 	// it, so connections already caught in the redirect must not linger --
 	// the next attempt has to go direct.
 	ActionDeleteConntrackDst
+	// ActionCheckDirect: try to reach IP past the tunnel, on Flow's port and
+	// under Name, and hand the outcome to ClrChecked.
+	ActionCheckDirect
 )
 
 // Action is one external effect a classification pass wants applied.
@@ -47,6 +50,11 @@ type Action struct {
 	// the dataplane treats every tier alike.
 	Tier   Tier
 	Reason string
+	// Name is the host name behind it, as far as a check needed one or has
+	// found one out. NameSure says that it is the one Flow itself had asked for,
+	// and not just one that was seen at the same address.
+	Name     string
+	NameSure bool
 }
 
 // Tier is which stage of the pipeline an ActionAddIP puts an address in.
@@ -74,6 +82,9 @@ const (
 	ReasonOKRefresh     = "ok-refresh"      // ClrJudge: still answering near expiry, TTL extended
 	ReasonBlockWiden    = "block-widen"     // ClrBlockPromote
 	ReasonExcluded      = "excluded"        // ClrPurgeExcluded: the operator excluded it
+	ReasonFrozen        = "frozen"          // ClrChecked: connections to it get stuck after the first packets
+	ReasonProven        = "proven"          // ClrChecked: on probation, and the direct path is of no use
+	ReasonWorksDirectly = "works-directly"  // ClrChecked: the direct path is fine
 
 	// ReasonQUICNoReply is no longer given to anything (see ClrFast); kept for
 	// what an agent of an older version still reports.
@@ -91,7 +102,9 @@ func promoteTest(cfg *Config, state *State, f Flow, now time.Time, reason string
 	i := protoIndex(f.L4Proto == 17)
 	state.Test[i].add(f.Dst, now, cfg.TestTTL)
 	state.Watch[i].remove(f.Dst)
-	state.doubts[f.Dst] = doubt{begun: now, unsure: !sure, helped: state.doubts[f.Dst].helped}
+	helped := state.doubts[f.Dst].helped
+	state.doubts[f.Dst] = doubt{begun: now, unsure: !sure, helped: helped, again: !helped.IsZero()}
+	state.accuse(cfg, f, reason, now)
 	return []Action{
 		{Kind: ActionAddIP, IP: f.Dst, TTL: cfg.TestTTL, Flow: f, Tier: TierProbation, Reason: reason},
 		{Kind: ActionDeleteConntrack, Flow: f},
@@ -266,18 +279,20 @@ func ClrJudge(cfg *Config, state *State, flows []Flow, now time.Time) []Action {
 }
 
 // judgeTest judges an address on probation. An answer that may mean no more than
-// the end of an outage has to come twice (State.doubted). A failure while the
-// tunnel answered nobody else either may be the tunnel's own, and earns the short
-// cooldown only.
+// the end of an outage has to come twice (State.doubted), and while the direct
+// path is being checked (ClrCheck) no answer is enough: it would come from a site
+// that needs no tunnel just as well. A failure while the tunnel answered nobody
+// else either may be the tunnel's own, and earns the short cooldown only.
 func judgeTest(cfg *Config, state *State, i int, n tunnelNews, now time.Time) []Action {
 	if n.answered {
+		if state.awaited(n.dst, now) {
+			state.helped(n.dst, now)
+			return nil
+		}
 		if state.doubted(n.dst, now) {
 			return nil
 		}
-		state.drop(n.dst)
-		state.OK[i].add(n.dst, now, cfg.OKTTL)
-		state.OKSince[i][n.dst] = now // AR-05: see judgeOK's own doc comment
-		return []Action{{Kind: ActionAddIP, IP: n.dst, TTL: cfg.OKTTL, Tier: TierConfirmed, Reason: ReasonJudgedGood}}
+		return state.confirm(cfg, i, n.dst, now)
 	}
 
 	w := state.waited(cfg, n.dst, now)
@@ -293,6 +308,14 @@ func judgeTest(cfg *Config, state *State, i int, n tunnelNews, now time.Time) []
 	return []Action{{Kind: ActionRemoveIP, IP: n.dst, Reason: ReasonJudgedFailed}}
 }
 
+// confirm moves dst from probation to the confirmed ones.
+func (s *State) confirm(cfg *Config, i int, dst string, now time.Time) []Action {
+	s.drop(dst)
+	s.OK[i].add(dst, now, cfg.OKTTL)
+	s.OKSince[i][dst] = now // AR-05: see judgeOK's own doc comment
+	return []Action{{Kind: ActionAddIP, IP: dst, TTL: cfg.OKTTL, Tier: TierConfirmed, Reason: ReasonJudgedGood, Name: s.checks[dst].name}}
+}
+
 // judgeOK judges a confirmed address. It is dropped only for silence that the
 // tunnel was provably not responsible for (tunnelWait.proven): an outage must
 // not cost the addresses that were confirmed before it.
@@ -304,14 +327,14 @@ func judgeTest(cfg *Config, state *State, i int, n tunnelNews, now time.Time) []
 // window means any answer within the last stretch of an entry's
 // TTL extends it straight back out to a full new one, so a destination
 // with even occasional regular use in practice never reaches its own
-// expiry to get a chance at being tried DIRECT again -- there is no
-// separate, dedicated check for that recovery at all. Once the cap
+// expiry to get a chance at being tried DIRECT again. Once the cap
 // trips, judgeOK simply stops refreshing and lets the entry lapse on its
-// existing (already-granted) TTL on schedule: no early eviction, no
-// synthetic DIRECT probe traffic, nothing an operator would notice under
-// normal use. If it's genuinely still blocked, ClrFast/ClrSoft detect
-// and re-promote it the same way they did the first time, typically
-// within one soft_interval of the next real connection attempt.
+// existing (already-granted) TTL on schedule: no early eviction, nothing
+// an operator would notice under normal use. If it's genuinely still
+// blocked, ClrFast/ClrSoft detect and re-promote it the same way they did
+// the first time, typically within one soft_interval of the next real
+// connection attempt. A check that finds the direct path still useless
+// (ClrChecked) makes all that unnecessary and starts the clock anew.
 func judgeOK(cfg *Config, state *State, i int, n tunnelNews, now time.Time) []Action {
 	if !n.answered {
 		if w := state.waited(cfg, n.dst, now); w.proven < cfg.OKAnswerWait {
@@ -484,6 +507,11 @@ func ClrPurgeExcluded(cfg *Config, state *State, now time.Time) []Action {
 		actions = append(actions,
 			Action{Kind: ActionRemoveIP, IP: entry, Reason: ReasonExcluded},
 			Action{Kind: ActionDeleteConntrackDst, IP: entry, Reason: ReasonExcluded})
+	}
+	for addr := range state.checks {
+		if userExcludedDst(cfg, addr) {
+			delete(state.checks, addr)
+		}
 	}
 	for i := 0; i < 2; i++ {
 		// Watch and Cooldown entries were never in the ipset: drop them so

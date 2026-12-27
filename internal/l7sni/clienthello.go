@@ -7,7 +7,7 @@ import "encoding/binary"
 // Client Hello extension.
 type ClientHelloInfo struct {
 	// Host is the server_name, lowercased and validated (see
-	// normalizeHostname). Empty when the ClientHello has no usable
+	// NormalizeHostname). Empty when the ClientHello has no usable
 	// server_name: SNI is optional, and a client connecting straight to an
 	// IP sends none.
 	Host string
@@ -158,7 +158,7 @@ func parseServerNameList(data []byte) (string, bool) {
 		name := data[:nameLen]
 		data = data[nameLen:]
 		if nameType == nameTypeHostName {
-			return normalizeHostname(string(name))
+			return NormalizeHostname(string(name))
 		}
 	}
 	return "", false

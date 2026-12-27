@@ -34,7 +34,14 @@ func received(f Flow) int64 { return int64(f.RB) - int64(bareBytes(f.RP)) }
 // silent reports whether nothing but a handshake, ACKs or a reset came back.
 // Not the opposite of "received data": what falls between the two proves
 // neither.
-func silent(f Flow) bool { return f.RP <= maxBareReplies && received(f) <= 0 }
+//
+// An ACK weighs a little more when an earlier packet is missing, and that is what
+// comes back when a filter swallows the first half of a TLS hello and lets the
+// second pass. TCP options come in fours, unlike the 7 bytes of a TLS alert.
+func silent(f Flow) bool {
+	r := received(f)
+	return f.RP <= maxBareReplies && (r <= 0 || (r%4 == 0 && r < minAnswer))
+}
 
 // waiting reports whether the client has sent a SYN or a request that nothing
 // has answered yet.
@@ -128,6 +135,7 @@ type directFlow struct {
 	sent   time.Time // its latest packet from the client
 	before time.Time // the packet before that
 	got    time.Time // its latest reply
+	far    time.Time // the reply that no frozen connection would have got
 	asking time.Time // what it is waiting for an answer to; zero when it is not
 
 	// heard is State.alive as of the look before sent, see State.witnessed.
@@ -150,6 +158,9 @@ func (d *directWatch) see(key string, f Flow, fl directFlow, heard, now time.Tim
 	}
 	if isNew || replied {
 		fl.got = now
+	}
+	if f.RP > freezeLimit && fl.rp <= freezeLimit {
+		fl.far = now
 	}
 	// Of a TCP connection only data is a sign of life. Some that pass for
 	// direct ones here go to an interface of the router's own, such as Proxy0,
@@ -285,8 +296,13 @@ func (w tunnelWait) unproven(cfg *Config) bool { return w.proven < cfg.ProofWind
 type doubt struct {
 	begun  time.Time // the probation
 	unsure bool      // nobody else was being answered either when it went silent
-	helped time.Time // when it last answered through the tunnel all the same
+	proven bool      // a check has found the direct path useless, see ClrChecked: no doubt left
+	again  bool      // the tunnel had answered in the last probation, too
+	helped time.Time // when it last answered through the tunnel without getting confirmed
 }
+
+// answered reports whether it has done so during this probation.
+func (d doubt) answered() bool { return !d.helped.IsZero() && !d.helped.Before(d.begun) }
 
 // secondTry is how long the last answer of a doubted address is remembered for
 // the next probation: State.Expire forgets it after that. Browsers keep an idle
@@ -339,14 +355,18 @@ func (s *State) stillHelps(dst string, now time.Time) {
 // no coincidence any more: the second answer in a row counts.
 func (s *State) doubted(dst string, now time.Time) bool {
 	d := s.doubts[dst]
-	if !d.unsure && s.tunnel.trouble.Before(d.begun) {
+	if d.proven || d.again || (!d.unsure && s.tunnel.trouble.Before(d.begun)) {
 		return false
 	}
-	if !d.helped.IsZero() && d.helped.Before(d.begun) {
-		return false
-	}
+	s.helped(dst, now)
+	return true
+}
+
+// helped notes that dst, on probation, has answered through the tunnel, though
+// that is not enough yet.
+func (s *State) helped(dst string, now time.Time) {
+	d := s.doubts[dst]
 	d.helped = now
 	s.doubts[dst] = d
 	delete(s.tunnel.waits, dst)
-	return true
 }

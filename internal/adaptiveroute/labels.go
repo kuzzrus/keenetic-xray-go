@@ -66,6 +66,10 @@ func ReasonLabel(reason string) string {
 		return "укрупнение: несколько подтверждённых адресов в одной сети"
 	case classifier.ReasonExcluded:
 		return "исключён вручную"
+	case classifier.ReasonFrozen:
+		return "соединение замирает в самом начале"
+	case classifier.ReasonWorksDirectly:
+		return "работает и напрямую"
 	case ReasonRestored:
 		return "восстановлен после перезапуска демона"
 	case ReasonL7SNI:
@@ -121,6 +125,9 @@ func (c Counts) SummaryRU() string {
 	}
 	if n := c.Of(EventExcluded); n > 0 {
 		parts = append(parts, fmt.Sprintf("исключено %d", n))
+	}
+	if n := c.Of(EventCheck); n > 0 {
+		parts = append(parts, fmt.Sprintf("проверено напрямую %d (замирают %d, вернул напрямую %d)", n, c.Of(EventFrozen), c.Of(EventCleared)))
 	}
 	return strings.Join(parts, " · ")
 }

@@ -741,11 +741,174 @@ entries would have kept being refreshed for up to a day.
 
 - The freeze after the first 16 KB or so of an answer. The client has nothing
   more to say then, so nothing looks unanswered. Neither version catches it.
+  (The next section does.)
 - "The tunnel helps" is not "the direct path does not work". A healthy address
   that did go silent for a moment while others were answered, or one whose port
   80 is dead while its 443 is fine, is confirmed if somebody opens it within
-  that minute. That needs a direct attempt by the router itself.
-- A confirmed address is not rechecked before its time is up.
+  that minute. That needs a direct attempt by the router itself. (Next section.)
+- A confirmed address is not rechecked before its time is up. (Next section.)
 - Whether the counters of a direct connection keep moving once the router's
-  hardware NAT has taken it over is not known. If they do not, there are fewer
-  witnesses, and the line above turns up in the log more often than it should.
+  hardware NAT has taken it over. If they do not, there are fewer witnesses, and
+  the line above turns up in the log more often than it should. (On the one
+  router looked at they do, see the end of the next section.)
+
+## 2026-12-27 -- the router tries the direct path itself
+
+The section above ends with what the clients' own connections cannot show. For
+that the router now makes a connection of its own: `internal/directpath` is the
+check, `internal/classifier/check.go` decides who gets one and what follows,
+`cmd/keenetic-xray/adaptiveroute_check.go` runs them. It is on by default;
+`transport adaptive check off` or a button in the bot switches it off.
+
+**The freeze.** For addresses of most foreign hosting providers, Russian ISPs
+let 25 packets through in either direction of a TCP connection and drop the
+rest, without a reset. Some host names are exempt. The rule was worked out by
+others ([net4people/bbs#490](https://github.com/net4people/bbs/issues/490),
+[hyperion-cs/dpi-checkers](https://github.com/hyperion-cs/dpi-checkers)). What we
+measured on one provider's line:
+
+- It is the packets that count, not the bytes. Plain HTTP freezes after 27
+  outgoing ones, the handshake included, TLS mostly after 23 to 25. A request of
+  a hundred bytes is enough to run into it if it goes out in 40 pieces.
+- It is a matter of the address, not simply of the hoster: of four sites at
+  Hetzner two freeze, of two addresses of CloudFront one.
+- The kernel merges small writes while others are on their way
+  (`tcp_autocorking`), which spoils the count. Hence a pause of 2 ms between two
+  pieces, and `TCP_INFO` for what was really sent and acknowledged.
+
+**Blocking by name** on the same line swallows the TLS hello whole, so that not
+even an ACK comes back. Eleven names were tried with a hello of the size that
+Chrome sends, at two addresses each: nine are blocked, all of them in this way,
+and `tcp-stall` has that within a second. Two other ways are possible, and one
+of them turned up once: the answer breaks off after its first packets, and the
+connection looks like one with nothing more to say. The other is to drop only
+that half of the hello that has the name in it. The other half gets there, and
+its ACK reports the gap, which makes it heavier; `silent` now takes that for
+what it is.
+
+**The check** is one connection past the tunnel, under the name that the client
+had asked for: a TLS hello that fits into one packet, then `HEAD /` in 41
+packets, eight at a time.
+
+| verdict | what happened |
+|---|---|
+| `works` | at least 32 packets got through |
+| `frozen` | nothing was acknowledged for 2.5 s, two repeats included; a second connection to the same address was accepted meanwhile, and a repeat sent after that got lost as well |
+| `no-answer`, `reset` | the TLS handshake got stuck (while a second connection was accepted), or was reset |
+| `no-connect` | not even the attempt to connect was answered |
+| `unknown` | anything else: the server hung up early, speaks no TLS that we know, or accepts nothing new either |
+
+That takes well under a second when all is well, three to five when it ran into
+something. The second connection and the repeat after it are there for the short
+outages: with the line cut for 1.5 to 4 s in the middle of a check, waiting for
+silence alone said `frozen` or `no-answer` every time, and this way neither ever
+came up.
+
+Three run at a time, never two to one address: several handshakes in parallel
+are what some ISPs answer with [a block of its
+own](https://gist.github.com/hyperion-cs/8806631ae7c234abcd124e8b6430abde).
+
+**Who gets one**, the most urgent first, and only where the check would take the
+same way as the client (the replies in conntrack go to the address that the
+router itself would use):
+
+1. Direct connections that have been silent for 2 to 30 seconds after no more
+   than 27 replies. First those whose client is still sending or never got an
+   answer, then the others by how much they have received. Nothing is redirected
+   before the verdict. Most of them are merely idle, and then the site (address,
+   port, name) is left alone for 1, 6, 24 hours; for 10 minutes, 1, 6 hours if
+   the check could not tell. A site that a client has just got more than 27
+   packets from needs no check for an hour.
+2. Every address that has just been put on probation. `ClrJudge` waits up to
+   15 seconds for the verdict before it confirms one.
+3. Confirmed addresses in use: after 30 minutes, then twice per confirmation
+   (every 3 hours with the default 6).
+
+**What follows.**
+
+- `frozen` redirects the address and tears down its direct connections.
+- A blocked direct path makes a probation last 30 minutes instead of one and
+  removes all doubt: the first answer through the tunnel confirms it.
+- `works` takes the address out of the redirect. But the check has to have tried
+  what the client had complained about: for anything but a SYN without an answer
+  and a freeze, that takes the exact name, and a complaint about QUIC is never
+  answered that way. And it happens once in 24 hours per address: if the clients
+  get into trouble again after that, there is something about their connections
+  that ours do not have, and the tunnel has to show whether it helps.
+- `no-answer` and `reset` count only under a name that somebody has asked for,
+  since a server may well refuse a hello without one. For an address that is not
+  redirected yet it has to be the name of that very connection.
+- `no-connect` counts only if others were answered while the check still had an
+  attempt to connect to make: at the end of an outage they are answered as well,
+  but the last attempt has been lost by then.
+
+**The names** come from the L7 capture (`transport l7sni on`, no route lists
+needed). Without it the check goes out without a name, and what looks frozen
+gets a second try under the first name in the server's certificate, in case it is
+an exempt one.
+
+**Compared with the real thing**: 199 sites, tried from a machine behind the
+router of the same line. 180 work, 8 freeze, 1 does not answer, 3 are unknown. 7
+were reset: names that the provider blocks, and by the time the hello was
+repeated the router had redirected the address. Six of the frozen ones hang with
+curl as well, at the 9th to 11th of 32 small requests over one connection, and
+all the working ones tried that way answer all 32. Whatever could be checked in
+another way turned out right.
+
+**Measured** on the bench of the section above, with the freeze and the ways of
+blocking by name added to its provider. All 84 sites are opened in the same
+second, so the checks queue up; the client gives up on a page after 10 seconds
+and reloads it a second later. Twelve runs of this version, four of v0.32.133,
+and two of each with an outage.
+
+| | v0.32.133 | now |
+|---|---|---|
+| a page that freezes (3) | never opens | 22 s, the second reload |
+| the same at an address that also has an exempt name (3) | never opens | 11 s, the first reload; once the second |
+| an upload that freezes (1) | 11 s | 11 s |
+| the hello is acknowledged, the answer never comes (2) | never opens | 11 s, one time in four 22 s |
+| all is cut off right after the answer to the hello (2) | 11 s, one time in four 22 or 33 s | 11 s, one time in five 21 to 43 s |
+| only the half of the hello with the name in it is dropped (2) | 22 s | 2.6 s |
+| a reset in answer to the hello; the SYN dropped (1, 2) | 1.5 s, 2.4 s | 1.5 s, 2.4 s |
+| healthy sites in the tunnel at the end: with an exempt name (4), idle ones (60) | 0 | 0 |
+| ... that were out of order for their first seconds (4) | 4 | 0, five times 1 |
+| ... 58 s after a 20 s outage (80) | 62, 64 | 0, 0 |
+| a look at 1500 connections, on a PC | 1.41 ms, 1.12 MB of garbage | 1.33 ms, 0.83 MB |
+
+Those that stayed had been tried while they were still out of order, and get
+their next check after half an hour. A run comes to some 75 checks of 1.2 s
+each. With the capture off, the results are the same but for the hello that is
+acknowledged and never answered: that site stays closed.
+
+**On a real router** (aarch64, KeeneticOS 5.2, the capture on), 2026-12-27, as a
+separate program next to the running v0.32.133:
+
+- 65 addresses that v0.32.133 had confirmed, tried directly: 22 freeze, after
+  packet 18 to 27; 10 do not accept a connection; 4 swallow the hello; 14 work;
+  15 cannot be told without a name, most of them because the server refuses a
+  hello that has none.
+- 15 minutes of deciding what to do, without doing it: 12 checks, of 0.5 to 0.8 s
+  when all was well. Eleven were for connections that had fallen silent, ten of
+  them merely idle. The eleventh was frozen, after 22 replies, and the check had that
+  in 2.8 s; v0.32.133 had that same address on probation three times that day and
+  let it go again every time, twice because it could not rule out an outage. The
+  twelfth cleared an address that had not answered two SYNs; v0.32.133 confirmed
+  it for 6 hours.
+- The counters of connections that the system's NAT acceleration has taken over
+  (`[FASTNAT]` in conntrack) moved every second during a download.
+- A look at 700 connections takes 35 to 40 ms of processor time, more than half
+  of it for the kernel to print the table. Choosing what to check adds 0.5 ms.
+
+**What it still does not see:**
+
+- The first load of a frozen page hangs until the user reloads. The verdict
+  takes some five seconds, and the connection is beyond saving by then.
+- With the capture off: a hello that is acknowledged and never answered.
+- A path that treats the router differently from the devices behind it.
+- Whether an address that was confirmed before the daemon was restarted still
+  needs the tunnel. What was checked is not saved with the rest, so such an
+  address simply keeps its term.
+- Whether the counters look like this on every router, mipsel ones above all. If
+  hardware NAT keeps them from moving, a long download seems to fall silent
+  after a few packets. The check then finds that the site works, at the price of
+  one connection.

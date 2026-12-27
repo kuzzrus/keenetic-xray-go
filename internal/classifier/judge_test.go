@@ -138,7 +138,7 @@ func TestEvidence_Weights(t *testing.T) {
 		{"asked, acknowledged", tcpFlow("ESTABLISHED", 3, 60+52+569, 2, 60+52), true, true, false},
 		{"asked in three packets, acknowledged twice", tcpFlow("ESTABLISHED", 5, 60+52+3*1492, 3, 60+2*52), true, true, false},
 		{"the same without timestamps", tcpFlow("ESTABLISHED", 3, 52+40+557, 2, 52+40), true, true, false},
-		{"a hole reported in the ACKs", tcpFlow("ESTABLISHED", 5, 60+52+3*1492, 3, 60+64+64), true, false, false},
+		{"a hole reported in the ACKs", tcpFlow("ESTABLISHED", 5, 60+52+3*1492, 3, 60+64+64), true, true, false},
 		{"a TLS alert", tcpFlow("ESTABLISHED", 3, 60+52+569, 3, 60+52+59), true, false, false},
 		{"a ServerHello", tcpFlow("ESTABLISHED", 3, 60+52+569, 3, 60+52+1492), true, false, true},
 		{"a short HTTP answer, no timestamps", tcpFlow("ESTABLISHED", 3, 52+40+160, 3, 52+40+190), true, false, true},

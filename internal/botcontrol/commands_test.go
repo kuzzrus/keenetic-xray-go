@@ -756,6 +756,31 @@ func TestRouterHandler_AdaptiveRouteSetKnownRangeWidth_RejectsOutOfRange(t *test
 	}
 }
 
+func TestRouterHandler_AdaptiveRouteSetCheck(t *testing.T) {
+	h := &RouterHandler{Config: config.Default(), ConfigPath: filepath.Join(t.TempDir(), "c.json")}
+	for _, c := range []struct {
+		arg, says string
+		disabled  bool
+	}{{"off", "выкл", true}, {"on", "вкл", false}} {
+		out, err := h.Handle(context.Background(), Command{Action: ActionAdaptiveRouteSetCheck, Args: []string{c.arg}})
+		if err != nil || !strings.Contains(out, c.says) {
+			t.Fatalf("adrt_check %s = %q, %v", c.arg, out, err)
+		}
+		saved, err := config.Load(h.ConfigPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.AdaptiveRoute.DisableDirectCheck != c.disabled {
+			t.Errorf("adrt_check %s saved DisableDirectCheck = %v", c.arg, saved.AdaptiveRoute.DisableDirectCheck)
+		}
+	}
+	for _, args := range [][]string{nil, {"maybe"}, {"on", "off"}} {
+		if _, err := h.Handle(context.Background(), Command{Action: ActionAdaptiveRouteSetCheck, Args: args}); err == nil {
+			t.Errorf("adrt_check with args=%v should have errored", args)
+		}
+	}
+}
+
 func TestRouterHandler_AdaptiveRouteOn_RefusesWhenSusaninConfigured(t *testing.T) {
 	orig := susaninConfiguredFn
 	t.Cleanup(func() { susaninConfiguredFn = orig })

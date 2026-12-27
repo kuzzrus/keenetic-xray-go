@@ -6,7 +6,7 @@ import "strings"
 // (RFC 1035: 255 octets on the wire, 253 as text without the root dot).
 const maxHostnameLen = 253
 
-// normalizeHostname lowercases a name taken off the wire, drops one
+// NormalizeHostname lowercases a name taken off the wire, drops one
 // trailing dot and reports whether what is left is usable as a hostname:
 // 1..253 bytes of [a-z0-9._-]. Anything else -- a stray byte, an IPv6
 // literal in a Host header, a name cut off mid-way -- is rejected rather
@@ -20,7 +20,7 @@ const maxHostnameLen = 253
 // Same rule HydraRoute Neo applies to every name its L7 channel extracts
 // (host_copy); the character set is its, the reasoning is spelled out
 // here because it is the part that matters for a log that people read.
-func normalizeHostname(s string) (string, bool) {
+func NormalizeHostname(s string) (string, bool) {
 	s = strings.TrimSuffix(strings.ToLower(s), ".")
 	if s == "" || len(s) > maxHostnameLen {
 		return "", false

@@ -748,8 +748,9 @@ entries would have kept being refreshed for up to a day.
   that minute. That needs a direct attempt by the router itself. (Next section.)
 - A confirmed address is not rechecked before its time is up. (Next section.)
 - Whether the counters of a direct connection keep moving once the router's
-  hardware NAT has taken it over is not known. If they do not, there are fewer
-  witnesses, and the line above turns up in the log more often than it should.
+  hardware NAT has taken it over. If they do not, there are fewer witnesses, and
+  the line above turns up in the log more often than it should. (On the one
+  router looked at they do, see the end of the next section.)
 
 ## 2026-12-27 -- the router tries the direct path itself
 
@@ -879,6 +880,24 @@ their next check after half an hour. A run comes to some 75 checks of 1.2 s
 each. With the capture off, the results are the same but for the hello that is
 acknowledged and never answered: that site stays closed.
 
+**On a real router** (aarch64, kernel 4.9-ndm, hardware NAT on, the capture on),
+2026-12-27, as a separate program next to the running v0.32.133:
+
+- 65 addresses that v0.32.133 had confirmed, tried directly: 22 freeze, after
+  packet 18 to 27; 10 do not accept a connection; 4 swallow the hello; 14 work;
+  15 cannot be told without a name, most of them because the server refuses a
+  hello that has none.
+- 15 minutes of deciding what to do, without doing it: 12 checks, of 0.5 s when
+  all was well. Eleven were for connections that had fallen silent, ten of them
+  merely idle. The eleventh was frozen, after 22 replies, and the check had that
+  in 2.8 s; v0.32.133 had that same address on probation three times that day and
+  let it go again every time, unable to rule out an outage. The twelfth cleared
+  an address that had not answered two SYNs. v0.32.133 confirmed it for 6 hours.
+- The counters of accelerated connections (`[FASTNAT]` in conntrack) are up to
+  date every second.
+- A look at 700 connections takes 35 to 40 ms of processor time, more than half
+  of it for the kernel to print the table. Choosing what to check adds 0.5 ms.
+
 **What it still does not see:**
 
 - The first load of a frozen page hangs until the user reloads. The verdict
@@ -888,7 +907,7 @@ acknowledged and never answered: that site stays closed.
 - Whether an address that was confirmed before the daemon was restarted still
   needs the tunnel. What was checked is not saved with the rest, so such an
   address simply keeps its term.
-- Whether the counters of a frozen connection look like this on every router. If
+- Whether the counters look like this on every router, mipsel ones above all. If
   hardware NAT keeps them from moving, a long download seems to fall silent
   after a few packets. The check then finds that the site works, at the price of
   one connection.

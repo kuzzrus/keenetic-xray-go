@@ -81,8 +81,21 @@ func (s *checkSim) accuse(reason string) (asked Action) {
 func (s *checkSim) answer(a Action, v directpath.Verdict, name string, sure bool) []Action {
 	a.Name, a.NameSure = name, sure
 	return ClrChecked(s.cfg, s.state, CheckResult{
-		Asked: a, Got: directpath.Result{Verdict: v, Name: name}, Began: s.now.Add(-time.Second),
+		Asked: a, Got: directpath.Result{Verdict: v, Name: name},
 	}, s.now)
+}
+
+// othersAnswered lets the four seconds pass that a check takes to give up on
+// connecting. From from until to, others are being answered.
+func (s *checkSim) othersAnswered(from, to time.Duration) {
+	began := s.now
+	for i := 100; s.now.Sub(began) < 4*time.Second; i++ {
+		if at := s.now.Sub(began); at >= from && at < to {
+			s.tick(elsewhere(i))
+		} else {
+			s.tick()
+		}
+	}
 }
 
 func (s *checkSim) wantOne(got []Action, kind ActionKind, tier Tier, reason string, ttl time.Duration) {
@@ -419,6 +432,7 @@ func TestClrChecked_Proven(t *testing.T) {
 	for _, verdict := range []directpath.Verdict{directpath.Frozen, directpath.NoAnswer, directpath.Reset, directpath.NoConnect} {
 		s := newCheckSim(t)
 		a := s.accuse(ReasonTCPStall)
+		s.othersAnswered(0, 4*time.Second)
 		s.wantOne(s.answer(a, verdict, "site.example", true), ActionAddIP, TierProbation, ReasonProven, s.cfg.ProvenTTL)
 		s.now = s.now.Add(s.cfg.ProvenTTL - time.Minute)
 		s.wantOne(s.tick(toward(answeredFlow(3), blockedDst, 41000)), ActionAddIP, TierConfirmed, ReasonJudgedGood, s.cfg.OKTTL)
@@ -455,16 +469,56 @@ func TestClrChecked_NoAnswerToNobodyInParticular(t *testing.T) {
 	}
 }
 
-// With the internet gone, nobody answers anything.
+// With the internet gone, nobody answers anything. And when it comes back just
+// as the check gives up, the last attempt to connect was made too early for it.
 func TestClrChecked_NoConnectNeedsAWitness(t *testing.T) {
-	s := newCheckSim(t)
-	a := s.accuse(ReasonSilentSYN)
-	s.idle(5 * time.Second)
-	s.wantNothing(s.answer(a, directpath.NoConnect, "", false), "nobody else was being answered")
-	s.wantTier(blockedDst, TierProbation)
-	if d := s.state.doubts[blockedDst]; d.proven {
-		t.Error("taken for proof")
+	for _, c := range []struct {
+		name     string
+		from, to time.Duration // when the others are being answered
+		want     bool
+	}{
+		{"nobody", 0, 0, false},
+		{"all along", 0, 4 * time.Second, true},
+		{"up to the start", 0, 500 * time.Millisecond, false},
+		{"in time for the last attempt", 2 * time.Second, 4 * time.Second, true},
+		{"too late for the last attempt", 3 * time.Second, 4 * time.Second, false},
+	} {
+		s := newCheckSim(t)
+		a := s.accuse(ReasonSilentSYN)
+		s.othersAnswered(c.from, c.to)
+		s.answer(a, directpath.NoConnect, "", false)
+		s.wantTier(blockedDst, TierProbation)
+		if got := s.state.doubts[blockedDst].proven; got != c.want {
+			t.Errorf("%s: proven = %v, want %v", c.name, got, c.want)
+		}
 	}
+}
+
+// Nobody else is online, so the first probation leaves a doubt, and a check
+// without a name cannot dispel it. The second answer in a row does.
+func TestClrChecked_SecondAnswerInARowCounts(t *testing.T) {
+	s := newCheckSim(t)
+	for round := 1; round <= 2; round++ {
+		var a Action
+		for i := 0; i < 20 && a.IP == ""; i++ {
+			s.tick(leaving(accused[ReasonSilentSYN](i)))
+			if len(s.asked) == 1 {
+				a = s.asked[0]
+			}
+		}
+		if a.IP != blockedDst || !s.state.doubts[blockedDst].unsure {
+			t.Fatalf("setup, round %d: asked %+v, doubt %+v", round, a, s.state.doubts[blockedDst])
+		}
+		s.wantNothing(s.tick(toward(answeredFlow(3), blockedDst, uint(41000+round))), "the check has the last word")
+		s.answer(a, directpath.NoAnswer, "", false)
+		s.tick(toward(answeredFlow(6), blockedDst, uint(41000+round)))
+		if round == 1 {
+			s.wantTier(blockedDst, TierProbation)
+			s.idle(s.cfg.TestTTL + pauseProbation[0]) // so that the next one gets checked, too
+			s.wantTier(blockedDst, "")
+		}
+	}
+	s.wantTier(blockedDst, TierConfirmed)
 }
 
 func TestClrChecked_WorksDirectly(t *testing.T) {

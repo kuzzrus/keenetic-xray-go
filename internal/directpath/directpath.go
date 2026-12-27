@@ -29,6 +29,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/kuzzrus/keenetic-xray-go/internal/l7sni"
 )
 
 // Target is what to connect to.
@@ -155,20 +157,27 @@ func (c *Checker) try(ctx context.Context, t Target) (r Result, server string) {
 		return c.send(ctx, t, conn, conn), ""
 	}
 	tc := tls.Client(conn, tlsConfig(t.Name))
+	// Should the answer take its time, see whether the internet is there at all:
+	// now, and at the first attempt, for the hello will be repeated after that.
+	accepted := make(chan bool, 1)
+	second := time.AfterFunc(c.Answer/4, func() { accepted <- c.stillConnects(ctx, t, c.Answer/4) })
+	defer second.Stop()
 	_ = conn.SetDeadline(time.Now().Add(c.Answer))
 	if err := tc.HandshakeContext(ctx); err != nil {
-		return c.noHandshake(ctx, t, err), ""
+		return c.noHandshake(ctx, err, accepted), ""
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return c.send(ctx, t, conn, tc), certName(tc.ConnectionState())
 }
 
-// certName is the first host name in the server's certificate.
+// certName is the first host name in the server's certificate, "" if that is not
+// one: nobody has vouched for it, and it goes into the log.
 func certName(s tls.ConnectionState) string {
 	if len(s.PeerCertificates) == 0 || len(s.PeerCertificates[0].DNSNames) == 0 {
 		return ""
 	}
-	return strings.TrimPrefix(s.PeerCertificates[0].DNSNames[0], "*.")
+	name, _ := l7sni.NormalizeHostname(strings.TrimPrefix(s.PeerCertificates[0].DNSNames[0], "*."))
+	return name
 }
 
 // send sends a request to server in pieces and watches conn, the TCP connection
@@ -183,23 +192,9 @@ func (c *Checker) send(ctx context.Context, t Target, conn, server net.Conn) Res
 			time.Sleep(c.Pause)
 			continue
 		}
-		w, ok := c.arrived(ctx, conn, &through)
-		switch {
-		case !ok:
-			return unknown("the kernel does not say what became of the packets")
-		case !w.open:
-			return carried(through, "the server hung up")
-		case w.unacked == 0:
-			continue
-		case ctx.Err() != nil:
-			return unknown("stopped")
-		case !c.stillConnects(ctx, t):
-			return unknown("stuck, but new connections are not accepted either")
+		if r, ended := c.arrived(ctx, t, conn, &through); ended {
+			return r
 		}
-		if w, _ := c.wire(conn); w.unacked == 0 {
-			return unknown("stuck for a while, then went on")
-		}
-		return Result{Verdict: Frozen, Detail: fmt.Sprintf("nothing got through after packet %d", through)}
 	}
 	return carried(through, "")
 }
@@ -223,8 +218,9 @@ func (c *Checker) connect(ctx context.Context, t Target) (net.Conn, error) {
 	return c.dial(ctx, net.JoinHostPort(t.IP, strconv.FormatUint(uint64(t.Port), 10)))
 }
 
-// noHandshake says what a failed TLS handshake means.
-func (c *Checker) noHandshake(ctx context.Context, t Target, err error) Result {
+// noHandshake says what a failed TLS handshake means. accepted tells whether
+// another connection was accepted while it was stuck.
+func (c *Checker) noHandshake(ctx context.Context, err error, accepted <-chan bool) Result {
 	switch {
 	case ctx.Err() != nil:
 		return unknown("stopped")
@@ -232,15 +228,17 @@ func (c *Checker) noHandshake(ctx context.Context, t Target, err error) Result {
 		return Result{Verdict: Reset, Detail: "reset in answer to the TLS hello"}
 	case !isTimeout(err):
 		return unknown("TLS: %s", cause(err))
-	case !c.stillConnects(ctx, t):
+	case !<-accepted:
 		return unknown("the TLS handshake got stuck, but new connections are not accepted either")
 	}
 	return Result{Verdict: NoAnswer, Detail: "the TLS handshake got stuck"}
 }
 
-// stillConnects reports whether the server accepts another connection: with the
-// connection to the provider gone, it would not.
-func (c *Checker) stillConnects(ctx context.Context, t Target) bool {
+// stillConnects reports whether the server accepts another connection within
+// this time: with the connection to the provider gone, it would not.
+func (c *Checker) stillConnects(ctx context.Context, t Target, within time.Duration) bool {
+	ctx, cancel := context.WithTimeout(ctx, within)
+	defer cancel()
 	conn, err := c.connect(ctx, t)
 	if err != nil {
 		return false
@@ -249,29 +247,53 @@ func (c *Checker) stillConnects(ctx context.Context, t Target) bool {
 	return true
 }
 
-// arrived waits until everything sent has been acknowledged. It gives up once
-// nothing at all has been for c.Quiet, two repeats included. ok is false when
-// the kernel does not tell. through is raised to the number of packets that have
-// got there.
-func (c *Checker) arrived(ctx context.Context, conn net.Conn, through *int) (w wireState, ok bool) {
-	var acked uint64
-	since := time.Now()
-	for {
-		if w, ok = c.wire(conn); ok && w.retries == 0 { // the kernel merges what it repeats, and the count is off
+// arrived waits until everything sent has been acknowledged. If that does not
+// happen, or cannot be told, ended is true and r says why. through is raised to
+// the number of packets that have got there.
+//
+// The connection counts as frozen once nothing at all has been acknowledged for
+// c.Quiet, two repeats included. A moment without internet looks like that, too,
+// so another connection has to be accepted meanwhile, and a repeat sent after
+// that has to get lost as well.
+func (c *Checker) arrived(ctx context.Context, t Target, conn net.Conn, through *int) (r Result, ended bool) {
+	var (
+		acked    uint64
+		accepted bool      // the other connection was, since the latest acknowledgement
+		before   int       // the repeats until then
+		repeated time.Time // when the first one after that was seen
+	)
+	for since := time.Now(); ; {
+		w, ok := c.wire(conn)
+		if ok && w.retries == 0 { // the kernel merges what it repeats, and the count is off
 			*through = max(*through, w.sent-w.unacked)
 		}
-		if !ok || w.unacked == 0 {
-			return w, ok
-		}
-		if w.acked > acked {
-			acked, since = w.acked, time.Now()
-		}
-		if quiet := time.Since(since); (quiet >= c.Quiet && w.retries >= 2) || quiet >= 2*c.Quiet {
-			return w, true
+		quiet := time.Since(since)
+		switch {
+		case !ok:
+			return unknown("the kernel does not say what became of the packets"), true
+		case !w.open:
+			return carried(*through, "the server hung up"), true
+		case w.unacked == 0:
+			return r, false
+		case ctx.Err() != nil:
+			return unknown("stopped"), true
+		case w.acked > acked:
+			acked, since, accepted, repeated = w.acked, time.Now(), false, time.Time{}
+		case !accepted && quiet >= c.Quiet/4:
+			if !c.stillConnects(ctx, t, c.Connect) {
+				return unknown("stuck, but new connections are not accepted either"), true
+			}
+			w, _ = c.wire(conn)
+			accepted, before = true, w.retries
+		case accepted && repeated.IsZero() && w.retries > before:
+			repeated = time.Now()
+		case quiet >= c.Quiet && w.retries >= 2 && !repeated.IsZero() && time.Since(repeated) >= c.Quiet/5:
+			return Result{Verdict: Frozen, Detail: fmt.Sprintf("nothing got through after packet %d", *through)}, true
+		case quiet >= 4*c.Quiet:
+			return unknown("stuck, but too few repeats to be sure"), true
 		}
 		select {
 		case <-ctx.Done():
-			return w, true
 		case <-time.After(5 * time.Millisecond):
 		}
 	}

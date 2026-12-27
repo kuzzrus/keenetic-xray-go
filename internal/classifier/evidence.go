@@ -297,6 +297,7 @@ type doubt struct {
 	begun  time.Time // the probation
 	unsure bool      // nobody else was being answered either when it went silent
 	proven bool      // a check has found the direct path useless, see ClrChecked: no doubt left
+	again  bool      // the tunnel had answered in the last probation, too
 	helped time.Time // when it last answered through the tunnel without getting confirmed
 }
 
@@ -354,10 +355,7 @@ func (s *State) stillHelps(dst string, now time.Time) {
 // no coincidence any more: the second answer in a row counts.
 func (s *State) doubted(dst string, now time.Time) bool {
 	d := s.doubts[dst]
-	if d.proven || (!d.unsure && s.tunnel.trouble.Before(d.begun)) {
-		return false
-	}
-	if !d.helped.IsZero() && d.helped.Before(d.begun) {
+	if d.proven || d.again || (!d.unsure && s.tunnel.trouble.Before(d.begun)) {
 		return false
 	}
 	s.helped(dst, now)

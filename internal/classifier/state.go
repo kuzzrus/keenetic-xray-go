@@ -87,9 +87,9 @@ type State struct {
 	tunnel  tunnelWatch
 	doubts  map[string]doubt // by address, those on probation or lately so
 
-	checks   map[string]check     // by address, those accused of something: see ClrCheck
-	idle     map[site]pause       // these work, though connections to them may look stuck
-	checking map[string]time.Time // by address, the checks under way, since when
+	checks   map[string]check    // by address, those accused of something: see ClrCheck
+	idle     map[site]pause      // these work, though connections to them may look stuck
+	checking map[string]checkRun // by address, the checks under way
 }
 
 // NewState returns an empty, ready-to-use State.
@@ -100,7 +100,7 @@ func NewState() *State {
 
 		checks:   map[string]check{},
 		idle:     map[site]pause{},
-		checking: map[string]time.Time{},
+		checking: map[string]checkRun{},
 	}
 	for i := 0; i < 2; i++ {
 		s.Test[i] = ttlSet{}

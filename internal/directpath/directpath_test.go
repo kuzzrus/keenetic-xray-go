@@ -3,6 +3,7 @@ package directpath
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"log"
@@ -46,6 +47,7 @@ type network struct {
 	freezeAt int   // packets that get through; 0 is no limit
 	exempt   int32 // connections from this one on have no limit; 0 is none
 	recovers bool  // a freeze ends when somebody opens another connection
+	slow     bool  // ... or some time later, at the next repeat
 	merges   int   // writes the kernel makes one packet of
 	mute     bool  // the kernel does not tell
 	resets   bool  // a frozen connection gets reset in the end
@@ -61,11 +63,15 @@ func (n *network) wire(c net.Conn) (wireState, bool) {
 	if n.mute {
 		return w, false
 	}
-	if gone := l.stuck; !gone.IsZero() && !(n.recovers && n.dials.Load() > 1) {
+	over := n.dials.Load() > 1 && (n.recovers || (n.slow && time.Since(l.stuck) > 25*time.Millisecond))
+	if gone := l.stuck; !gone.IsZero() && !over {
 		if n.resets && time.Since(gone) > 5*time.Millisecond {
 			return wireState{sent: w.sent}, true
 		}
-		w.unacked, w.retries = l.sent-n.freezeAt, 3
+		w.unacked, w.retries = l.sent-n.freezeAt, int(time.Since(gone)/(5*time.Millisecond))
+		if n.slow { // the next one is a long way off
+			w.retries = min(w.retries, 1)
+		}
 	}
 	w.acked = uint64(w.sent - w.unacked)
 	return w, true
@@ -79,7 +85,7 @@ func (n *network) checker(t *testing.T, server string) (*Checker, Target) {
 	}
 	p, _ := strconv.Atoi(port)
 	c := New()
-	c.Connect, c.Answer, c.Quiet, c.Pause = 300*time.Millisecond, 300*time.Millisecond, 30*time.Millisecond, 0
+	c.Connect, c.Answer, c.Quiet, c.Pause = 300*time.Millisecond, 1200*time.Millisecond, 30*time.Millisecond, 0
 	c.dial = func(ctx context.Context, addr string) (net.Conn, error) {
 		k := n.dials.Add(1)
 		if n.dialsOK > 0 && k > n.dialsOK {
@@ -245,9 +251,11 @@ func TestNotFrozen(t *testing.T) {
 		detail string
 	}{
 		"the internet went down in the middle": {&network{freezeAt: 25, dialsOK: 1}, Unknown, "not accepted either"},
-		"a stall that ended by itself":         {&network{freezeAt: 25, recovers: true}, Unknown, "went on"},
-		"the server lost patience":             {&network{freezeAt: 25, resets: true}, Unknown, "the server hung up"},
-		"the kernel does not tell":             {&network{mute: true}, Unknown, "the kernel does not say"},
+		"a stall that ended by itself":         {&network{freezeAt: 25, recovers: true}, Works, "packets got through"},
+		// New connections are accepted again before the old one has noticed.
+		"a moment without internet": {&network{freezeAt: 25, slow: true}, Works, "packets got through"},
+		"the server lost patience":  {&network{freezeAt: 25, resets: true}, Unknown, "the server hung up"},
+		"the kernel does not tell":  {&network{mute: true}, Unknown, "the kernel does not say"},
 		// Merged into fewer packets than the freeze lets through, the request
 		// proves nothing by getting there.
 		"too few packets": {&network{merges: 3}, Unknown, "packets got through"},
@@ -257,6 +265,19 @@ func TestNotFrozen(t *testing.T) {
 			c, target := tc.net.checker(t, addr)
 			check(t, c, target, tc.want, tc.detail)
 		})
+	}
+}
+
+// Whoever runs the server decides what its certificate says.
+func TestCertName(t *testing.T) {
+	for in, want := range map[string]string{
+		"Example.com": "example.com", "*.example.com": "example.com",
+		"a\tb.example": "", "a.example\nadaptive-route: no longer redirecting": "", "": "",
+	} {
+		got := certName(tls.ConnectionState{PeerCertificates: []*x509.Certificate{{DNSNames: []string{in}}}})
+		if got != want {
+			t.Errorf("%q: %q, want %q", in, got, want)
+		}
 	}
 }
 

@@ -792,14 +792,19 @@ packets, eight at a time.
 | verdict | what happened |
 |---|---|
 | `works` | at least 32 packets got through |
-| `frozen` | nothing was acknowledged for 2.5 s, two repeats included, while a second connection to the same address was accepted |
-| `no-answer`, `reset` | the TLS handshake got stuck, or was reset |
+| `frozen` | nothing was acknowledged for 2.5 s, two repeats included; a second connection to the same address was accepted meanwhile, and a repeat sent after that got lost as well |
+| `no-answer`, `reset` | the TLS handshake got stuck (while a second connection was accepted), or was reset |
 | `no-connect` | not even the attempt to connect was answered |
 | `unknown` | anything else: the server hung up early, speaks no TLS that we know, or accepts nothing new either |
 
-That takes well under a second when all is well, three to four when it ran into
-something. Three run at a time, never two to one address: several handshakes in
-parallel are what some ISPs answer with [a block of its
+That takes well under a second when all is well, three to five when it ran into
+something. The second connection and the repeat after it are there for the short
+outages: with the line cut for 1.5 to 4 s in the middle of a check, waiting for
+silence alone said `frozen` or `no-answer` every time, and this way neither ever
+came up.
+
+Three run at a time, never two to one address: several handshakes in parallel
+are what some ISPs answer with [a block of its
 own](https://gist.github.com/hyperion-cs/8806631ae7c234abcd124e8b6430abde).
 
 **Who gets one**, the most urgent first, and only where the check would take the
@@ -832,7 +837,9 @@ router itself would use):
 - `no-answer` and `reset` count only under a name that somebody has asked for,
   since a server may well refuse a hello without one. For an address that is not
   redirected yet it has to be the name of that very connection.
-- `no-connect` counts only if others were answered in the meantime.
+- `no-connect` counts only if others were answered while the check still had an
+  attempt to connect to make: at the end of an outage they are answered as well,
+  but the last attempt has been lost by then.
 
 **The names** come from the L7 capture (`transport l7sni on`, no route lists
 needed). Without it the check goes out without a name, and what looks frozen
@@ -850,7 +857,7 @@ another way turned out right.
 **Measured** on the bench of the section above, with the freeze and the ways of
 blocking by name added to its provider. All 84 sites are opened in the same
 second, so the checks queue up; the client gives up on a page after 10 seconds
-and reloads it a second later. Eight runs of this version, four of v0.32.133,
+and reloads it a second later. Twelve runs of this version, four of v0.32.133,
 and two of each with an outage.
 
 | | v0.32.133 | now |
@@ -863,7 +870,7 @@ and two of each with an outage.
 | only the half of the hello with the name in it is dropped (2) | 22 s | 2.6 s |
 | a reset in answer to the hello; the SYN dropped (1, 2) | 1.5 s, 2.4 s | 1.5 s, 2.4 s |
 | healthy sites in the tunnel at the end: with an exempt name (4), idle ones (60) | 0 | 0 |
-| ... that were out of order for their first seconds (4) | 4 | 0, twice 1 |
+| ... that were out of order for their first seconds (4) | 4 | 0, five times 1 |
 | ... 58 s after a 20 s outage (80) | 62, 64 | 0, 0 |
 | a look at 1500 connections, on a PC | 1.41 ms, 1.12 MB of garbage | 1.33 ms, 0.83 MB |
 
@@ -878,6 +885,9 @@ acknowledged and never answered: that site stays closed.
   takes some five seconds, and the connection is beyond saving by then.
 - With the capture off: a hello that is acknowledged and never answered.
 - A path that treats the router differently from the devices behind it.
+- Whether an address that was confirmed before the daemon was restarted still
+  needs the tunnel. What was checked is not saved with the rest, so such an
+  address simply keeps its term.
 - Whether the counters of a frozen connection look like this on every router. If
   hardware NAT keeps them from moving, a long download seems to fall silent
   after a few packets. The check then finds that the site works, at the price of

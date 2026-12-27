@@ -4,7 +4,11 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
+	"os/signal"
 	"path/filepath"
+	"runtime"
+	"syscall"
 	"testing"
 	"time"
 
@@ -119,11 +123,10 @@ func TestDirectChecks_Start(t *testing.T) {
 		return directpath.Result{Verdict: directpath.Works, Name: t.Name}
 	}
 	a := classifier.Action{Kind: classifier.ActionCheckDirect, IP: ip4(testServer), Flow: flowTo(testServer, 40000), Name: "site.example", NameSure: true}
-	before := time.Now()
 	d.start(context.Background(), a)
 	select {
 	case r := <-d.results:
-		if r.Asked != a || r.Got.Verdict != directpath.Works || r.Began.Before(before) {
+		if r.Asked != a || r.Got.Verdict != directpath.Works {
 			t.Errorf("result = %+v for %+v", r, a)
 		}
 	case <-time.After(5 * time.Second):
@@ -183,6 +186,16 @@ func TestNoteDirectCheck(t *testing.T) {
 func TestTransportAdaptiveCheck(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "c.json")
 	t.Setenv("KEENETIC_XRAY_CONFIG", path)
+	// The daemon's other half, the bot's handler, has to hear of it, too.
+	told := make(chan os.Signal, 2)
+	if runtime.GOOS == "windows" { // no signals there
+		t.Setenv("KEENETIC_XRAY_PID_FILE", filepath.Join(t.TempDir(), "none"))
+	} else {
+		writePIDFile(t, os.Getpid())
+		withProcessName(t, func(int) string { return "keenetic-xray" })
+		signal.Notify(told, syscall.SIGHUP)
+		t.Cleanup(func() { signal.Stop(told) })
+	}
 	cfg := config.Default()
 	for _, arg := range []string{"off", "on"} {
 		if err := transportAdaptive(cfg, []string{"check", arg}); err != nil {
@@ -194,6 +207,13 @@ func TestTransportAdaptiveCheck(t *testing.T) {
 		}
 		if saved.AdaptiveRoute.DisableDirectCheck != (arg == "off") {
 			t.Errorf("check %s saved DisableDirectCheck = %v", arg, saved.AdaptiveRoute.DisableDirectCheck)
+		}
+		if runtime.GOOS != "windows" {
+			select {
+			case <-told:
+			case <-time.After(2 * time.Second):
+				t.Errorf("check %s: the daemon was not told", arg)
+			}
 		}
 	}
 	for _, args := range [][]string{{"check"}, {"check", "maybe"}, {"check", "on", "off"}} {

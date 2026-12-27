@@ -102,7 +102,8 @@ func promoteTest(cfg *Config, state *State, f Flow, now time.Time, reason string
 	i := protoIndex(f.L4Proto == 17)
 	state.Test[i].add(f.Dst, now, cfg.TestTTL)
 	state.Watch[i].remove(f.Dst)
-	state.doubts[f.Dst] = doubt{begun: now, unsure: !sure, helped: state.doubts[f.Dst].helped}
+	helped := state.doubts[f.Dst].helped
+	state.doubts[f.Dst] = doubt{begun: now, unsure: !sure, helped: helped, again: !helped.IsZero()}
 	state.accuse(cfg, f, reason, now)
 	return []Action{
 		{Kind: ActionAddIP, IP: f.Dst, TTL: cfg.TestTTL, Flow: f, Tier: TierProbation, Reason: reason},

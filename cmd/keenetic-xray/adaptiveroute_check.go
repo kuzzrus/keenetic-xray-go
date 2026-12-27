@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -51,8 +53,9 @@ func (d *directChecks) settings(cfg *config.Config, clsCfg *classifier.Config) {
 	}
 }
 
-// adaptiveRouteCheck is `transport adaptive check {on|off}`. The daemon reads the
-// setting on its next tick, so there is nothing to restart.
+// adaptiveRouteCheck is `transport adaptive check {on|off}`. The classify loop
+// reads the setting on its next tick, but the bot's handler has a copy of the
+// config of its own, and would undo this with the next thing it saves.
 func adaptiveRouteCheck(cfg *config.Config, args []string) error {
 	if len(args) != 1 || (args[0] != "on" && args[0] != "off") {
 		return fmt.Errorf("usage: keenetic-xray transport adaptive check <on|off>")
@@ -62,6 +65,7 @@ func adaptiveRouteCheck(cfg *config.Config, args []string) error {
 		return err
 	}
 	fmt.Println(cfg.AdaptiveRoute.DirectCheckRU())
+	applyDaemonChange(bufio.NewReader(os.Stdin), true)
 	return nil
 }
 
@@ -71,8 +75,7 @@ func (d *directChecks) start(ctx context.Context, a classifier.Action) {
 	go func() {
 		cctx, cancel := context.WithTimeout(ctx, directCheckTimeout)
 		defer cancel()
-		r := classifier.CheckResult{Asked: a, Began: time.Now()}
-		r.Got = d.check(cctx, directpath.Target{IP: a.IP, Port: a.Flow.DPort, Name: a.Name})
+		r := classifier.CheckResult{Asked: a, Got: d.check(cctx, directpath.Target{IP: a.IP, Port: a.Flow.DPort, Name: a.Name})}
 		select {
 		case d.results <- r:
 		case <-ctx.Done():

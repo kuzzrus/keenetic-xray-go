@@ -50,8 +50,22 @@ var (
 type CheckResult struct {
 	Asked Action
 	Got   directpath.Result
-	Began time.Time
 }
+
+// checkRun is a check under way.
+type checkRun struct {
+	since time.Time
+	// witnessed: somebody was being answered while it still had an attempt to
+	// connect to make, so there was a way to the internet for that one.
+	witnessed bool
+}
+
+// An answer that a look shows may have come at any time since the look before,
+// and the last attempt to connect is made after three seconds.
+const (
+	witnessFrom  = time.Second
+	witnessUntil = 2500 * time.Millisecond
+)
 
 // check is what State knows about the direct path to an address that has been
 // accused of something.
@@ -112,7 +126,7 @@ func (s *State) accuse(cfg *Config, f Flow, reason string, now time.Time) {
 func (s *State) awaited(dst string, now time.Time) bool {
 	c, ok := s.checks[dst]
 	return ok && c.same == 0 && now.Sub(s.doubts[dst].begun) < holdVerdict &&
-		(!s.checking[dst].IsZero() || !now.Before(c.until))
+		(!s.checking[dst].since.IsZero() || !now.Before(c.until))
 }
 
 // stuck reports whether c may have been cut off: the client has asked for
@@ -163,17 +177,21 @@ func ClrCheck(cfg *Config, state *State, flows []Flow, now time.Time) []Action {
 		return nil
 	}
 	state.look(cfg, flows, now)
-	for dst, since := range state.checking {
-		if now.Sub(since) > checkLost {
+	for dst, run := range state.checking {
+		switch at := state.alive().Sub(run.since); {
+		case now.Sub(run.since) > checkLost:
 			delete(state.checking, dst)
+		case at >= witnessFrom && at <= witnessUntil:
+			run.witnessed = true
+			state.checking[dst] = run
 		}
 	}
 	var actions []Action
 	ask := func(a Action, p pause) {
-		if now.Before(p.until) || !state.checking[a.IP].IsZero() || len(state.checking) >= cfg.MaxChecks {
+		if now.Before(p.until) || !state.checking[a.IP].since.IsZero() || len(state.checking) >= cfg.MaxChecks {
 			return
 		}
-		state.checking[a.IP] = now
+		state.checking[a.IP] = checkRun{since: now}
 		actions = append(actions, a)
 	}
 	var stuck []directConn
@@ -216,6 +234,7 @@ func ClrCheck(cfg *Config, state *State, flows []Flow, now time.Time) []Action {
 // ClrChecked acts on what a check has found.
 func ClrChecked(cfg *Config, state *State, r CheckResult, now time.Time) []Action {
 	dst, verdict := r.Asked.IP, r.Got.Verdict
+	run := state.checking[dst]
 	delete(state.checking, dst)
 	if isExcludedDst(cfg, dst) {
 		return nil // by now
@@ -245,8 +264,9 @@ func ClrChecked(cfg *Config, state *State, r CheckResult, now time.Time) []Actio
 		// A server that is not told whom the hello is for may well refuse it.
 		blocked = c.name != ""
 	case directpath.NoConnect:
-		// The address's fault only if others were being answered meanwhile.
-		blocked = state.alive().After(r.Began)
+		// The address's fault only if others were being answered meanwhile, and
+		// not just those at home, see witnessed.
+		blocked = run.witnessed && state.tunnel.trouble.Before(run.since)
 	}
 
 	switch {

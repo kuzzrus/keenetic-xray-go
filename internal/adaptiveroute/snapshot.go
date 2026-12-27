@@ -22,6 +22,7 @@ type Snapshot struct {
 	At      time.Time     `json:"at"`
 	Stats   StatsSnapshot `json:"stats"`
 	Notes   []Note        `json:"notes"`
+	Sites   []KnownSite   `json:"sites,omitempty"`
 }
 
 // Lookup returns the note for addr, for JoinEntries.
@@ -39,7 +40,7 @@ func (s *Snapshot) Lookup(addr string) (Note, bool) {
 
 // WriteSnapshot publishes the current counters and notes to path, atomically.
 func WriteSnapshot(path string, now time.Time) error {
-	snap := Snapshot{Version: snapshotVersion, At: now, Stats: Stats(now), Notes: allNotes()}
+	snap := Snapshot{Version: snapshotVersion, At: now, Stats: Stats(now), Notes: allNotes(), Sites: KnownSites()}
 	data, err := json.Marshal(snap)
 	if err != nil {
 		return err

@@ -745,6 +745,14 @@ type AdaptiveRouteConfig struct {
 	// Live within one tick, like OKTTLHours.
 	DisableDirectCheck bool `json:"disable_direct_check,omitempty"`
 
+	// DisableNames keeps the router from remembering the names of the sites that
+	// have turned out to be blocked (internal/classifier's names.go), and from
+	// listening to DNS answers for it (internal/dnswatch). false (the zero value)
+	// has it on: whatever address such a site moves to is in the tunnel before
+	// anybody connects to it. Switching it off forgets the names. Live within one
+	// tick, like OKTTLHours.
+	DisableNames bool `json:"disable_names,omitempty"`
+
 	// BlockThreshold overrides internal/classifier.Config.BlockThreshold:
 	// how many individually-confirmed addresses inside the same network
 	// (BlockCIDRBits, a /24) must accumulate before ClrBlockPromote
@@ -827,6 +835,14 @@ func (a AdaptiveRouteConfig) DirectCheckRU() string {
 		return "проверка прямого пути: выкл — роутер судит только по соединениям клиентов"
 	}
 	return "проверка прямого пути: вкл — роутер сам пробует открыть подозрительные адреса мимо туннеля"
+}
+
+// NamesRU is DirectCheckRU for the memory for sites.
+func (a AdaptiveRouteConfig) NamesRU() string {
+	if a.DisableNames {
+		return "память на сайты: выкл — каждый новый адрес заблокированного сайта роутер проверяет заново"
+	}
+	return "память на сайты: вкл — если сайт уже был заблокирован, его новые адреса уходят в туннель сразу"
 }
 
 func (a AdaptiveRouteConfig) EffectivePort() int {

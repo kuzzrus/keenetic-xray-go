@@ -33,13 +33,19 @@ type persistedState struct {
 	Version            int
 	Test, OK, Cooldown [2]ttlSet
 	Names              map[string]KnownName `json:",omitempty"`
+	Unused             map[string]string    `json:",omitempty"` // the site by address, for those in Test that ClrNamed has put there
 }
 
 // SaveState writes state's Test/OK/Cooldown sets to path as JSON,
 // atomically (temp file + rename, same convention as config.Save) so a
 // crash mid-write never leaves a corrupt file.
 func SaveState(path string, state *State) error {
-	ps := persistedState{Version: stateVersion, Test: state.Test, OK: state.OK, Cooldown: state.Cooldown, Names: state.names}
+	ps := persistedState{Version: stateVersion, Test: state.Test, OK: state.OK, Cooldown: state.Cooldown, Names: state.names, Unused: map[string]string{}}
+	for addr := range state.Test[0] {
+		if site := state.WaitingFor(addr); site != "" {
+			ps.Unused[addr] = site
+		}
+	}
 	data, err := json.MarshalIndent(ps, "", "  ")
 	if err != nil {
 		return err
@@ -84,6 +90,11 @@ func LoadState(path string) (*State, error) {
 	}
 	for name, k := range ps.Names {
 		state.names[name] = k // KnownNames knows how long they are good for
+	}
+	for addr, site := range ps.Unused {
+		if state.Test[0].has(addr, now) {
+			state.doubts[addr] = waitingFor(site, now)
+		}
 	}
 	return state, nil
 }

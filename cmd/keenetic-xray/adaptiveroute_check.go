@@ -4,9 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
-	"net"
 	"os"
-	"sync"
 	"time"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/adaptiveroute"
@@ -17,8 +15,7 @@ import (
 
 // The router trying the direct path itself: internal/classifier picks the
 // addresses and draws the conclusions, internal/directpath does the connecting,
-// and this file stands between the two. The host names come from the L7 capture,
-// if it is on.
+// and this file stands between the two.
 
 const (
 	// maxDirectChecks is how many addresses are tried at a time. One takes a
@@ -31,14 +28,12 @@ const (
 // directChecks runs the checks that the classifier asks for.
 type directChecks struct {
 	check   func(context.Context, directpath.Target) directpath.Result
-	names   *hostNames
 	results chan classifier.CheckResult
 }
 
-func newDirectChecks(names *hostNames) *directChecks {
+func newDirectChecks() *directChecks {
 	return &directChecks{
 		check:   directpath.New().Check,
-		names:   names,
 		results: make(chan classifier.CheckResult, maxDirectChecks),
 	}
 }
@@ -46,10 +41,9 @@ func newDirectChecks(names *hostNames) *directChecks {
 // settings applies the operator's choice, and the way that a check would take
 // right now, to clsCfg.
 func (d *directChecks) settings(cfg *config.Config, clsCfg *classifier.Config) {
-	clsCfg.NameOf = d.names.of
-	clsCfg.MaxChecks, clsCfg.WANAddr = 0, ""
-	if !cfg.AdaptiveRoute.DisableDirectCheck {
-		clsCfg.MaxChecks, clsCfg.WANAddr = maxDirectChecks, directpath.LocalAddr()
+	clsCfg.MaxChecks, clsCfg.WANAddr = maxDirectChecks, directpath.LocalAddr()
+	if cfg.AdaptiveRoute.DisableDirectCheck {
+		clsCfg.MaxChecks = 0
 	}
 }
 
@@ -100,73 +94,4 @@ func noteDirectCheck(r classifier.CheckResult, now time.Time) string {
 	}
 	return fmt.Sprintf("adaptive-route: tried %s%s directly, port %d: %s, %s [%.1fs]",
 		r.Asked.IP, site, r.Asked.Flow.DPort, r.Got.Verdict, r.Got.Detail, r.Got.Took.Seconds())
-}
-
-// clientNames is what the L7 capture has seen lately, for the direct checks.
-var clientNames = newHostNames()
-
-const (
-	hostNamesKeep       = time.Hour
-	hostNamesPerAddress = 8 // browsers open six connections at once
-	hostNamesAddresses  = 1024
-)
-
-// hostNames remembers which sites the LAN clients have asked which address for.
-type hostNames struct {
-	mu   sync.Mutex
-	seen map[string][]hostNameSeen // by address, the latest first
-}
-
-type hostNameSeen struct {
-	name, client string
-	sport        uint
-	at           time.Time
-}
-
-func newHostNames() *hostNames { return &hostNames{seen: map[string][]hostNameSeen{}} }
-
-// saw notes that a connection from src:sport to dst has asked for name.
-func (h *hostNames) saw(src, dst [4]byte, sport uint16, name string, now time.Time) {
-	addr := net.IP(dst[:]).String()
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if _, known := h.seen[addr]; !known && len(h.seen) >= hostNamesAddresses {
-		h.makeRoom(now)
-	}
-	list := append([]hostNameSeen{{name: name, client: net.IP(src[:]).String(), sport: uint(sport), at: now}}, h.seen[addr]...)
-	h.seen[addr] = list[:min(len(list), hostNamesPerAddress)]
-}
-
-// makeRoom drops what is too old to be of use, and one more address if that
-// was nothing.
-func (h *hostNames) makeRoom(now time.Time) {
-	oldest, at := "", now
-	for addr, list := range h.seen {
-		switch latest := list[0].at; {
-		case now.Sub(latest) > hostNamesKeep:
-			delete(h.seen, addr)
-		case !latest.After(at):
-			oldest, at = addr, latest
-		}
-	}
-	if len(h.seen) >= hostNamesAddresses {
-		delete(h.seen, oldest)
-	}
-}
-
-// of returns the name that f asked for, or else the latest one that anybody has
-// asked f's destination for; sure tells the two apart.
-func (h *hostNames) of(f classifier.Flow) (name string, sure bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	list := h.seen[f.Dst]
-	for _, s := range list {
-		if s.client == f.Src && s.sport == f.SPort {
-			return s.name, true
-		}
-	}
-	if len(list) == 0 || time.Since(list[0].at) > hostNamesKeep {
-		return "", false
-	}
-	return list[0].name, false
 }

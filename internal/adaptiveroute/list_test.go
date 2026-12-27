@@ -120,10 +120,11 @@ func TestSweepExcluded(t *testing.T) {
 		"add keenetic_xray_adaptive 31.13.72.0/24 timeout 900\n"+
 		"add keenetic_xray_adaptive 77.88.0.0/18 timeout 900\n")
 	NoteAdded(Note{Addr: "8.8.8.8", Tier: TierConfirmed, At: time.Now()})
+	NoteAdded(Note{Addr: "1.1.1.1", Tier: TierL7SNI, Host: "example.com", At: time.Now()})
 
-	ex := parseExclusions("8.8.8.0/28\n31.13.72.9\n")
+	ex := parseExclusions("8.8.8.0/28\n31.13.72.9\nwww.example.com\n")
 	var cleaned []string
-	removed, err := SweepExcluded(context.Background(), "keenetic_xray_adaptive", ex,
+	removed, err := SweepExcluded(context.Background(), "keenetic_xray_adaptive", ex, LookupNote,
 		func(_ context.Context, m string) { cleaned = append(cleaned, m) })
 	if err != nil {
 		t.Fatal(err)
@@ -146,13 +147,25 @@ func TestSweepExcluded(t *testing.T) {
 	}
 }
 
+func TestSweepExcluded_Sites(t *testing.T) {
+	resetStats()
+	t.Cleanup(resetStats)
+	stubIPSet(t, "add s 1.1.1.1 timeout 40\nadd s 1.1.1.2 timeout 40\nadd s 1.1.1.3 timeout 40\n")
+	NoteAdded(Note{Addr: "1.1.1.2", Tier: TierNamed, Host: "www.example.com", At: time.Now()})
+	NoteAdded(Note{Addr: "1.1.1.3", Tier: TierNamed, Host: "example.org", At: time.Now()})
+	removed, err := SweepExcluded(context.Background(), "s", parseExclusions("example.com\n"), LookupNote, nil)
+	if err != nil || strings.Join(removed, ",") != "1.1.1.2" {
+		t.Errorf("removed %v, %v, want the address that is there for the excluded site", removed, err)
+	}
+}
+
 func TestSweepExcluded_EmptyListTouchesNothing(t *testing.T) {
 	ran := stubIPSet(t, "add keenetic_xray_adaptive 1.1.1.1\n")
-	removed, err := SweepExcluded(context.Background(), "keenetic_xray_adaptive", &Exclusions{}, nil)
+	removed, err := SweepExcluded(context.Background(), "keenetic_xray_adaptive", &Exclusions{}, LookupNote, nil)
 	if err != nil || len(removed) != 0 || len(*ran) != 0 {
 		t.Errorf("removed %v, err %v, ipset calls %q; want nothing", removed, err, *ran)
 	}
-	if removed, err := SweepExcluded(context.Background(), "x", nil, nil); err != nil || removed != nil {
+	if removed, err := SweepExcluded(context.Background(), "x", nil, LookupNote, nil); err != nil || removed != nil {
 		t.Errorf("nil list: %v, %v", removed, err)
 	}
 }
@@ -168,7 +181,7 @@ func TestSweepExcluded_ReportsTheFirstFailureButKeepsGoing(t *testing.T) {
 		*ran = append(*ran, strings.Join(args, " "))
 		return nil
 	}
-	removed, err := SweepExcluded(context.Background(), "s", parseExclusions("1.1.1.0/24\n"), nil)
+	removed, err := SweepExcluded(context.Background(), "s", parseExclusions("1.1.1.0/24\n"), LookupNote, nil)
 	if err == nil {
 		t.Error("want the first failure reported")
 	}
@@ -199,9 +212,9 @@ func TestFormatLeft(t *testing.T) {
 
 func TestLabelsCoverEveryReasonTheClassifierEmits(t *testing.T) {
 	for _, r := range []string{
-		"silent-syn", "closed-no-reply", "quic-no-reply", "tcp-stall", "late-stall",
+		"first-syn", "silent-syn", "closed-no-reply", "quic-no-reply", "tcp-stall", "late-stall",
 		"judged-good", "judged-failed", "ok-failed", "ok-refresh", "block-widen", "excluded",
-		"frozen", "works-directly",
+		"frozen", "works-directly", "known-name",
 		ReasonRestored, ReasonL7SNI,
 	} {
 		if got := ReasonLabel(r); got == r || got == "" {
@@ -211,7 +224,7 @@ func TestLabelsCoverEveryReasonTheClassifierEmits(t *testing.T) {
 	if got := ReasonLabel("something-new"); got != "something-new" {
 		t.Errorf("an unknown reason should pass through, got %q", got)
 	}
-	for _, tier := range []string{TierProbation, TierConfirmed, TierBlock, TierL7SNI, ""} {
+	for _, tier := range []string{TierProbation, TierConfirmed, TierBlock, TierNamed, TierL7SNI, ""} {
 		if TierLabel(tier) == "" || TierIcon(tier) == "" {
 			t.Errorf("tier %q has no label or icon", tier)
 		}
@@ -246,12 +259,47 @@ func TestCountsSummaryRU(t *testing.T) {
 	if got := c.SummaryRU(); !strings.HasSuffix(got, "· исключено 2 · проверено напрямую 20 (замирают 3, вернул напрямую 1)") {
 		t.Errorf("SummaryRU with direct checks = %q", got)
 	}
+	c[EventNamed] = 7
+	if got := c.SummaryRU(); !strings.HasSuffix(got, "(замирают 3, вернул напрямую 1) · по памяти 7") {
+		t.Errorf("SummaryRU with known sites = %q", got)
+	}
 	if (Counts{}).Quiet() != true || c.Quiet() {
 		t.Error("Quiet misreports")
 	}
 }
 
 // --- snapshot ---
+
+func TestKnownSites(t *testing.T) {
+	resetStats()
+	t.Cleanup(resetStats)
+	now := time.Date(2026, 12, 28, 20, 0, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "snap.json")
+	written := func(sites ...KnownSite) bool {
+		t.Helper()
+		SetKnownSites(sites)
+		wrote, err := SnapshotIfDirty(path, now, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wrote
+	}
+	a, b := KnownSite{"a.example.com", now}, KnownSite{"b.example.com", now.Add(-time.Hour)}
+	if written() {
+		t.Error("published, with nothing to say")
+	}
+	if !written(a, b) || written(a, b) {
+		t.Error("want it published once for the same list")
+	}
+	snap, err := ReadSnapshot(path)
+	if err != nil || len(snap.Sites) != 2 || snap.Sites[0].Name != a.Name || !snap.Sites[1].Proven.Equal(b.Proven) {
+		t.Errorf("%+v, %v", snap, err)
+	}
+	b.Proven = now
+	if !written(a, b) || !written() || len(KnownSites()) != 0 {
+		t.Error("want every change published")
+	}
+}
 
 func TestSnapshot_RoundTrip(t *testing.T) {
 	resetStats()

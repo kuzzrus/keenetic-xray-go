@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"os"
 	"os/signal"
@@ -16,107 +15,26 @@ import (
 	"github.com/kuzzrus/keenetic-xray-go/internal/classifier"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/directpath"
-	"github.com/kuzzrus/keenetic-xray-go/internal/l7sni/l7snitest"
 )
 
 func ip4(a [4]byte) string { return net.IP(a[:]).String() }
 
-func flowTo(dst [4]byte, sport uint) classifier.Flow {
-	return classifier.Flow{L4Proto: 6, Proto: "tcp", Src: ip4(testClient), Dst: ip4(dst), SPort: sport, DPort: 443}
-}
-
-func TestHostNames(t *testing.T) {
-	h, now := newHostNames(), time.Now()
-	other := [4]byte{93, 184, 216, 35}
-	want := func(f classifier.Flow, name string, sure bool) {
-		t.Helper()
-		if got, gotSure := h.of(f); got != name || gotSure != sure {
-			t.Errorf("of(%s:%d) = %q, %v, want %q, %v", f.Dst, f.SPort, got, gotSure, name, sure)
-		}
-	}
-	want(flowTo(testServer, 1), "", false)
-
-	for i := range hostNamesPerAddress {
-		h.saw(testClient, testServer, uint16(1+i), fmt.Sprintf("site%d.example", i+1), now)
-	}
-	latest := fmt.Sprintf("site%d.example", hostNamesPerAddress)
-	want(flowTo(testServer, 1), "site1.example", true) // its own name
-	want(flowTo(testServer, 99), latest, false)
-	want(flowTo(other, 1), "", false)
-	elsewhere := flowTo(testServer, 1)
-	elsewhere.Src = "192.168.1.6"
-	want(elsewhere, latest, false) // another client's port 1
-
-	h.saw(testClient, testServer, 50, "new.example", now)
-	want(flowTo(testServer, 1), "new.example", false) // pushed out by the latest ones
-
-	h.saw(testClient, other, 7, "old.example", now.Add(-hostNamesKeep-time.Minute))
-	want(flowTo(other, 7), "old.example", true) // the connection may be as old as that
-	want(flowTo(other, 8), "", false)
-}
-
-func TestHostNames_StaySmall(t *testing.T) {
-	h, now := newHostNames(), time.Now()
-	addr := func(i int) [4]byte { return [4]byte{93, 184, byte(i >> 8), byte(i)} }
-	for i := range hostNamesAddresses {
-		h.saw(testClient, addr(i), 1, "site.example", now.Add(time.Duration(i)*time.Millisecond))
-	}
-	h.saw(testClient, addr(0), 1, "again.example", now.Add(time.Minute))
-	h.saw(testClient, addr(5000), 1, "new.example", now.Add(time.Minute))
-	if len(h.seen) != hostNamesAddresses {
-		t.Errorf("%d addresses, want no more than %d", len(h.seen), hostNamesAddresses)
-	}
-	for i, want := range map[int]bool{0: true, 1: false, 2: true, 5000: true} {
-		if _, got := h.seen[ip4(addr(i))]; got != want {
-			t.Errorf("address %d is known: %v, want %v -- the one not seen for longest has to go", i, got, want)
-		}
-	}
-	h.saw(testClient, addr(6000), 1, "later.example", now.Add(2*hostNamesKeep))
-	if len(h.seen) != 1 {
-		t.Errorf("%d addresses, want the old ones gone", len(h.seen))
-	}
-}
-
-// The names come from the L7 capture, whatever it does with them otherwise.
-func TestHandler_RemembersNamesForTheDirectChecks(t *testing.T) {
-	r := newRig(t)
-	r.h.names = newHostNames()
-	r.h.now = time.Now
-	r.feed(clientHelloPacket("tls.example", 443), tcpSnap())
-	if name, sure := r.h.names.of(flowTo(testServer, 54321)); name != "tls.example" || !sure {
-		t.Errorf("name = %q, %v after a TLS hello", name, sure)
-	}
-	r.feed(rawTCPv4(testClient, testServer, 54322, 80, 1, nil, []byte("GET / HTTP/1.1\r\nHost: http.example\r\n\r\n")), tcpSnap())
-	if name, sure := r.h.names.of(flowTo(testServer, 54322)); name != "http.example" || !sure {
-		t.Errorf("name = %q, %v after an HTTP request", name, sure)
-	}
-	r.feed(quicPacket(l7snitest.RFC9001ClientInitial()), quicSnap(config.L7SNIQUICObserve))
-	if name, sure := r.h.names.of(flowTo(testServer, 52000)); name != "example.com" || !sure {
-		t.Errorf("name = %q, %v after a QUIC hello", name, sure)
-	}
-}
-
 func TestDirectChecks_Settings(t *testing.T) {
-	names := newHostNames()
-	names.saw(testClient, testServer, 40000, "site.example", time.Now())
-	d, cfg := newDirectChecks(names), config.Default()
+	d, cfg := newDirectChecks(), config.Default()
 	var cls classifier.Config
 	d.settings(cfg, &cls)
 	if cls.MaxChecks != maxDirectChecks || cls.WANAddr != directpath.LocalAddr() {
 		t.Errorf("by default: %d checks from %q", cls.MaxChecks, cls.WANAddr)
 	}
-	if name, sure := cls.NameOf(flowTo(testServer, 40000)); name != "site.example" || !sure {
-		t.Errorf("the classifier is told %q, %v about the name", name, sure)
-	}
 	cfg.AdaptiveRoute.DisableDirectCheck = true
 	d.settings(cfg, &cls)
-	if cls.MaxChecks != 0 || cls.WANAddr != "" {
+	if cls.MaxChecks != 0 || cls.WANAddr != directpath.LocalAddr() {
 		t.Errorf("switched off: %d checks from %q", cls.MaxChecks, cls.WANAddr)
 	}
 }
 
 func TestDirectChecks_Start(t *testing.T) {
-	d := newDirectChecks(newHostNames())
+	d := newDirectChecks()
 	var asked directpath.Target
 	d.check = func(_ context.Context, t directpath.Target) directpath.Result {
 		asked = t

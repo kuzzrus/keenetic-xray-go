@@ -58,7 +58,7 @@ func flowText(f classifier.Flow) string {
 
 // noteAdaptiveAction records what one applied Action means -- the counters
 // the bot status shows, the per-address note its list shows -- and returns
-// the log line for it ("" for plumbing such as a conntrack delete). Call it
+// the log line for it ("" for what is not worth one). Call it
 // only for an action that actually took effect.
 //
 // The line keeps its old first words ("adaptive-route: redirecting <addr>")
@@ -87,10 +87,20 @@ func noteAdaptiveAction(a classifier.Action, now time.Time) string {
 			note.Client, note.Proto, note.DPort, note.Host = a.Flow.Src, a.Flow.Proto, a.Flow.DPort, a.Name
 			adaptiveroute.NoteAdded(note)
 			line := fmt.Sprintf("adaptive-route: redirecting %s [probation %s: %s", what, shortTTL(a.TTL), a.Reason)
+			if a.Reason == classifier.ReasonKnownName {
+				adaptiveroute.RecordEvent(adaptiveroute.EventNamed, now)
+				line += " " + a.Name
+			}
 			if f := flowText(a.Flow); f != "" {
 				line += ", client " + f
 			}
 			return line + "]"
+		case classifier.TierNamed:
+			// Nobody has connected to it yet, and most of them nobody ever
+			// will. No news, then.
+			note.Client, note.Host = a.Flow.Src, a.Name
+			adaptiveroute.NoteAdded(note)
+			return ""
 		case classifier.TierConfirmed:
 			// The note keeps what originally tripped the address -- that is
 			// what the list is for; "it was judged good" is the tier itself.
@@ -121,6 +131,10 @@ func noteAdaptiveAction(a classifier.Action, now time.Time) string {
 			return "adaptive-route: no longer redirecting " + what
 		}
 		return fmt.Sprintf("adaptive-route: no longer redirecting %s [%s]", what, a.Reason)
+	case classifier.ActionRemember:
+		return fmt.Sprintf("adaptive-route: %s is blocked: remembered, wherever it moves to is redirected right away", a.Name)
+	case classifier.ActionForget:
+		return fmt.Sprintf("adaptive-route: %s is forgotten [%s]", a.Name, a.Reason)
 	}
 	return ""
 }
@@ -164,9 +178,14 @@ func liveInState(state *classifier.State, addr string, now time.Time) bool {
 func seedAdaptiveNotes(state *classifier.State, now time.Time) {
 	for i := 0; i < 2; i++ {
 		for addr, exp := range state.Test[i] {
-			if exp.After(now) {
-				adaptiveroute.NoteIfAbsent(adaptiveroute.Note{Addr: addr, Tier: adaptiveroute.TierProbation, Reason: adaptiveroute.ReasonRestored, At: now})
+			if !exp.After(now) {
+				continue
 			}
+			note := adaptiveroute.Note{Addr: addr, Tier: adaptiveroute.TierProbation, Reason: adaptiveroute.ReasonRestored, At: now}
+			if site := state.WaitingFor(addr); site != "" {
+				note.Tier, note.Reason, note.Host = adaptiveroute.TierNamed, classifier.ReasonKnownName, site
+			}
+			adaptiveroute.NoteIfAbsent(note)
 		}
 		for addr, exp := range state.OK[i] {
 			if exp.After(now) {
@@ -188,10 +207,11 @@ func summaryLineFor(h adaptiveroute.Counts) (line string, ok bool) {
 	if h.Quiet() {
 		return "", false
 	}
-	return fmt.Sprintf("adaptive-route: last hour: %d probations -> %d confirmed, %d lapsed without a verdict, %d failed; %d subnets widened, %d excluded; %d checked directly: %d frozen, %d taken back, %d unclear",
+	return fmt.Sprintf("adaptive-route: last hour: %d probations -> %d confirmed, %d lapsed without a verdict, %d failed; %d subnets widened, %d excluded; %d checked directly: %d frozen, %d taken back, %d unclear; %d to remembered sites",
 		h.Of(adaptiveroute.EventProbation), h.Of(adaptiveroute.EventConfirmed), h.Of(adaptiveroute.EventLapsed),
 		h.Of(adaptiveroute.EventFailed), h.Of(adaptiveroute.EventBlock), h.Of(adaptiveroute.EventExcluded),
-		h.Of(adaptiveroute.EventCheck), h.Of(adaptiveroute.EventFrozen), h.Of(adaptiveroute.EventCleared), h.Of(adaptiveroute.EventUnclear)), true
+		h.Of(adaptiveroute.EventCheck), h.Of(adaptiveroute.EventFrozen), h.Of(adaptiveroute.EventCleared), h.Of(adaptiveroute.EventUnclear),
+		h.Of(adaptiveroute.EventNamed)), true
 }
 
 // applyExclusionChange enforces a never-route list the classify loop just saw
@@ -210,7 +230,7 @@ func applyExclusionChange(ctx context.Context, cfg *classifier.Config, state *cl
 
 	sctx, cancel := context.WithTimeout(ctx, adaptiveExclusionSweepTimeout)
 	defer cancel()
-	removed, err := adaptiveroute.SweepExcluded(sctx, adaptiveRouteIPSet, ex, keenetic.DeleteConntrackToward)
+	removed, err := adaptiveroute.SweepExcluded(sctx, adaptiveRouteIPSet, ex, adaptiveroute.LookupNote, keenetic.DeleteConntrackToward)
 	for _, m := range removed {
 		adaptiveroute.RecordEvent(adaptiveroute.EventExcluded, now)
 		logf("adaptive-route: no longer redirecting %s [%s]", m, classifier.ReasonExcluded)
@@ -258,6 +278,9 @@ func printAdaptiveList(w io.Writer, entries []adaptiveroute.Entry, snap *adaptiv
 		if t.L7SNI > 0 {
 			fmt.Fprintf(w, " · по имени %d", t.L7SNI)
 		}
+		if t.Named > 0 {
+			fmt.Fprintf(w, " · по памяти, ещё не нужны %d", t.Named)
+		}
 		if t.Unknown > 0 {
 			fmt.Fprintf(w, " · без пометки %d", t.Unknown)
 		}
@@ -272,6 +295,9 @@ func printAdaptiveList(w io.Writer, entries []adaptiveroute.Entry, snap *adaptiv
 			snap.At.Local().Format("15:04:05"))
 	} else {
 		fmt.Fprintln(w, "Снимка демона нет — причины и счётчики недоступны (демон не запущен или ещё ничего не ловил).")
+	}
+	if snap != nil && len(snap.Sites) > 0 {
+		fmt.Fprintf(w, "Сайтов в памяти: %d (keenetic-xray transport adaptive names)\n", len(snap.Sites))
 	}
 	if len(entries) == 0 {
 		return
@@ -304,7 +330,7 @@ func adaptiveRouteExcluded() error {
 		return err
 	}
 	if ex.Len() == 0 {
-		fmt.Println("список исключений пуст — добавить: keenetic-xray transport adaptive exclude <ip|a.b.c.d/nn>")
+		fmt.Println("список исключений пуст — добавить: keenetic-xray transport adaptive exclude <ip|a.b.c.d/nn|сайт>")
 	} else {
 		fmt.Printf("исключения (%d) — в адаптивное перенаправление не попадают никогда:\n", ex.Len())
 		for _, e := range ex.Entries() {
@@ -317,13 +343,13 @@ func adaptiveRouteExcluded() error {
 	return nil
 }
 
-// adaptiveRouteExclude adds addresses or networks to the never-route list and
+// adaptiveRouteExclude adds addresses, networks or sites to the never-route list and
 // takes whatever they cover out of the redirect set right away, so the effect
 // does not depend on the daemon being alive; a running daemon notices the file
 // on its next tick and drops the same entries from the classifier's memory.
 func adaptiveRouteExclude(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: keenetic-xray transport adaptive exclude <ip|a.b.c.d/nn> [<ip|a.b.c.d/nn> ...]")
+		return fmt.Errorf("usage: keenetic-xray transport adaptive exclude <ip|a.b.c.d/nn|сайт> [...]")
 	}
 	canon := make([]string, len(args))
 	for i, a := range args {
@@ -354,7 +380,8 @@ func adaptiveRouteExclude(args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), adaptiveExclusionSweepTimeout)
 	defer cancel()
-	removed, err := adaptiveroute.SweepExcluded(ctx, adaptiveRouteIPSet, ex, keenetic.DeleteConntrackToward)
+	snap, _ := adaptiveroute.ReadSnapshot(adaptiveRouteSnapshotPath())
+	removed, err := adaptiveroute.SweepExcluded(ctx, adaptiveRouteIPSet, ex, snap.Lookup, keenetic.DeleteConntrackToward)
 	if len(removed) > 0 {
 		fmt.Printf("убрано из перенаправления: %s — открытые соединения к ним оборваны, переподключатся напрямую\n", strings.Join(removed, ", "))
 	}
@@ -369,7 +396,7 @@ func adaptiveRouteExclude(args []string) error {
 // it looks blocked.
 func adaptiveRouteInclude(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: keenetic-xray transport adaptive include <ip|a.b.c.d/nn> [<ip|a.b.c.d/nn> ...]")
+		return fmt.Errorf("usage: keenetic-xray transport adaptive include <ip|a.b.c.d/nn|сайт> [...]")
 	}
 	path := adaptiveroute.ExclusionsPath(configPath())
 	for _, a := range args {

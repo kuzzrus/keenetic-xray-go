@@ -17,6 +17,14 @@ func TestNormalizeExclusion(t *testing.T) {
 		"10.1.2.3/24":    "10.1.2.0/24",
 		"142.251.0.0/16": "142.251.0.0/16",
 		"8.0.0.0/8":      "8.0.0.0/8",
+
+		"example.com":                       "example.com",
+		" WWW.Example.COM. ":                "www.example.com",
+		"*.example.com":                     "example.com",
+		"xn--e1afmkfd.xn--p1ai":             "xn--e1afmkfd.xn--p1ai",
+		"3.example.com":                     "3.example.com",
+		"https://www.example.com/a/b?c=d#e": "www.example.com",
+		"http://example.com:8080":           "example.com",
 	}
 	for in, want := range good {
 		got, err := NormalizeExclusion(in)
@@ -25,10 +33,47 @@ func TestNormalizeExclusion(t *testing.T) {
 		}
 	}
 	bad := []string{"", "  ", "garbage", "::1", "2001:db8::/32", "1.2.3.4/33", "1.2.3.4/x",
-		"0.0.0.0/0", "10.0.0.0/7", "1.2.3"}
+		"0.0.0.0/0", "10.0.0.0/7", "1.2.3", "fe80::1", "com", "exa mple.com", "example.com/a", "example..com",
+		"пример.рф", "https://пример.рф/", "https://", "example.com:443"}
 	for _, in := range bad {
 		if got, err := NormalizeExclusion(in); err == nil {
 			t.Errorf("NormalizeExclusion(%q) = %q, want an error", in, got)
+		}
+	}
+}
+
+func TestExclusions_Sites(t *testing.T) {
+	e := parseExclusions("1.2.3.4\nexample.com # and all that belongs to it\nwww.example.org\nEXAMPLE.com\n")
+	if got := strings.Join(e.Entries(), ","); got != "1.2.3.4,example.com,www.example.org" || e.Skipped != 0 {
+		t.Errorf("entries %s, %d lines skipped", got, e.Skipped)
+	}
+	for host, want := range map[string]bool{
+		"example.com": true, "www.example.com": true, "a.b.example.com": true,
+		"notexample.com": false, "com": false, "example.com.example.net": false,
+		"www.example.org": true, "example.org": false, "img.www.example.org": true,
+		"": false, "1.2.3.4": false,
+	} {
+		if e.HasSite(host) != want {
+			t.Errorf("HasSite(%q) = %v", host, !want)
+		}
+	}
+	if !e.Contains("1.2.3.4") || e.Contains("example.com") || e.Overlaps("example.com") {
+		t.Error("the names got mixed up with the addresses")
+	}
+	for _, none := range []*Exclusions{nil, {}, parseExclusions("1.2.3.4\n")} {
+		if none.HasSite("example.com") {
+			t.Errorf("%+v has a site", none)
+		}
+	}
+
+	path := filepath.Join(t.TempDir(), "x.txt")
+	for _, c := range []struct {
+		f    func(path, entry string) (string, bool, error)
+		in   string
+		want bool
+	}{{AddExclusion, "https://Example.com/", true}, {AddExclusion, "example.com", false}, {RemoveExclusion, "EXAMPLE.COM", true}, {RemoveExclusion, "example.com", false}} {
+		if canon, done, err := c.f(path, c.in); err != nil || canon != "example.com" || done != c.want {
+			t.Errorf("%s: %q, %v, %v, want example.com, %v", c.in, canon, done, err, c.want)
 		}
 	}
 }

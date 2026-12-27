@@ -78,9 +78,12 @@ type l7sniSnapshot struct {
 // hasNames reports whether there is anything to match a host against.
 func (s l7sniSnapshot) hasNames() bool { return len(s.domains) > 0 || len(s.native) > 0 }
 
-// matchesName reports whether host is on a list the capture acts on and not on
-// one routed elsewhere.
+// matchesName reports whether host is on a list the capture acts on, and neither
+// on one routed elsewhere nor among the sites that the operator has excluded.
 func (s l7sniSnapshot) matchesName(host string) bool {
+	if s.excluded.HasSite(host) {
+		return false
+	}
 	for _, v := range s.veto {
 		if v.matches(host) {
 			return false
@@ -163,7 +166,7 @@ type l7sniHandler struct {
 	qreasm    *l7sni.QUICReassembler
 	sharedIPs *l7sniSharedIPTracker
 	stats     *l7sniStats
-	names     *hostNames // for the direct checks of adaptive routing
+	names     *hostNames // for adaptive routing
 
 	// redirect puts ip into the adaptive-routing ipset for ttl; dropFlow
 	// tears down the triggering connection's conntrack entry so it
@@ -271,7 +274,7 @@ func (h *l7sniHandler) handleTCP(ctx context.Context, src, dst [4]byte, sport, d
 	default:
 		return
 	}
-	h.names.saw(src, dst, sport, host, h.now())
+	h.names.saw(flowOf("tcp", src, dst, sport, dport), host, h.now())
 
 	if !snap.hasNames() {
 		// Nothing to match against: the sighting is counted, and that is all
@@ -339,7 +342,7 @@ func (h *l7sniHandler) handleQUIC(ctx context.Context, src, dst [4]byte, sport, 
 	}
 	h.stats.inc(statQUICName)
 	h.stats.seenName("quic", info.Host, info.ECH)
-	h.names.saw(src, dst, sport, info.Host, now)
+	h.names.saw(flowOf("udp", src, dst, sport, dport), info.Host, now)
 
 	previousHost, shared := h.sharedIPs.note(dst, info.Host, now)
 	if !snap.matchesName(info.Host) {

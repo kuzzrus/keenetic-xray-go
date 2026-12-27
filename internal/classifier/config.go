@@ -171,6 +171,10 @@ type Config struct {
 	UserExcluded        func(ip string) bool
 	UserExcludedOverlap func(cidr string) bool
 	UserExcludedName    func(name string) bool // the same for a site, whatever its address
+
+	// RoutedElsewhere, when set, reports whether the operator has a route of
+	// their own for a site. Such a site is never remembered (names.go).
+	RoutedElsewhere func(name string) bool
 }
 
 // DefaultConfig mirrors config_set_defaults' thresholds (src/config.c)

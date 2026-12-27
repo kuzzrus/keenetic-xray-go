@@ -134,7 +134,7 @@ func (h *RouterHandler) adaptiveRouteExclude(ctx context.Context, args []string)
 	if keenetic.Available() {
 		if ex, lerr := adaptiveroute.LoadExclusions(path); lerr == nil {
 			sctx, cancel := context.WithTimeout(ctx, adaptiveExclusionSweepTimeout)
-			removed, serr := adaptiveroute.SweepExcluded(sctx, adaptiveroute.RedirectSetName, ex, keenetic.DeleteConntrackToward)
+			removed, serr := adaptiveroute.SweepExcluded(sctx, adaptiveroute.RedirectSetName, ex, adaptiveroute.LookupNote, keenetic.DeleteConntrackToward)
 			cancel()
 			if len(removed) > 0 {
 				fmt.Fprintf(&b, "\nУбрано из перенаправления: %s. Открытые соединения оборваны — переподключатся напрямую.", strings.Join(removed, ", "))

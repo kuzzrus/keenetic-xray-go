@@ -83,7 +83,7 @@ func life(cfg *Config) time.Duration {
 
 // learn notes that name has just proved to be blocked.
 func (s *State) learn(cfg *Config, name string, now time.Time) []Action {
-	if !cfg.RememberNames || name == "" || excludedName(cfg, name) {
+	if name == "" || !memorable(cfg, name) {
 		return nil
 	}
 	_, known := s.names[name]
@@ -123,11 +123,19 @@ func (s *State) forget(name, reason string) []Action {
 	return []Action{{Kind: ActionForget, Name: name, Reason: reason}}
 }
 
-// KnownNames are the names that count at the moment, the ones proven last first,
-// and rev is another number whenever there are others than before.
-func (s *State) KnownNames(cfg *Config, now time.Time) (names []KnownName, rev int) {
+// memorable reports whether the operator lets us remember name.
+func memorable(cfg *Config, name string) bool {
+	return cfg.RememberNames && !excludedName(cfg, name) && (cfg.RoutedElsewhere == nil || !cfg.RoutedElsewhere(name))
+}
+
+// NamesRev is another number whenever there are other names than before.
+func (s *State) NamesRev() int { return s.namesRev }
+
+// KnownNames are the names that count at the moment, the ones proven last first.
+// Those that no longer do are forgotten.
+func (s *State) KnownNames(cfg *Config, now time.Time) (names []KnownName) {
 	for n, k := range s.names {
-		if !cfg.RememberNames || excludedName(cfg, n) || now.Sub(k.Proven) >= life(cfg) {
+		if !memorable(cfg, n) || now.Sub(k.Proven) >= life(cfg) {
 			delete(s.names, n)
 			s.namesRev++
 			continue
@@ -141,14 +149,14 @@ func (s *State) KnownNames(cfg *Config, now time.Time) (names []KnownName, rev i
 		}
 		return names[i].Name < names[j].Name
 	})
-	return names, s.namesRev
+	return names
 }
 
 // ClrNamed puts the addresses of a known name into the redirect set. There they
 // wait for somebody to connect, and are forgotten if nobody does.
 func ClrNamed(cfg *Config, state *State, h Heard, now time.Time) []Action {
 	k, known := state.names[h.Name]
-	if !known || !cfg.RememberNames || excludedName(cfg, h.Name) || now.Sub(k.Proven) >= life(cfg) {
+	if !known || !memorable(cfg, h.Name) || now.Sub(k.Proven) >= life(cfg) {
 		return nil
 	}
 	var actions []Action
@@ -161,7 +169,7 @@ func ClrNamed(cfg *Config, state *State, h Heard, now time.Time) []Action {
 			if !candidateOK(state, dst, now) || now.Before(state.idle[site{dst, httpsPort, h.Name}].until) {
 				continue
 			}
-			state.doubts[dst] = doubt{begun: now, proven: true, name: h.Name, byName: true, unused: true}
+			state.doubts[dst] = waitingFor(h.Name, now)
 		} else if !state.doubts[dst].unused || state.Test[0].at(dst, now).Sub(now) > cfg.ProvenTTL/2 {
 			dst = "" // it is there for good reasons, or for long enough
 		}
@@ -178,6 +186,21 @@ func ClrNamed(cfg *Config, state *State, h Heard, now time.Time) []Action {
 		}
 	}
 	return actions
+}
+
+// waitingFor is all that can be said of an address that is in the redirect set
+// for name, before somebody has connected to it.
+func waitingFor(name string, now time.Time) doubt {
+	return doubt{begun: now, proven: true, name: name, byName: true, unused: true}
+}
+
+// WaitingFor returns the site that addr is in the redirect set for, "" if that is
+// not, or not any more, the only reason.
+func (s *State) WaitingFor(addr string) string {
+	if d := s.doubts[addr]; d.unused {
+		return d.name
+	}
+	return ""
 }
 
 const httpsPort = 443

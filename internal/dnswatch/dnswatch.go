@@ -13,12 +13,14 @@ import (
 	"strings"
 
 	"golang.org/x/net/dns/dnsmessage"
+
+	"github.com/kuzzrus/keenetic-xray-go/internal/l7sni"
 )
 
 // Answer is one answer that gave a name IPv4 addresses.
 type Answer struct {
 	Client string   // who had asked; "" if over IPv6, which tells nothing about the address it connects from
-	Name   string   // what it had asked for, in lower case and without the last dot
+	Name   string   // what it had asked for, as l7sni.NormalizeHostname has it
 	Addrs  []string // in the order of the answer
 }
 
@@ -43,8 +45,8 @@ func Parse(p []byte) (a Answer, ok bool) {
 	if err != nil || q.Type != dnsmessage.TypeA || q.Class != dnsmessage.ClassINET {
 		return Answer{}, false
 	}
-	name, ok := hostName(q.Name.String())
-	if !ok || m.SkipAllQuestions() != nil {
+	name, ok := l7sni.NormalizeHostname(q.Name.String())
+	if !ok || !strings.Contains(name, ".") || m.SkipAllQuestions() != nil {
 		return Answer{}, false
 	}
 	a = Answer{Client: client, Name: name}
@@ -93,19 +95,4 @@ func payload(p []byte) (msg []byte, client string) {
 		return nil, ""
 	}
 	return dgram[8:size], client
-}
-
-// hostName is s the way names are written everywhere else here, if it can be the
-// name of a site at all.
-func hostName(s string) (string, bool) {
-	s = strings.ToLower(strings.TrimSuffix(s, "."))
-	if len(s) > 253 || !strings.Contains(s, ".") {
-		return "", false
-	}
-	for _, c := range []byte(s) {
-		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '.' && c != '_' {
-			return "", false
-		}
-	}
-	return s, true
 }

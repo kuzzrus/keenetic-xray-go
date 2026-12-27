@@ -31,8 +31,7 @@ func (s *checkSim) known(names ...string) {
 }
 
 func (s *checkSim) knownNames() (names []string) {
-	list, _ := s.state.KnownNames(s.cfg, s.now)
-	for _, k := range list {
+	for _, k := range s.state.KnownNames(s.cfg, s.now) {
 		names = append(names, k.Name)
 	}
 	return names
@@ -228,7 +227,7 @@ func TestClrNamed_CheckedWhenInUse(t *testing.T) {
 	a := s.use(42000, 80)
 	s.wantNothing(s.tick(answered(2)), "the check comes first")
 	wantKinds(t, "blocked", s.answer(a, directpath.NoAnswer, site1, true), "+"+newAddr+" confirmed/judged-good")
-	if list, _ := s.state.KnownNames(s.cfg, s.now); len(list) != 1 || !list[0].Proven.After(first) {
+	if list := s.state.KnownNames(s.cfg, s.now); len(list) != 1 || !list[0].Proven.After(first) {
 		t.Errorf("%+v, want the time of the check", list)
 	}
 
@@ -241,7 +240,7 @@ func TestClrNamed_CheckedWhenInUse(t *testing.T) {
 	a = s.use(42000, 443)
 	s.wantNothing(s.answer(a, directpath.Unknown, site1, true), "nothing new")
 	wantKinds(t, "unclear", s.tick(answered(2)), "+"+newAddr+" confirmed/judged-good")
-	if list, _ := s.state.KnownNames(s.cfg, s.now); len(list) != 1 || !list[0].Proven.Equal(first) {
+	if list := s.state.KnownNames(s.cfg, s.now); len(list) != 1 || !list[0].Proven.Equal(first) {
 		t.Errorf("%+v, want it proven at %v and never again", list, first)
 	}
 
@@ -480,18 +479,19 @@ func TestNames_NoMoreThanSoMany(t *testing.T) {
 		s.now = s.now.Add(time.Second)
 		s.known(fmt.Sprintf("site%d.example.com", i))
 	}
-	list, _ := s.state.KnownNames(s.cfg, s.now)
+	list := s.state.KnownNames(s.cfg, s.now)
 	if len(list) != maxNames || list[0].Name != fmt.Sprintf("site%d.example.com", maxNames+9) || list[maxNames-1].Name != "site10.example.com" {
 		t.Errorf("%d names, from %+v to %+v", len(list), list[0], list[len(list)-1])
 	}
 }
 
-func TestKnownNames_RevTellsWhenToLook(t *testing.T) {
+func TestNamesRev(t *testing.T) {
 	s := newNamesSim(t)
-	_, rev := s.state.KnownNames(s.cfg, s.now)
+	rev := s.state.NamesRev()
 	same := func(want bool, when string) {
 		t.Helper()
-		_, next := s.state.KnownNames(s.cfg, s.now)
+		s.knownNames()
+		next := s.state.NamesRev()
 		if (next == rev) != want {
 			t.Errorf("%s: rev went from %d to %d", when, rev, next)
 		}
@@ -527,13 +527,30 @@ func TestSaveState_KnownNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, _ := loaded.KnownNames(s.cfg, s.now)
-	want, _ := s.state.KnownNames(s.cfg, s.now)
+	got, want := loaded.KnownNames(s.cfg, s.now), s.state.KnownNames(s.cfg, s.now)
 	if len(got) != 1 || got[0].Name != site1 || got[0].Fine != 1 || !got[0].Proven.Equal(want[0].Proven) {
 		t.Errorf("%+v, want %+v", got, want)
 	}
 
+	// What was waiting to be used still is.
+	s.told(site1, newAddr)
+	s.told(site1, "198.51.100.45")
+	s.tick(toward(waitingFlow(), "198.51.100.45", 42000))
+	s.tick(toward(waitingFlow(), "198.51.100.45", 42000))
+	if err := SaveState(path, s.state); err != nil {
+		t.Fatal(err)
+	}
+	if loaded, err = LoadState(path); err != nil || loaded.WaitingFor(newAddr) != site1 || loaded.WaitingFor("198.51.100.45") != "" {
+		t.Errorf("%v, %+v", err, loaded.doubts)
+	}
+	s.state = loaded
+	s.idle(time.Minute)
+	s.use(42001, 443)
+
 	// Written once, it is not written again until there is something new.
+	if err := SaveState(path, s.state); err != nil {
+		t.Fatal(err)
+	}
 	past := time.Now().Add(-time.Hour).Truncate(time.Second)
 	if err := os.Chtimes(path, past, past); err != nil {
 		t.Fatal(err)

@@ -171,13 +171,14 @@ var adaptiveRouteFailedOpen atomic.Bool
 const adaptiveRouteOpTimeout = 5 * time.Second
 
 // transportAdaptive is `keenetic-xray transport adaptive {show|on|off|flush|
-// list|excluded|exclude|include|check}` -- Susanin Phase 2's native per-IP
+// list|excluded|exclude|include|check|names}` -- Susanin Phase 2's native per-IP
 // adaptive routing (see docs/HANDOFF-susanin.md): a conntrack classifier
 // (internal/classifier) feeding an iptables REDIRECT rule
 // (internal/adaptiveroute) into xray's dokodemo-door inbound, riding
 // whatever vless/naive profile is already the live egress. list shows what
 // is redirected and why; exclude/include/excluded manage the operator's
-// never-route list (adaptiveroute.Exclusions); check switches the direct checks.
+// never-route list (adaptiveroute.Exclusions); check switches the direct checks;
+// names lists the sites that are remembered as blocked, and switches that.
 func transportAdaptive(cfg *config.Config, args []string) error {
 	action := "show"
 	if len(args) > 0 {
@@ -203,8 +204,10 @@ func transportAdaptive(cfg *config.Config, args []string) error {
 		return adaptiveRouteInclude(args[1:])
 	case "check":
 		return adaptiveRouteCheck(cfg, args[1:])
+	case "names":
+		return adaptiveRouteNames(cfg, args[1:])
 	default:
-		return fmt.Errorf("usage: keenetic-xray transport adaptive {show|on|off|flush|list|excluded|exclude <ip|cidr>...|include <ip|cidr>...|check <on|off>}")
+		return fmt.Errorf("usage: keenetic-xray transport adaptive {show|on|off|flush|list|excluded|exclude <ip|cidr|site>...|include <ip|cidr|site>...|check <on|off>|names [on|off]}")
 	}
 }
 
@@ -446,6 +449,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 		return adaptiveroute.Flush(fctx, adaptiveRouteIPSet)
 	}, logf)
 	var clsCfg *classifier.Config
+	lanIface := ""
 	healthFails := 0
 	failedOpen := false
 	var inertWarnedAt time.Time
@@ -459,7 +463,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 	prevExcluded := 0
 	snapshotPath := adaptiveRouteSnapshotPath()
 	seedAdaptiveNotes(state, time.Now())
-	checks := newDirectChecks(clientNames)
+	checks, sites := newDirectChecks(), newSiteMemory(clientNames)
 
 	t := time.NewTicker(classifyInterval)
 	defer t.Stop()
@@ -496,11 +500,18 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 			}
 			applyAdaptiveRouteActions(ctx, classifier.ClrChecked(clsCfg, state, r, now), logf)
 			continue
+		case h := <-sites.names.heard:
+			if cfg, err := cfgWatch.Get(); err != nil || !cfg.AdaptiveRoute.Enabled || failedOpen {
+				continue
+			}
+			applyAdaptiveRouteActions(ctx, classifier.ClrNamed(clsCfg, state, h, time.Now()), logf)
+			continue
 		case <-t.C:
 		}
 
 		cfg, err := cfgWatch.Get()
 		if err != nil || !cfg.AdaptiveRoute.Enabled || !keenetic.Available() {
+			sites.off()
 			continue
 		}
 		if failedOpen {
@@ -514,7 +525,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 
 		if clsCfg == nil {
 			rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			_, subnet, rerr := adaptiveRouteLAN(rctx, cfg)
+			iface, subnet, rerr := adaptiveRouteLAN(rctx, cfg)
 			cancel()
 			if rerr != nil {
 				logf("adaptive-route: classifier LAN detection failed: %v", rerr)
@@ -531,7 +542,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 			// alongside OKTTL/BlockThreshold (AR-06) -- unlike
 			// KnownRangeLookup just above, DisableRussianExclusion is a
 			// live settings toggle, so it can't just be wired once here.
-			clsCfg = &c
+			clsCfg, lanIface = &c, iface
 			logf("adaptive-route: classifier started (LAN subnet %s)", subnet)
 		}
 		// Re-applied every tick, unlike LANSubnets above (resolved once
@@ -556,6 +567,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 		clsCfg.ExcludedRangeOverlap = exclusionOverlapFor(cfg)
 		warnIfExclusionInert(clsCfg, &inertWarnedAt, logf)
 		checks.settings(cfg, clsCfg)
+		sites.settings(cfg, clsCfg)
 
 		now := time.Now()
 
@@ -564,9 +576,9 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 		// changed, take back what it now covers before anything else runs.
 		excl, exclChanged := exclWatch.Get()
 		if excl.Len() > 0 {
-			clsCfg.UserExcluded, clsCfg.UserExcludedOverlap = excl.Contains, excl.Overlaps
+			clsCfg.UserExcluded, clsCfg.UserExcludedOverlap, clsCfg.UserExcludedName = excl.Contains, excl.Overlaps, excl.HasSite
 		} else {
-			clsCfg.UserExcluded, clsCfg.UserExcludedOverlap = nil, nil
+			clsCfg.UserExcluded, clsCfg.UserExcludedOverlap, clsCfg.UserExcludedName = nil, nil, nil
 		}
 		if exclChanged && (excl.Len() > 0 || prevExcluded > 0) {
 			applyExclusionChange(ctx, clsCfg, state, excl, now, logf)
@@ -574,6 +586,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 		if exclChanged {
 			prevExcluded = excl.Len()
 		}
+		sites.tick(ctx, clsCfg, state, lanIface, now, logf)
 
 		flows, err := classifier.ScanConntrack("")
 		if err != nil {
@@ -750,6 +763,11 @@ func adaptiveRouteHealthCheck(ctx context.Context, healthFails *int, failedOpen 
 // line in the very log the operator reads to find out what is redirected.
 func applyAdaptiveRouteActions(ctx context.Context, actions []classifier.Action, logf func(string, ...any)) {
 	now := time.Now()
+	note := func(a classifier.Action) {
+		if line := noteAdaptiveAction(a, now); line != "" {
+			logf("%s", line)
+		}
+	}
 	for _, a := range actions {
 		actx, cancel := context.WithTimeout(ctx, adaptiveRouteOpTimeout)
 		switch a.Kind {
@@ -758,10 +776,12 @@ func applyAdaptiveRouteActions(ctx context.Context, actions []classifier.Action,
 				logf("adaptive-route: adding %s to the redirect set failed: %v", a.IP, err)
 				break
 			}
-			logf("%s", noteAdaptiveAction(a, now))
+			note(a)
 		case classifier.ActionRemoveIP:
 			_ = adaptiveroute.RemoveIP(actx, adaptiveRouteIPSet, a.IP)
-			logf("%s", noteAdaptiveAction(a, now))
+			note(a)
+		case classifier.ActionRemember, classifier.ActionForget:
+			note(a)
 		case classifier.ActionDeleteConntrack:
 			keenetic.DeleteConntrackFlow(actx, a.Flow.Proto, a.Flow.Src, a.Flow.Dst, a.Flow.SPort, a.Flow.DPort)
 		case classifier.ActionDeleteConntrackDst:

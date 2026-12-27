@@ -10,7 +10,7 @@ import (
 	"github.com/kuzzrus/keenetic-xray-go/internal/adaptiveroute"
 )
 
-// The 🎯 Адаптивная маршрутизация screen's two lists: "что перенаправлено"
+// The 🎯 Адаптивная маршрутизация screen's two lists: "что в туннеле"
 // (what is in the redirect set right now, why, and a button to exclude each
 // entry) and "исключения" (the operator's never-route list, with a button to
 // return each entry). Both follow the 📍 Маршруты pattern: opening a screen
@@ -222,7 +222,8 @@ func adaptiveListScreenText(id string, d adaptiveListData, page int, head string
 	if head != "" {
 		b.WriteString(head + "\n\n")
 	}
-	fmt.Fprintf(&b, "🎯 Что перенаправлено — %s\n", id)
+	fmt.Fprintf(&b, "📋 Что в туннеле — %s\n\nЗдесь адреса, которые роутер нашёл сам или узнал по имени. "+
+		"Остальное из ваших списков маршрутов идёт в туннель отдельно.\n", id)
 	t := adaptiveroute.Tally{Total: d.total, Probation: d.probation, Confirmed: d.confirmed, Block: d.block, L7SNI: d.l7sni, Unknown: d.unknown}
 	st := adaptiveroute.StatsSnapshot{Since: d.since, Total: d.all, Hour: d.hour, Day: d.day}
 	b.WriteString(adaptiveActivityText(t, st, d.excluded))
@@ -355,7 +356,7 @@ func adaptiveExcludedText(id string, entries []string, skipped, page int, head s
 		fmt.Fprintf(&b, "\n⚠️ В файле adaptive-exclude.txt строк, которые не удалось разобрать: %d — они игнорируются.", skipped)
 	}
 	if len(entries) == 0 {
-		b.WriteString("\n\nСписок пуст. Добавить адрес можно из карточки на экране «Что перенаправлено» " +
+		b.WriteString("\n\nСписок пуст. Добавить адрес можно из карточки на экране «Что в туннеле» " +
 			"или командой `transport adaptive exclude <ip|сеть>`.")
 		return b.String()
 	}
@@ -393,7 +394,7 @@ func adaptiveExcludedKB(id string, entries []string, page int) inlineKeyboard {
 		rows = append(rows, nav)
 	}
 	rows = append(rows,
-		[]inlineButton{{Text: "📋 Что перенаправлено", CallbackData: "adxO:" + id}},
+		[]inlineButton{{Text: "📋 Что в туннеле", CallbackData: "adxO:" + id}},
 		[]inlineButton{{Text: "⬅️ Назад", CallbackData: "adrt:" + id}},
 	)
 	return inlineKeyboard{InlineKeyboard: rows}
@@ -404,7 +405,7 @@ func adaptiveExcludedKB(id string, entries []string, page int) inlineKeyboard {
 // showAdaptiveList fetches the redirect list and shows its first page in
 // place of message msgID. head, when set, goes on top.
 func (b *TelegramBot) showAdaptiveList(ctx context.Context, chatID int64, msgID int, id, head string) {
-	title := "🎯 Что перенаправлено — " + id
+	title := "📋 Что в туннеле — " + id
 	cmdID, err := b.Store.Enqueue(id, ActionAdaptiveRouteList, nil)
 	if err != nil {
 		b.editMessageText(ctx, chatID, msgID, title+"\n\nне поставлено в очередь: "+err.Error(), adaptiveBackKB(id))
@@ -576,6 +577,13 @@ func (b *TelegramBot) handleAdaptiveCallback(ctx context.Context, cb tgCallbackQ
 			return true
 		}
 		b.adaptiveMutate(ctx, chatID, msgID, id, ActionAdaptiveRouteInclude, []string{m.excluded[idx]}, b.showAdaptiveExcluded)
+	case strings.HasPrefix(data, "adxA:"): // ⚙️ Дополнительно
+		id := strings.TrimPrefix(data, "adxA:")
+		if !b.Store.HasRouter(id) {
+			b.editCB(ctx, cb, "нет такого роутера: "+id, b.routersListKB())
+			return true
+		}
+		b.showAdaptiveMore(ctx, cb, id)
 	case strings.HasPrefix(data, "adxQ:"), strings.HasPrefix(data, "adxS:"): // the 🔍 L7 SNI и QUIC screen
 		return b.handleL7SNICallback(ctx, cb, data)
 	default:

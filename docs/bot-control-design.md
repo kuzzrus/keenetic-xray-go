@@ -341,6 +341,18 @@ current config to show as defaults -- `📊 Показать` on the screen (a
 <http>`, `/proxy0 <router> protocol socks5|http`, `/proxy0 <router>
 interface Proxy1`.
 
+`🎯 Адаптивная маршрутизация` (`adrt:`) is one switch. The screen asks the router
+first (`adrt_show`, read by `parseAdaptiveShow`) and offers what fits the answer:
+only `✅ Включить` while it is off; `📋 Что в туннеле`, `🚫 Исключения`,
+`⚙️ Дополнительно` (`adxA:`) and `⛔ Выключить` while it is on; both switches when
+the router did not answer, because a queued command runs when it is back. What the
+switch turns on is decided on the router (`RouterHandler.adaptiveRouteOn`): the
+packages it needs, the redirect, and L7 SNI too if the firmware has the NFLOG
+modules -- one command, at most one restart. An agent from before v0.32.136 turns
+on adaptive routing alone. `⚙️ Дополнительно` holds the rest (TTL, block size,
+width cap, direct check, the L7/QUIC screen, flush, the SSH commands); its buttons
+answer on the same screen, not on the router card.
+
 `📍 Маршруты` (`rtm:`) opens a screen for named DNS-route lists
 (KeeneticOS 5.0+): `➕ Добавить` / `➖ Убрать` start a two-step wizard
 (list name, then a pasted blob of domains/subnets; `routes_add` creates

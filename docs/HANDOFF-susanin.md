@@ -752,6 +752,24 @@ entries would have kept being refreshed for up to a day.
   the line above turns up in the log more often than it should. (On the one
   router looked at they do, see the end of the next section.)
 
+## 2026-12-27 -- one button in the bot
+
+The bot's screen used to have some twenty buttons and a page of text, and did not
+say whether the thing was on. It is one switch now, see `🎯 Адаптивная
+маршрутизация` in [bot-control-design.md](bot-control-design.md); `Что
+перенаправлено` of the sections before is called `Что в туннеле`. On the router:
+
+- `adrt_on` turns L7 SNI on as well (`switchAdaptiveOn`). The direct check of the
+  next section is at its best with the name that the client asked for, and sites
+  of the operator's own lists are caught past the router's DNS. Without the NFLOG
+  modules it goes on without, and says so. The capture only starts with the
+  daemon, hence a restart; names that are on already need none.
+- `adrt_off` turns both off and takes the capture's rules away, but does not
+  restart the daemon: failover would start over with the primary. The capture
+  stays parked, without packets, until the next start.
+- TTL, block size, width cap, direct check and QUIC mode are left as they are.
+- The CLI keeps `transport adaptive on` and `transport l7sni on` apart.
+
 ## 2026-12-27 -- the router tries the direct path itself
 
 The section above ends with what the clients' own connections cannot show. For

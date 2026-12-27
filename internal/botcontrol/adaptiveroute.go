@@ -71,6 +71,18 @@ func adaptiveRouteLAN(ctx context.Context, cfg *config.Config) (iface string, su
 	return iface, &net.IPNet{IP: v4.Mask(mask), Mask: mask}, nil
 }
 
+// The parts of the adrt_show answer that the bot's screen looks for
+// (parseAdaptiveShow). The router and the control server are updated at
+// different times: a wording that changes here is one the bot then has to know
+// in both forms.
+const (
+	adaptiveShowOff    = "Адаптивная маршрутизация: выкл"
+	adaptiveShowOn     = "Адаптивная маршрутизация: вкл"
+	adaptiveShowNoRule = "REDIRECT: НЕ активен"
+	adaptiveShowCount  = "Сейчас перенаправлено: "
+	adaptiveShowNames  = "🔍 L7 SNI: вкл"
+)
+
 // adaptiveRouteShow reports adaptive routing's config plus, when
 // reachable, live dataplane state (REDIRECT rule presence, current
 // redirect-set size). Informational, like wgTransportShow -- never
@@ -80,16 +92,16 @@ func (h *RouterHandler) adaptiveRouteShow(ctx context.Context) (string, error) {
 	a := h.Config.AdaptiveRoute
 	l7sniLine := "\n🔍 L7 SNI: выкл"
 	if h.Config.L7SNI.Enabled {
-		l7sniLine = "\n🔍 L7 SNI: вкл"
+		l7sniLine = "\n" + adaptiveShowNames
 	}
 	if h.Config.L7SNI.Enabled || h.Config.L7SNI.QUICMode() != config.L7SNIQUICOff {
 		l7sniLine += "\n🔍 " + l7sniQUICStatusRU(h.Config)
 	}
 	if !a.Enabled {
-		return "Адаптивная маршрутизация: выкл" + l7sniLine, nil
+		return adaptiveShowOff + l7sniLine, nil
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Адаптивная маршрутизация: вкл — xray :%d, TTL подтверждённых адресов %s",
+	fmt.Fprintf(&b, adaptiveShowOn+" — xray :%d, TTL подтверждённых адресов %s",
 		a.EffectivePort(), a.EffectiveOKTTL())
 	if bt := a.EffectiveBlockThreshold(); bt > 0 {
 		fmt.Fprintf(&b, ", укрупнение блока от %d адресов (потолок /%d)", bt, a.EffectiveKnownRangeMinPrefixBits())
@@ -116,7 +128,7 @@ func (h *RouterHandler) adaptiveRouteShow(ctx context.Context) (string, error) {
 	if adaptiveroute.RedirectInPlace(ctx, opts) {
 		b.WriteString("\nREDIRECT: активен")
 	} else {
-		b.WriteString("\nREDIRECT: НЕ активен (нужны 🩺 Doctor/реконсиляция)")
+		b.WriteString("\n" + adaptiveShowNoRule + " (нужны 🩺 Doctor/реконсиляция)")
 	}
 	switch problem := adaptiveroute.QUICRejectProblem(); {
 	case adaptiveroute.QUICRejectInPlace(ctx, opts):
@@ -138,11 +150,14 @@ func (h *RouterHandler) adaptiveRouteShow(ctx context.Context) (string, error) {
 	return b.String(), nil
 }
 
-// adaptiveRouteOn mirrors cmd/keenetic-xray's own adaptiveRouteOn (see
-// cmd/keenetic-xray/adaptiveroute.go) -- the same dependency-check,
-// dependency-install, then dataplane bring-up sequence -- plus a guard
-// the CLI only ever printed a warning about: refuse outright if susanin
-// (Phase 1, the same idea via a different, conflicting dataplane) is
+// adaptiveRouteOn is the one button of the bot's screen: adaptive routing and,
+// where the firmware can do it, the site names that go with it (L7 SNI, see
+// switchAdaptiveOn). The CLI keeps the two apart, `transport adaptive on` and
+// `transport l7sni on`; the first half of this function mirrors its own
+// adaptiveRouteOn (see cmd/keenetic-xray/adaptiveroute.go) -- the same
+// dependency-check, dependency-install, then dataplane bring-up sequence --
+// plus a guard the CLI only ever printed a warning about: refuse outright if
+// susanin (Phase 1, the same idea via a different, conflicting dataplane) is
 // currently configured. Checked before the ndmc-availability check: it's
 // a plain local addon-state read that doesn't need ndmc at all, so
 // there's no reason to make it wait behind (or hide behind a failure
@@ -164,8 +179,7 @@ func (h *RouterHandler) adaptiveRouteOn(ctx context.Context) (string, error) {
 	if err := deps.Err(); err != nil {
 		return "", err
 	}
-	warn := depsNotes(deps)
-	iface, subnet, err := adaptiveRouteLAN(ctx, h.Config)
+	iface, _, err := adaptiveRouteLAN(ctx, h.Config)
 	if err != nil {
 		return "", err
 	}
@@ -179,10 +193,52 @@ func (h *RouterHandler) adaptiveRouteOn(ctx context.Context) (string, error) {
 	}); err != nil {
 		return "", fmt.Errorf("установка REDIRECT: %w", err)
 	}
+	return h.switchAdaptiveOn(ctx, depsNotes(deps))
+}
+
+// switchAdaptiveOn is the rest of adaptiveRouteOn, once the redirect is in
+// place: the site names, the config, and making both take effect. notes is what
+// the steps before have to say, for the end of the reply.
+//
+// The names are part of the button because they make the rest better: a site of
+// the operator's own lists is caught even if its device asks a DNS server of its
+// own, and the direct check can ask for the very name that the device asked for,
+// which is what much of the blocking goes by. They are not a condition, though:
+// a firmware without the NFLOG modules gets adaptive routing without them, and
+// the reply says so. Whatever else somebody has set (TTL, block size, the direct
+// check, the QUIC mode) stays as it is.
+func (h *RouterHandler) switchAdaptiveOn(ctx context.Context, notes string) (string, error) {
+	adaptive, names := h.Config.AdaptiveRoute.Enabled, h.Config.L7SNI.Enabled
+	startNames := false
+	if !names {
+		// Only what the capture cannot run without: the optional conntrack has
+		// just been tried for adaptive routing, and once more would be a second
+		// `opkg update` out of the same time budget.
+		if err := h.ensureRequiredDeps(ctx, featuredeps.L7SNI).Err(); err != nil {
+			notes += fmt.Sprintf("\n⚠️ Узнавать сайты по имени роутер не сможет, остальное работает: %v", err)
+		} else {
+			startNames = true
+		}
+	}
 
 	h.Config.AdaptiveRoute.Enabled = true
+	h.Config.L7SNI.Enabled = names || startNames
 	if err := h.Config.Save(h.ConfigPath); err != nil {
+		// Not saved, so not switched: left in memory, it would be reported by
+		// the next "show" and written out by the next unrelated save.
+		h.Config.AdaptiveRoute.Enabled, h.Config.L7SNI.Enabled = adaptive, names
 		return "", err
+	}
+
+	const done = "Адаптивная маршрутизация включена"
+	if startNames {
+		// The capture starts with the daemon and only then. The restart also
+		// has xray come up with the port that the REDIRECT rule points to.
+		err := h.restartDaemonDetached()
+		if err == nil {
+			return done + ", программа на роутере перезапускается…" + notes, nil
+		}
+		notes += fmt.Sprintf("\n⚠️ автоматический перезапуск не удался (%v) — нажмите ♻️ Рестарт демона на карточке роутера, без него не заработает распознавание имён", err)
 	}
 	if !h.rebindXray(ctx) {
 		// The REDIRECT rule above is already live and will keep sending
@@ -192,13 +248,14 @@ func (h *RouterHandler) adaptiveRouteOn(ctx context.Context) (string, error) {
 		// plainly instead of claiming success: this exact silent gap is
 		// what made rebindXray's old bug (see its own doc comment) look
 		// like "works after a manual restart, not before" from the bot.
-		warn += "\n⚠️ не удалось применить живьём (демон не ответил) — нажмите ♻️ Рестарт демона на карточке роутера, иначе редирект уже активен, а xray его пока не слушает"
+		notes += "\n⚠️ не удалось применить живьём (демон не ответил) — нажмите ♻️ Рестарт демона на карточке роутера, иначе редирект уже активен, а xray его пока не слушает"
 	}
-	return fmt.Sprintf("Адаптивная маршрутизация включена: %s (LAN %s), xray :%d%s",
-		iface, subnet, h.Config.AdaptiveRoute.EffectivePort(), warn), nil
+	return done + notes, nil
 }
 
-// adaptiveRouteOff mirrors cmd/keenetic-xray's own adaptiveRouteOff:
+// adaptiveRouteOff turns off what adaptiveRouteOn turned on, the site names
+// included: with nothing left to redirect, they would only cost the router work.
+// Apart from them it mirrors cmd/keenetic-xray's own adaptiveRouteOff:
 // clearing the REDIRECT rule is best-effort (a failure there shouldn't
 // block turning the feature off in config), everything else always
 // applies. Also flushes the ipset itself, not just the REDIRECT rule --
@@ -215,7 +272,20 @@ func (h *RouterHandler) adaptiveRouteOn(ctx context.Context) (string, error) {
 // in-memory belief just sits frozen and harmless until re-enabled -- no
 // redirecting happens either way while off. It only matters again once
 // switched back on, which is what adaptiveRouteFlush is for.
+//
+// Unlike l7sniOff it does not restart the daemon for the names: a restart
+// has failover start over with the primary. A capture without its rules gets no
+// packets and only waits, until the daemon starts anew for some other reason --
+// switching on again is one.
 func (h *RouterHandler) adaptiveRouteOff(ctx context.Context) (string, error) {
+	// The config goes first. The classifier and the periodic repair of the rules
+	// read it from disk, and would put back what is taken out below.
+	adaptive, names := h.Config.AdaptiveRoute.Enabled, h.Config.L7SNI.Enabled
+	h.Config.AdaptiveRoute.Enabled, h.Config.L7SNI.Enabled = false, false
+	if err := h.Config.Save(h.ConfigPath); err != nil {
+		h.Config.AdaptiveRoute.Enabled, h.Config.L7SNI.Enabled = adaptive, names
+		return "", err
+	}
 	var warn string
 	if keenetic.Available() {
 		if err := adaptiveroute.ClearRedirect(ctx); err != nil {
@@ -224,10 +294,9 @@ func (h *RouterHandler) adaptiveRouteOff(ctx context.Context) (string, error) {
 		if err := adaptiveroute.Flush(ctx, adaptiveroute.RedirectSetName); err != nil {
 			warn += fmt.Sprintf("\n⚠️ не удалось очистить список адресов: %v", err)
 		}
-	}
-	h.Config.AdaptiveRoute.Enabled = false
-	if err := h.Config.Save(h.ConfigPath); err != nil {
-		return "", err
+		if names {
+			warn += clearNameRules(ctx)
+		}
 	}
 	if !h.rebindXray(ctx) && warn == "" {
 		// Lower stakes than adaptiveRouteOn's own warning: the REDIRECT

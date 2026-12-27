@@ -16,7 +16,7 @@ func TestL7SNIScreen_KeyboardAndText(t *testing.T) {
 			t.Errorf("%q is a button of the L7 screen but maps to no router action", name)
 		}
 	}
-	if !cb["adxS:home"] || !cb["adrt:home"] {
+	if !cb["adxS:home"] || !cb["adxA:home"] {
 		t.Errorf("L7 screen lacks the counters button or the way back: %v", cb)
 	}
 	text := l7sniScreenText("home", "")
@@ -28,19 +28,6 @@ func TestL7SNIScreen_KeyboardAndText(t *testing.T) {
 	// with the router's answer on top it must still fit one message
 	if n := len([]rune(l7sniScreenText("home", strings.Repeat("я", 400)))); n > telegramTextLimit-100 {
 		t.Errorf("L7 screen with a long answer is %d runes, limit %d", n, telegramTextLimit)
-	}
-}
-
-func TestAdaptiveScreen_LinksToTheL7Screen(t *testing.T) {
-	cb := callbacks(adaptiveRouteScreenKB("home"))
-	if !cb["adxQ:home"] {
-		t.Errorf("adaptive screen has no way into the L7 screen: %v", cb)
-	}
-	if cb["act:l7sni_on:home"] || cb["act:l7sni_off:home"] {
-		t.Errorf("the L7 switches moved to their own screen; the old act: buttons are still on the adaptive one: %v", cb)
-	}
-	if text := adaptiveRouteScreenText("home"); !strings.Contains(text, "L7 SNI и QUIC") {
-		t.Errorf("adaptive screen text does not mention the L7 screen")
 	}
 }
 
@@ -144,7 +131,7 @@ func TestTelegramBot_LateL7SNIStateDoesNotRedrawAScreenTheOperatorLeft(t *testin
 	fake.pushCallback(1, msgID, "adxQ:home")
 	fake.waitForEditContaining(t, 3*time.Second, "🔍 L7 SNI и QUIC — home")
 	// the operator does not wait for the router and goes Back
-	fake.pushCallback(1, msgID, "adrt:home")
+	fake.pushCallback(1, msgID, "adxA:home")
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) && strings.Contains(fake.lastEdit(t).Text, "🔍 L7 SNI и QUIC — home") {
 		time.Sleep(20 * time.Millisecond)
@@ -229,7 +216,8 @@ func TestL7SNIScreens_CallbackDataFitsTelegram(t *testing.T) {
 		t.Fatalf("setup: %q is not a valid router ID", id)
 	}
 	for name, kb := range map[string]inlineKeyboard{
-		"adaptive": adaptiveRouteScreenKB(id), "l7": l7sniScreenKB(id), "stats": l7sniStatsKB(id),
+		"adaptive": adaptiveScreenKB(id, adaptiveState{known: true, on: true}), "adaptive, not known": adaptiveScreenKB(id, adaptiveState{}),
+		"more": adaptiveMoreKB(id), "l7": l7sniScreenKB(id), "stats": l7sniStatsKB(id),
 	} {
 		for _, row := range kb.InlineKeyboard {
 			for _, b := range row {

@@ -145,7 +145,7 @@ func TestAdaptiveListScreen_FirstPage(t *testing.T) {
 	text := adaptiveListScreenText("home", d, 0, "🚫 Исключено: 1.1.1.1")
 	for _, want := range []string{
 		"🚫 Исключено: 1.1.1.1",
-		"🎯 Что перенаправлено — home",
+		"📋 Что в туннеле — home",
 		"Сейчас перенаправлено: 6 — на пробе 1 · подтверждено 2 · подсетей 1 · по имени 1 · без пометки 1",
 		"За час: проб 14 · подтверждено 3 · истекло без вердикта 9 · не помогло 2",
 		"Исключений (не перенаправляются никогда): 3",
@@ -438,25 +438,6 @@ func TestRouterHandler_AdaptiveRouteList_WithoutNdmc(t *testing.T) {
 	h.Config.AdaptiveRoute.Enabled = true
 	if _, err := h.Handle(context.Background(), Command{Action: ActionAdaptiveRouteList}); err == nil || !strings.Contains(err.Error(), "ndmc") {
 		t.Errorf("adrt_list off the router = %v, want the not-a-Keenetic error", err)
-	}
-}
-
-func TestAdaptiveScreen_OffersTheNewLists(t *testing.T) {
-	cb := callbacks(adaptiveRouteScreenKB("home"))
-	if !cb["adxO:home"] || !cb["adxX:home"] {
-		t.Errorf("adaptive screen keyboard = %v, want the two list entry points", cb)
-	}
-	if !cb["adchk:home:on"] || !cb["adchk:home:off"] {
-		t.Errorf("adaptive screen keyboard = %v, want the switch for the direct checks", cb)
-	}
-	text := adaptiveRouteScreenText("home")
-	for _, want := range []string{"Что перенаправлено", "Исключения", "transport adaptive list", "transport adaptive check"} {
-		if !strings.Contains(text, want) {
-			t.Errorf("adaptive screen text lacks %q", want)
-		}
-	}
-	if n := len([]rune(text)); n > telegramTextLimit-100 {
-		t.Errorf("adaptive screen text is %d runes -- too close to the %d limit, the tail would be cut", n, telegramTextLimit)
 	}
 }
 

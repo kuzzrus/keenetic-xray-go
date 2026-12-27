@@ -8,7 +8,7 @@ import (
 
 // What the daemon remembers about adaptive routing's own activity, in
 // memory only. The classify loop writes it, the bot handler (same process)
-// reads it for the status screen and the "что перенаправлено" list; neither
+// reads it for the status screen and the "что в туннеле" list; neither
 // needs it to survive a restart, and nothing here touches the flash.
 //
 // Exists because the log alone could not answer the one question that

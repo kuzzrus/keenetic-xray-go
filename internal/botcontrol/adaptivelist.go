@@ -11,7 +11,7 @@ import (
 	"github.com/kuzzrus/keenetic-xray-go/internal/keenetic"
 )
 
-// The router's half of the bot's "что перенаправлено" and "исключения"
+// The router's half of the bot's "что в туннеле" and "исключения"
 // screens: what is in the redirect set and why, and the operator's
 // never-route list. The router answers in a small tab-separated text (the
 // "#" lines are headers, every other line one row) and the control server
@@ -192,7 +192,7 @@ func (h *RouterHandler) adaptiveRouteExcluded() (string, error) {
 // and what became of the probations. Every line starts with a newline.
 func adaptiveActivityText(t adaptiveroute.Tally, st adaptiveroute.StatsSnapshot, excluded int) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "\nСейчас перенаправлено: %d", t.Total)
+	fmt.Fprintf(&b, "\n"+adaptiveShowCount+"%d", t.Total)
 	if t.Total > 0 {
 		fmt.Fprintf(&b, " — на пробе %d · подтверждено %d · подсетей %d", t.Probation, t.Confirmed, t.Block)
 		if t.L7SNI > 0 {

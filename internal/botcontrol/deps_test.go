@@ -329,10 +329,15 @@ func TestRouterHandler_AdaptiveSwitchOn_BringsTheNames(t *testing.T) {
 	r := newDepsRig(t)
 	r.h.InitScript = "/bin/true"
 	r.h.Config.AdaptiveRoute.OKTTLHours, r.h.Config.L7SNI.QUIC = 12, config.L7SNIQUICObserve
+	rules := 0
+	r.h.ReconcileL7SNI = func(context.Context) error { rules++; return nil }
 
 	out, err := r.h.switchAdaptiveOn(context.Background(), "\n✅ поставил ipset — список адресов")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if rules != 1 {
+		t.Errorf("the capture's rules were tried %d times, want once", rules)
 	}
 	if len(r.features) != 1 || r.features[0] != featuredeps.L7SNI {
 		t.Errorf("asked for the needs of %v, want L7 SNI", r.features)
@@ -370,11 +375,42 @@ func TestRouterHandler_AdaptiveSwitchOn_WorksWithoutTheNames(t *testing.T) {
 	}
 }
 
+// The check of the kernel modules passes a firmware that has none of them: it
+// takes what is not there as a file for built in. The rules tell.
+func TestRouterHandler_AdaptiveSwitchOn_FirmwareRefusesTheRules(t *testing.T) {
+	r := newDepsRig(t)
+	r.h.InitScript = "/bin/true"
+	r.h.ReconcileL7SNI = func(context.Context) error {
+		// the real one places rules only for names that the saved config has on
+		if saved, _ := config.Load(r.h.ConfigPath); !saved.L7SNI.Enabled {
+			t.Error("the rules were tried before the config was saved")
+		}
+		return errors.New("iptables: No chain/target/match by that name.")
+	}
+
+	out, err := r.h.switchAdaptiveOn(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, _ := config.Load(r.h.ConfigPath)
+	if !saved.AdaptiveRoute.Enabled || saved.L7SNI.Enabled || r.h.Config.L7SNI.Enabled {
+		t.Errorf("adaptive routing %v, names %v (in memory %v), want on, off and off",
+			saved.AdaptiveRoute.Enabled, saved.L7SNI.Enabled, r.h.Config.L7SNI.Enabled)
+	}
+	if !strings.Contains(out, "по имени роутер не сможет") || !strings.Contains(out, "No chain/target/match") {
+		t.Errorf("the reply does not say what is missing:\n%s", out)
+	}
+	if strings.Contains(out, "перезапускается") {
+		t.Errorf("a restart for nothing:\n%s", out)
+	}
+}
+
 // Names that are on already need nothing: no packages, no restart of the daemon.
 func TestRouterHandler_AdaptiveSwitchOn_LeavesRunningNamesAlone(t *testing.T) {
 	r := newDepsRig(t)
 	r.h.InitScript = "/bin/true"
 	r.h.Config.L7SNI.Enabled = true
+	r.h.ReconcileL7SNI = func(context.Context) error { t.Error("the rules were touched"); return nil }
 	out, err := r.h.switchAdaptiveOn(context.Background(), "")
 	if err != nil {
 		t.Fatal(err)

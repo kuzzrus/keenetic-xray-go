@@ -2,6 +2,7 @@ package botcontrol
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -215,7 +216,7 @@ func (h *RouterHandler) switchAdaptiveOn(ctx context.Context, notes string) (str
 		// just been tried for adaptive routing, and once more would be a second
 		// `opkg update` out of the same time budget.
 		if err := h.ensureRequiredDeps(ctx, featuredeps.L7SNI).Err(); err != nil {
-			notes += fmt.Sprintf("\n⚠️ Узнавать сайты по имени роутер не сможет, остальное работает: %v", err)
+			notes += namesImpossible(err)
 		} else {
 			startNames = true
 		}
@@ -228,6 +229,17 @@ func (h *RouterHandler) switchAdaptiveOn(ctx context.Context, notes string) (str
 		// the next "show" and written out by the next unrelated save.
 		h.Config.AdaptiveRoute.Enabled, h.Config.L7SNI.Enabled = adaptive, names
 		return "", err
+	}
+
+	if startNames && h.ReconcileL7SNI != nil {
+		// Whether the firmware can do it shows only here. The step above loads
+		// the kernel modules that it finds as files and takes the others for built
+		// in; without them the rules of the capture do not go in. (The hook reads
+		// the config from disk, hence after the save.)
+		if err := h.ReconcileL7SNI(ctx); err != nil {
+			startNames, h.Config.L7SNI.Enabled = false, false
+			notes += namesImpossible(errors.Join(err, h.Config.Save(h.ConfigPath))) + clearNameRules(ctx)
+		}
 	}
 
 	const done = "Адаптивная маршрутизация включена"
@@ -251,6 +263,10 @@ func (h *RouterHandler) switchAdaptiveOn(ctx context.Context, notes string) (str
 		notes += "\n⚠️ не удалось применить живьём (демон не ответил) — нажмите ♻️ Рестарт демона на карточке роутера, иначе редирект уже активен, а xray его пока не слушает"
 	}
 	return done + notes, nil
+}
+
+func namesImpossible(err error) string {
+	return fmt.Sprintf("\n⚠️ Узнавать сайты по имени роутер не сможет, остальное работает: %v", err)
 }
 
 // adaptiveRouteOff turns off what adaptiveRouteOn turned on, the site names

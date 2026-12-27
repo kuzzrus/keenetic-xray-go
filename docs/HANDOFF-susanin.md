@@ -761,9 +761,11 @@ say whether the thing was on. It is one switch now, see `🎯 Адаптивна
 
 - `adrt_on` turns L7 SNI on as well (`switchAdaptiveOn`). The direct check of the
   next section is at its best with the name that the client asked for, and sites
-  of the operator's own lists are caught past the router's DNS. Without the NFLOG
-  modules it goes on without, and says so. The capture only starts with the
-  daemon, hence a restart; names that are on already need none.
+  of the operator's own lists are caught past the router's DNS. The capture's rules
+  are put in place first: `EnsureNFLOGModule` takes a module that it does not find
+  as a file for built in, so only the rules tell whether the firmware can do it. If
+  they do not go in, it goes on without the names, and says so. The capture only
+  starts with the daemon, hence a restart; names that are on already need none.
 - `adrt_off` turns both off and takes the capture's rules away, but does not
   restart the daemon: failover would start over with the primary. The capture
   stays parked, without packets, until the next start.

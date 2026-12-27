@@ -891,8 +891,9 @@ acknowledged and never answered: that site stays closed.
   all was well. Eleven were for connections that had fallen silent, ten of them
   merely idle. The eleventh was frozen, after 22 replies, and the check had that
   in 2.8 s; v0.32.133 had that same address on probation three times that day and
-  let it go again every time, unable to rule out an outage. The twelfth cleared
-  an address that had not answered two SYNs. v0.32.133 confirmed it for 6 hours.
+  let it go again every time, twice because it could not rule out an outage. The
+  twelfth cleared an address that had not answered two SYNs; v0.32.133 confirmed
+  it for 6 hours.
 - The counters of accelerated connections (`[FASTNAT]` in conntrack) are up to
   date every second.
 - A look at 700 connections takes 35 to 40 ms of processor time, more than half

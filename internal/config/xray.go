@@ -31,6 +31,10 @@ type XrayConfigOptions struct {
 	// on for debugging.
 	AccessLog bool
 
+	// SmallRAM is for a router with 128 MB of RAM (meminfo.Small): keep little in
+	// the buffers of XHTTP, see smallH2Params.
+	SmallRAM bool
+
 	// SidecarSOCKS is the local port a `naive` sidecar process is
 	// listening on (internal/failover starts and owns that process; this
 	// package never launches anything). Required when Outbound.Protocol
@@ -167,7 +171,7 @@ func GenerateXrayConfig(opts XrayConfigOptions) ([]byte, error) {
 		inbounds = append(inbounds, tIn)
 	}
 
-	outbound, err := buildOutbound(opts.Outbound, opts.XHTTPMode, opts.SidecarSOCKS)
+	outbound, err := buildOutbound(opts.Outbound, opts.XHTTPMode, opts.SidecarSOCKS, opts.SmallRAM)
 	if err != nil {
 		return nil, err
 	}
@@ -312,7 +316,7 @@ func transparentInbound(o TransparentOptions) (xrayInbound, error) {
 	}, nil
 }
 
-func buildOutbound(p Profile, xhttpMode string, sidecarSOCKS int) (xrayOutbound, error) {
+func buildOutbound(p Profile, xhttpMode string, sidecarSOCKS int, smallRAM bool) (xrayOutbound, error) {
 	// Protocol == "naive" doesn't speak vless at all -- its egress is a
 	// separate `naive` process (internal/naivecore + the process manager
 	// in internal/failover) that does the actual censorship-resistant
@@ -353,7 +357,7 @@ func buildOutbound(p Profile, xhttpMode string, sidecarSOCKS int) (xrayOutbound,
 		settings["flow"] = p.Flow
 	}
 
-	stream, err := buildStreamSettings(p, xhttpMode)
+	stream, err := buildStreamSettings(p, xhttpMode, smallRAM)
 	if err != nil {
 		return xrayOutbound{}, err
 	}
@@ -437,7 +441,22 @@ func buildAmneziaWGOutbound(p Profile) (xrayOutbound, error) {
 	}, nil
 }
 
-func buildStreamSettings(p Profile, xhttpMode string) (map[string]any, error) {
+// smallH2Params is how much of a download XHTTP may hold for a client that has
+// not taken it yet, on a router with 128 MB of RAM. By itself xray does as
+// Chromium does, 15 MB per connection and 6 per stream, and where the processor is
+// the bottleneck that fills up: on an emulated router 24 downloads at once made the
+// core grow to 76 MB, and it was killed for it. With these, and the limit that
+// coreEnv sets, 60 at once left 17 MB free. One download still gets 80 Mbit/s at
+// 50 ms, more than such a processor decrypts. A core that does not know the key
+// ignores it.
+func smallH2Params() map[string]any {
+	return map[string]any{
+		"MaxReceiveBufferPerConnection": 4 << 20,
+		"MaxReceiveBufferPerStream":     512 << 10,
+	}
+}
+
+func buildStreamSettings(p Profile, xhttpMode string, smallRAM bool) (map[string]any, error) {
 	stream := map[string]any{
 		"network": p.Network,
 	}
@@ -532,6 +551,9 @@ func buildStreamSettings(p Profile, xhttpMode string) (map[string]any, error) {
 		}
 		if mode != "" {
 			xhttpSettings["mode"] = mode
+		}
+		if _, own := xhttpSettings["h2Params"]; smallRAM && !own {
+			xhttpSettings["h2Params"] = smallH2Params()
 		}
 		stream["xhttpSettings"] = xhttpSettings
 	default:

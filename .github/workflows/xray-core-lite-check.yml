@@ -22,6 +22,7 @@ on:
     paths:
       - cmd/xray-slim/**
       - packaging/xray-core/**
+      - packaging/go-overlay.sh
       - internal/config/profile.go
       - internal/config/superlite.go
       - internal/config/xray*.go
@@ -84,8 +85,10 @@ jobs:
           cd xray-core
           git apply "../packaging/xray-core/amneziawg-$TAG.patch"
           protoc --go_out=. --go_opt=paths=source_relative -I. proxy/wireguard/config.proto
+          overlay="$(sh ../packaging/go-overlay.sh make "$RUNNER_TEMP/go-overlay")"
           for arch in amd64 386; do
-            GOARCH=$arch go build -ldflags "-s -w -buildid=" -o "$RUNNER_TEMP/bin/xray-full-$arch" ./main
+            GOARCH=$arch go build -overlay "$overlay" -ldflags "-s -w -buildid=" -o "$RUNNER_TEMP/bin/xray-full-$arch" ./main
+            sh ../packaging/go-overlay.sh check "$RUNNER_TEMP/bin/xray-full-$arch"
           done
           mkdir awgloop
           cp ../packaging/xray-core/awgloop/main.go awgloop/

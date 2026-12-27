@@ -21,3 +21,6 @@ func FreeBytes(path string) (int64, error) {
 	const oneEiB = 1 << 60
 	return oneEiB, nil
 }
+
+// Compresses is a stub like FreeBytes.
+func Compresses(string) bool { return false }

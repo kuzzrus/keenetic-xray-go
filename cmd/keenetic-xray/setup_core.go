@@ -163,7 +163,7 @@ func promptXrayCore(reader *bufio.Reader, cfg *config.Config) {
 		}
 		switch {
 		case err != nil:
-			fmt.Println("  не вышло:", cmp.Or(botcontrol.CoreTooBig(err), err))
+			fmt.Println("  не вышло:", cmp.Or(botcontrol.CoreTrouble(err), err))
 		case refused != nil:
 			fmt.Println("  ⚠️ ядро стоит, но не принимает конфиг этого роутера, туннель на нём не поднимется. Ответ ядра:", refused)
 			fmt.Println("     Попробуй другое. Если не берёт ни новое, ни прежнее, дело в самой ссылке.")

@@ -83,6 +83,26 @@ case "$RAM_FREE" in *[!0-9]* | "") RAM_FREE= ;; esac
 if [ -n "$OPT_FREE" ] && [ -n "$RAM_FREE" ] && [ "$OPT_FREE" -lt 40960 ] && [ "$RAM_FREE" -ge 8192 ]; then
     TMP_DIR=/tmp
 fi
+# Which of the two packages of this architecture. All of a packed program (UPX) is in
+# RAM for as long as it runs, and it takes as much again to start; the kernel kills
+# it where there is not that much. So a router with 128 MB of RAM gets the program
+# unpacked, "_unpacked.ipk", if there is room for that: a flash that compresses holds
+# it in a megabyte more than the packed one, any other disk in three times as much.
+# On a first install the core comes after it, and that matters more: 7 MB unpacked,
+# the smallest. (180 MB: internal/meminfo has the same number.)
+UNPACKED=
+MEM_TOTAL="$(awk '$1 == "MemTotal:" {print $2}' /proc/meminfo 2>/dev/null || true)"
+case "$MEM_TOTAL" in *[!0-9]* | "") MEM_TOTAL= ;; esac
+if [ -n "$MEM_TOTAL" ] && [ "$MEM_TOTAL" -lt 184320 ] && [ -n "$OPT_FREE" ]; then
+    un_min=40960
+    case "$(awk '$2 == "/opt" {print $3}' /proc/mounts 2>/dev/null || true)" in
+        *ubifs* | *jffs2*)
+            un_min=13312
+            [ ! -f /opt/sbin/keenetic-xray ] || un_min=3072
+            ;;
+    esac
+    [ "$OPT_FREE" -lt "$un_min" ] || UNPACKED=1
+fi
 TMP_IPK="$TMP_DIR/keenetic-xray-install.$$.ipk"
 # Cleaned up on every exit path -- set -e above means a failed `opkg
 # install` would otherwise skip a plain trailing `rm`, leaving it behind
@@ -225,10 +245,18 @@ echo "keenetic-xray: detected architecture $ARCH"
 # moment a new release ships, since asset filenames embed the version.
 API_URL="https://api.github.com/repos/${REPO}/releases/latest"
 RELEASE_JSON="$(fetch "$API_URL")"
-ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" \
-    | grep -o "\"browser_download_url\": *\"[^\"]*_${ARCH}\.ipk\"" \
-    | sed -e 's/.*"\(https[^"]*\)"/\1/' \
-    | head -n 1)"
+# asset_url <pattern> -- the first asset whose name ends like that, if any.
+asset_url() {
+    printf '%s\n' "$RELEASE_JSON" \
+        | grep -o "\"browser_download_url\": *\"[^\"]*$1\"" \
+        | sed -e 's/.*"\(https[^"]*\)"/\1/' \
+        | head -n 1
+}
+ASSET_URL=
+if [ -n "$UNPACKED" ]; then
+    ASSET_URL="$(asset_url "_${ARCH}_unpacked\.ipk")"
+fi
+[ -n "$ASSET_URL" ] || ASSET_URL="$(asset_url "_${ARCH}\.ipk")"
 if [ -z "$ASSET_URL" ]; then
     echo "keenetic-xray: could not find a .ipk for $ARCH in the latest release ($API_URL)" >&2
     exit 1
@@ -248,10 +276,7 @@ fetch "$ASSET_URL" "$TMP_IPK"
 # script runs before that binary even exists on the router -- there's no
 # equivalent to fall back on here.
 if command -v sha256sum >/dev/null 2>&1; then
-    CHECKSUMS_URL="$(printf '%s\n' "$RELEASE_JSON" \
-        | grep -o '"browser_download_url": *"[^"]*checksums\.txt"' \
-        | sed -e 's/.*"\(https[^"]*\)"/\1/' \
-        | head -n 1)"
+    CHECKSUMS_URL="$(asset_url "checksums\.txt")"
     ASSET_NAME="$(basename "$ASSET_URL")"
     WANT_SUM=""
     if [ -n "$CHECKSUMS_URL" ]; then
@@ -272,20 +297,25 @@ fi
 
 # opkg removes the installed version first and unpacks the new one after that: if
 # it turns out not to fit then, the router is left with neither. The package takes
-# about what the program inside does, which comes packed. The old one makes room,
-# unless it is still running somewhere after the package has stopped the daemon.
+# about what the program inside does, which comes packed; unpacked, a third more, on
+# a flash that compresses it. The old one makes room, unless it is still running
+# somewhere after the package has stopped the daemon.
 fits() {
     [ -f /opt/sbin/keenetic-xray ] || return 0 # a first install: nothing to lose
     if [ -z "$OPT_FREE" ] || [ "$OPT_FREE" -ge 40960 ]; then return 0; fi
     [ "$TMP_DIR" = /tmp ] || sync # df counts what is not written yet at its worst
     fi_have="$(free_kb /opt)"
-    fi_need=$(($(wc -c <"$TMP_IPK") / 1024 + 512))
+    fi_need=$(($(wc -c <"$TMP_IPK") / 1024))
+    case "$ASSET_URL" in *_unpacked.ipk) fi_need=$((fi_need * 4 / 3)) ;; esac
+    fi_need=$((fi_need + 512))
+    fi_old=$(($(wc -c </opt/sbin/keenetic-xray) / 1024))
+    [ "$fi_old" -lt 6144 ] || fi_old=$((fi_old / 3)) # an unpacked one: 10 MB, 4 on the flash
     fi_hint=""
     for fi_pid in $(ls -l /proc/[0-9]*/exe 2>/dev/null | sed -n 's|.*/proc/\([0-9]*\)/exe -> .*sbin/keenetic-xray$|\1|p'); do
         tr '\0' '\n' <"/proc/$fi_pid/cmdline" 2>/dev/null | grep -qx daemon && continue
         fi_hint=" Закройте keenetic-xray в других окнах SSH, он держит место."
     done
-    [ -n "$fi_hint" ] || fi_have=$((fi_have + $(wc -c </opt/sbin/keenetic-xray) / 1024))
+    [ -n "$fi_hint" ] || fi_have=$((fi_have + fi_old))
     [ "$fi_have" -lt "$fi_need" ] || return 0
     echo "keenetic-xray: на /opt не хватит места для обновления: нужно $fi_need КБ, найдётся $fi_have.$fi_hint Установленная версия не тронута." >&2
     return 1

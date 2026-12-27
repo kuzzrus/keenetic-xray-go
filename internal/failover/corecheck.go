@@ -6,12 +6,16 @@ import (
 	"time"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
+	"github.com/kuzzrus/keenetic-xray-go/internal/meminfo"
 	"github.com/kuzzrus/keenetic-xray-go/internal/xrayctl"
 )
 
 // coreCheckTimeout bounds one `xray run -test`: unpacking the binary and
 // building the instance takes a few seconds on the slowest routers.
 const coreCheckTimeout = 45 * time.Second
+
+// smallRAM is a variable for the tests.
+var smallRAM = meminfo.Small
 
 // validateCore is a variable so tests can stand in for the cores.
 var validateCore = xrayctl.ValidateConfigData
@@ -31,6 +35,7 @@ func productionConfig(cfg *config.Config, profile config.Profile, listen string,
 		Transparent:  transparentInboundOpts(cfg),
 		SidecarSOCKS: sidecarSOCKS,
 		AccessLog:    cfg.XrayAccessLog, // pretest and the quality sweep never log connections
+		SmallRAM:     smallRAM(),
 	})
 }
 

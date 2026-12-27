@@ -31,3 +31,14 @@ func FreeBytes(path string) (int64, error) {
 	// must build for both arm64 and mipsle.
 	return int64(stat.Bavail) * int64(stat.Bsize), nil
 }
+
+// Compresses reports whether the filesystem of path compresses what is written to
+// it: UBIFS and JFFS2, that is a router's internal flash.
+func Compresses(path string) bool {
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(path, &stat); err != nil {
+		return false
+	}
+	const ubifs, jffs2 = 0x24051905, 0x72b6
+	return int64(stat.Type) == ubifs || int64(stat.Type) == jffs2
+}

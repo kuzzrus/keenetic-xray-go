@@ -10,8 +10,9 @@ name: Xray-core lite build
 #              (cmd/xray-slim/superlite.go)
 # Per flavor and arch it produces:
 #   xray-<tag>-linux-<goarch>          UPX-packed, runs directly
-#   xray-<tag>-linux-<goarch>.xz       plain xz of the unpacked binary (fallback if UPX won't exec on a given router)
-#   *.sha256                           checksums for both
+#   xray-<tag>-linux-<goarch>.gz       the unpacked binary, for the routers with 128 MB of RAM (see internal/xraycore)
+#   xray-<tag>-linux-<goarch>.xz       plain xz of the same (fallback if UPX won't exec on a given router)
+#   *.sha256                           checksums for all three
 #   xray-<tag>-linux-<goarch>.provenance.txt
 # published to releases tagged  xray-core-lite/<tag>  and
 # xray-core-superlite/<tag>  -- series of their own, so the regular
@@ -132,6 +133,8 @@ jobs:
 
           # xz fallback: plain compress of the unpacked binary
           xz -9 -e -k -c xray > "${base}.xz"
+          # the same for a router to install: it has no xz
+          gzip -9 -n -c xray > "${base}.gz"
 
           # UPX: primary, runs in place
           cp xray "$base"
@@ -140,7 +143,7 @@ jobs:
           upx -t "$base"
           sha_packed="$(sha256sum "$base" | awk '{print $1}')"
 
-          sha256sum "$base" "${base}.xz" > "${base}.sha256"
+          sha256sum "$base" "${base}.gz" "${base}.xz" > "${base}.sha256"
 
           marker="$(sh "$GITHUB_WORKSPACE/packaging/xray-core/build-lite.sh" marker "$FLAVOR" "$GITHUB_WORKSPACE/xray-core")"
           go_ver="$(cd "$GITHUB_WORKSPACE/xray-core" && awk '/^go /{print $2; exit}' go.mod)"
@@ -161,7 +164,7 @@ jobs:
             echo "license:         MPL-2.0 — https://github.com/XTLS/Xray-core/blob/${VER}/LICENSE"
           } > "${base}.provenance.txt"
 
-          ls -l "$base" "${base}.xz" "${base}.sha256" "${base}.provenance.txt"
+          ls -l "$base" "${base}.gz" "${base}.xz" "${base}.sha256" "${base}.provenance.txt"
 
       - uses: actions/download-artifact@v8
         with:
@@ -209,6 +212,7 @@ jobs:
           name: ${{ matrix.flavor }}-${{ matrix.goarch }}
           path: |
             ${{ runner.temp }}/xray-${{ inputs.xray_version }}-linux-${{ matrix.goarch }}
+            ${{ runner.temp }}/xray-${{ inputs.xray_version }}-linux-${{ matrix.goarch }}.gz
             ${{ runner.temp }}/xray-${{ inputs.xray_version }}-linux-${{ matrix.goarch }}.xz
             ${{ runner.temp }}/xray-${{ inputs.xray_version }}-linux-${{ matrix.goarch }}.sha256
             ${{ runner.temp }}/xray-${{ inputs.xray_version }}-linux-${{ matrix.goarch }}.provenance.txt
@@ -239,7 +243,7 @@ jobs:
           set -eu
           ls -l lite superlite
           for flavor in lite superlite; do # both complete before either is touched
-            [ "$(find "$flavor" -type f | wc -l)" -eq 8 ] || { echo "::error::$flavor: expected 8 assets (2 architectures x 4 files)"; exit 1; }
+            [ "$(find "$flavor" -type f | wc -l)" -eq 10 ] || { echo "::error::$flavor: expected 10 assets (2 architectures x 5 files)"; exit 1; }
           done
 
           publish() { # <flavor> <release tag> <what it is> <how to get it>

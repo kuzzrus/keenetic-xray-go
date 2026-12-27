@@ -180,28 +180,33 @@ func TestInstallFits(t *testing.T) {
 		t.Fatal(err)
 	}
 	cases := map[string]struct {
-		freeKB    int
-		installed bool
-		running   string // what runs from the installed program
-		want      bool
+		freeKB  int
+		oldKB   int    // the installed program, 0 for none
+		running string // what runs from it
+		pkg     string // what the package is called after the architecture
+		want    bool
 	}{
-		"in the place of the old one":           {600, true, "daemon", true},
-		"nothing runs":                          {600, true, "", true},
-		"not even there":                        {400, true, "daemon", false},
-		"a menu is open and keeps its place":    {600, true, "daemon menu", false},
-		"a menu is open, the daemon is down":    {600, true, "menu", false},
-		"a menu is open, there is room for two": {4000, true, "daemon menu", true},
-		"a first install":                       {100, false, "", true},
-		"plenty of flash":                       {50000, true, "daemon menu", true},
+		"in the place of the old one":           {600, 3000, "daemon", "", true},
+		"nothing runs":                          {600, 3000, "", "", true},
+		"not even there":                        {400, 3000, "daemon", "", false},
+		"a menu is open and keeps its place":    {600, 3000, "daemon menu", "", false},
+		"a menu is open, the daemon is down":    {600, 3000, "menu", "", false},
+		"a menu is open, there is room for two": {4000, 3000, "daemon menu", "", true},
+		"a first install":                       {100, 0, "", "", true},
+		"plenty of flash":                       {50000, 3000, "daemon menu", "", true},
+		"unpacked, for a packed one":            {1600, 3000, "daemon", "_unpacked", true},
+		"the same with less room":               {1400, 3000, "daemon", "_unpacked", false},
+		"unpacked, for an unpacked one":         {1200, 10200, "daemon", "_unpacked", true},
+		"packed, for an unpacked one":           {200, 10200, "daemon", "", true},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			program, ipk := filepath.Join(dir, "sbin", "keenetic-xray"), filepath.Join(dir, "new.ipk")
 			_ = os.Mkdir(filepath.Join(dir, "sbin"), 0o755)
-			for path, there := range map[string]bool{program: tc.installed, ipk: true} {
-				if there {
-					if err := os.WriteFile(path, make([]byte, 3000<<10), 0o755); err != nil {
+			for path, kb := range map[string]int{program: tc.oldKB, ipk: 3000} {
+				if kb > 0 {
+					if err := os.WriteFile(path, make([]byte, kb<<10), 0o755); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -224,7 +229,8 @@ func TestInstallFits(t *testing.T) {
 			sh := shell()
 			script := "set -eu\nfree_kb() { echo " + free + "; }\n" + fn + "fits || exit 1\necho went on\n"
 			cmd := exec.Command(sh[0], append(sh[1:], "-c", script)...)
-			cmd.Env = append(os.Environ(), "OPT_FREE="+free, "TMP_DIR=/tmp", "TMP_IPK="+ipk)
+			cmd.Env = append(os.Environ(), "OPT_FREE="+free, "TMP_DIR=/tmp", "TMP_IPK="+ipk,
+				"ASSET_URL=https://example.invalid/keenetic-xray_1.0-1_mipsel-3.4"+tc.pkg+".ipk")
 			var stderr strings.Builder
 			cmd.Stderr = &stderr
 			out, _ := cmd.Output()

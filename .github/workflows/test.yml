@@ -47,6 +47,7 @@ jobs:
             install.sh \
             server-install.sh \
             packaging/build-ipk.sh \
+            packaging/go-overlay.sh \
             packaging/ipk/postinst \
             packaging/ipk/prerm \
             packaging/init.d/S99keenetic-xray \

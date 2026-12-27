@@ -6,7 +6,8 @@
 #       its protobuf, then cut the tree down with cmd/xray-slim and tidy imports
 #   build-lite.sh build <flavor> <xray-core-checkout> <goarch> <out-binary>
 #       build the prepared tree the way the regular core is built (CGO off,
-#       -trimpath, -s -w), with the marker below in the `xray version` banner
+#       -trimpath, -s -w, ../go-overlay.sh), with the marker below in the
+#       `xray version` banner
 #   build-lite.sh marker <flavor> <xray-core-checkout>
 #       print that marker: "<flavor>-<commit>", with ".<revision>" for superlite
 #
@@ -14,9 +15,10 @@
 # TCP and XHTTP only); see cmd/xray-slim.
 #
 # prepare and build are two commands so one prepared checkout can be built for
-# several architectures. Needs go, git, gofmt, goimports, protoc and
-# protoc-gen-go on PATH. Used by .github/workflows/xray-core-lite.yml and
-# xray-core-lite-check.yml; the same commands work locally.
+# several architectures. Needs go, git, gofmt, goimports, protoc, protoc-gen-go
+# and, for one of the checks, readelf on PATH. Used by
+# .github/workflows/xray-core-lite.yml and xray-core-lite-check.yml; the same
+# commands work locally.
 set -eu
 
 die() {
@@ -108,9 +110,11 @@ build() {
 	if [ "$goarch" = mipsle ]; then
 		mips=softfloat
 	fi
+	overlay=$(sh "$repo/packaging/go-overlay.sh" make "$xray/.go-overlay")
 	CGO_ENABLED=0 GOOS=linux GOARCH=$goarch GOMIPS=$mips GOFLAGS=-trimpath \
-		go build -tags "$TAGS" -ldflags "-s -w -buildid= -X github.com/xtls/xray-core/core.build=${mark}" -o "$out" ./main
+		go build -overlay "$overlay" -tags "$TAGS" -ldflags "-s -w -buildid= -X github.com/xtls/xray-core/core.build=${mark}" -o "$out" ./main
 	check_no_templates "$out"
+	sh "$repo/packaging/go-overlay.sh" check "$out"
 	ls -l "$out"
 }
 

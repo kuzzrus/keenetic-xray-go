@@ -21,15 +21,27 @@ type Config struct {
 	// Config from the router's actual LAN config, not by this package.
 	LANSubnets []*net.IPNet
 
+	// RedirectPort is xray's inbound port that our REDIRECT sends connections
+	// to -- how a tunnelled connection is told from a direct one, see
+	// viaTunnel. A live setting, set by the caller like the ones below; 0
+	// makes every connection look direct, and then ClrJudge judges nothing.
+	RedirectPort uint
+
 	FastSynMinOp int // ClrFast: minimum orig packets on a silent SYN_SENT before it's suspicious
+
+	SecondLook   time.Duration // ClrFast/ClrSoft: a connection must have looked unanswered this long ago already
+	StaleAfter   time.Duration // ClrFast/ClrSoft: ... and must have sent something within this, or nobody is asking any more
+	AnswerWait   time.Duration // ClrJudge: a probation fails after this much unanswered waiting in the tunnel
+	OKAnswerWait time.Duration // ClrJudge: a confirmed address, after this much while the tunnel answered others
+	ProofWindow  time.Duration // how long one answer, to anyone, proves that the way it came works: the tunnel's or the provider's
 
 	TestTTL         time.Duration // how long a "test" (provisional) promotion lasts before ClrJudge decides
 	OKTTL           time.Duration // how long a confirmed-ok destination stays routed without a healthy re-check
 	OKRefreshBelow  time.Duration // refresh ok's TTL once less than this remains
 	CooldownTTL     time.Duration // after a failed test: don't re-promote for this long
-	CooldownOKTTL   time.Duration // after a previously-ok destination stops working: shorter cooldown
+	CooldownOKTTL   time.Duration // shorter cooldown: a confirmed destination stopped working, or a test failed while the tunnel answered nobody
 	WatchTTL        time.Duration // ClrSoft's late-stall watch window
-	WatchRetryBelow time.Duration // confirm a late-stall once the watch window has this long or less left
+	WatchRetryBelow time.Duration // confirm a late-stall by what the client sent in the last this long of the watch window
 
 	// ClrBlockPromote: once at least BlockThreshold distinct addresses
 	// inside the same BlockCIDRBits-bit network are individually
@@ -145,7 +157,18 @@ type Config struct {
 // explicitly from the router's real LAN config.
 func DefaultConfig() Config {
 	return Config{
-		FastSynMinOp:    2,
+		FastSynMinOp: 2,
+
+		// A little under the loop's 500 ms, so that a tick that comes early
+		// still counts as the second look.
+		SecondLook: 400 * time.Millisecond,
+		StaleAfter: 5 * time.Second,
+		// The first answer through a working tunnel takes well under a second,
+		// a slow one two or three.
+		AnswerWait:   6 * time.Second,
+		OKAnswerWait: 10 * time.Second,
+		ProofWindow:  3 * time.Second,
+
 		TestTTL:         60 * time.Second,
 		OKTTL:           6 * time.Hour,
 		OKRefreshBelow:  3 * time.Hour,
@@ -291,11 +314,14 @@ func fromLAN(cfg *Config, src string) bool {
 }
 
 // candidateOK reports whether dst is free to be freshly classified --
-// not already in the ok, test, or cooldown state for this protocol.
-// Mirrors upstream's candidate_ok exactly (src/classifier.c).
-func candidateOK(state *State, udp bool, dst string, now time.Time) bool {
-	i := protoIndex(udp)
-	return !state.OK[i].has(dst, now) &&
-		!state.Test[i].has(dst, now) &&
-		!state.Cooldown[i].has(dst, now)
+// not already in the ok, test, or cooldown state. Upstream's candidate_ok
+// (src/classifier.c) asks for one protocol only; its ipsets are per protocol,
+// ours has one entry per address. Promoting an address TCP had already
+// confirmed because of its QUIC would cut that entry's kernel timeout from
+// hours to cfg.TestTTL while State went on believing in the hours.
+func candidateOK(state *State, dst string, now time.Time) bool {
+	if _, tier := state.tierOf(dst, now); tier != "" {
+		return false
+	}
+	return !state.Cooldown[0].has(dst, now) && !state.Cooldown[1].has(dst, now)
 }

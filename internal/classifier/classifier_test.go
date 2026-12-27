@@ -6,10 +6,13 @@ import (
 	"time"
 )
 
+const testRedirectPort = 12080
+
 func testConfig() *Config {
 	cfg := DefaultConfig()
 	_, n, _ := net.ParseCIDR("192.168.1.0/24")
 	cfg.LANSubnets = []*net.IPNet{n}
+	cfg.RedirectPort = testRedirectPort
 	return &cfg
 }
 
@@ -28,12 +31,37 @@ func udpFlow(dport uint, op, ob, rp, rb uint64) Flow {
 		SPort: 40000, DPort: dport, OP: op, OB: ob, RP: rp, RB: rb, HasReply: rp > 0}
 }
 
+// classifyIntervalForTest mirrors cmd/keenetic-xray's own classifyInterval
+// (500ms) -- this package doesn't import that constant (leaf package, no
+// dependency on cmd/keenetic-xray), it just needs the realistic gap between
+// two looks at conntrack.
+const classifyIntervalForTest = 500 * time.Millisecond
+
+// clrFastTwice shows ClrFast the same connections on two ticks in a row, the
+// second one at now -- what it takes for silence to count.
+func clrFastTwice(t *testing.T, cfg *Config, state *State, flows []Flow, now time.Time) []Action {
+	t.Helper()
+	if got := ClrFast(cfg, state, flows, now.Add(-classifyIntervalForTest)); len(got) != 0 {
+		t.Errorf("first look: actions = %+v, want none", got)
+	}
+	return ClrFast(cfg, state, flows, now)
+}
+
+// clrSoftTwice is the same for ClrSoft.
+func clrSoftTwice(t *testing.T, cfg *Config, state *State, flows []Flow, now time.Time) []Action {
+	t.Helper()
+	if got := ClrSoft(cfg, state, flows, now.Add(-classifyIntervalForTest)); len(got) != 0 {
+		t.Errorf("first look: actions = %+v, want none", got)
+	}
+	return ClrSoft(cfg, state, flows, now)
+}
+
 // --- ClrFast ---
 
 func TestClrFast_TCPSyn(t *testing.T) {
 	cfg, state, now := testConfig(), NewState(), time.Now()
-	actions := ClrFast(cfg, state, []Flow{tcpFlow("SYN_SENT", 2, 0, 0, 0)}, now)
-	if len(actions) != 2 || actions[0].Kind != ActionAddIP || actions[0].IP != blockedDst {
+	actions := clrFastTwice(t, cfg, state, []Flow{tcpFlow("SYN_SENT", 2, 120, 0, 0)}, now)
+	if len(actions) != 2 || actions[0].Kind != ActionAddIP || actions[0].IP != blockedDst || actions[1].Kind != ActionDeleteConntrack {
 		t.Fatalf("actions = %+v, want [AddIP, DeleteConntrack]", actions)
 	}
 	if !state.Test[0].has(blockedDst, now) {
@@ -43,49 +71,163 @@ func TestClrFast_TCPSyn(t *testing.T) {
 
 func TestClrFast_TCPSyn_NotEnoughPackets(t *testing.T) {
 	cfg, state, now := testConfig(), NewState(), time.Now()
-	actions := ClrFast(cfg, state, []Flow{tcpFlow("SYN_SENT", 1, 0, 0, 0)}, now)
+	actions := clrFastTwice(t, cfg, state, []Flow{tcpFlow("SYN_SENT", 1, 60, 0, 0)}, now)
 	if len(actions) != 0 {
 		t.Errorf("actions = %+v, want none (op below FastSynMinOp)", actions)
 	}
 }
 
+// A lost SYN is repeated a second later and answered one round trip after
+// that. A tick landing inside the round trip sees two SYNs and no reply.
+func TestClrFast_TCPSyn_AnsweredBeforeTheSecondLook(t *testing.T) {
+	cfg, state, now := testConfig(), NewState(), time.Now()
+	if got := ClrFast(cfg, state, []Flow{tcpFlow("SYN_SENT", 2, 120, 0, 0)}, now); len(got) != 0 {
+		t.Fatalf("first look: actions = %+v, want none", got)
+	}
+	if got := ClrFast(cfg, state, []Flow{tcpFlow("ESTABLISHED", 4, 700, 3, 3000)}, now.Add(classifyIntervalForTest)); len(got) != 0 {
+		t.Errorf("actions = %+v, want none -- it was answered", got)
+	}
+}
+
+// Two ticks can come almost together when the loop was held up; that is still
+// one look.
+func TestClrFast_TCPSyn_TwoTicksInARowAreOneLook(t *testing.T) {
+	cfg, state, now := testConfig(), NewState(), time.Now()
+	flows := []Flow{tcpFlow("SYN_SENT", 2, 120, 0, 0)}
+	ClrFast(cfg, state, flows, now)
+	if got := ClrFast(cfg, state, flows, now.Add(20*time.Millisecond)); len(got) != 0 {
+		t.Errorf("20 ms later: actions = %+v, want none", got)
+	}
+	if got := ClrFast(cfg, state, flows, now.Add(classifyIntervalForTest)); len(got) != 2 {
+		t.Errorf("half a second later: actions = %+v, want the promotion", got)
+	}
+}
+
+// The conntrack entry of an attempt its client gave up on stays for up to two
+// minutes, and an address may come up for classification again in the meantime
+// -- its probation over, its cooldown over. The dead entry must not put it
+// straight back: that is how one short outage used to keep healthy sites in
+// the tunnel.
+func TestClrFast_AbandonedSYNIsNoEvidence(t *testing.T) {
+	cfg, state, t0 := testConfig(), NewState(), time.Now()
+	abandoned := []Flow{tcpFlow("SYN_SENT", 4, 240, 0, 0)}
+	state.Cooldown[0].add(blockedDst, t0, cfg.CooldownOKTTL)
+	now := t0
+	for ; now.Sub(t0) < 2*time.Minute; now = now.Add(classifyIntervalForTest) {
+		if got := ClrFast(cfg, state, abandoned, now); len(got) != 0 {
+			t.Fatalf("%v after the last SYN: actions = %+v, want none", now.Sub(t0), got)
+		}
+		state.Expire(now)
+	}
+
+	// Somebody does ask again: that counts at the usual pace.
+	retried := []Flow{tcpFlow("SYN_SENT", 5, 300, 0, 0)}
+	if got := clrFastTwice(t, cfg, state, retried, now.Add(classifyIntervalForTest)); len(got) != 2 {
+		t.Errorf("a new SYN from the same connection: actions = %+v, want the promotion", got)
+	}
+}
+
+// A port comes round again: the new connection is not as old as the last one
+// that used it.
+func TestClrFast_ReusedPortStartsOver(t *testing.T) {
+	cfg, state, now := testConfig(), NewState(), time.Now()
+	ClrFast(cfg, state, []Flow{tcpFlow("TIME_WAIT", 20, 9000, 30, 40000)}, now)
+	for i, want := range []int{0, 2} {
+		now = now.Add(classifyIntervalForTest)
+		if got := ClrFast(cfg, state, []Flow{tcpFlow("SYN_SENT", 2, 120, 0, 0)}, now); len(got) != want {
+			t.Errorf("look %d at the new connection: actions = %+v, want %d of them", i+1, got, want)
+		}
+	}
+}
+
 func TestClrFast_TCPClose(t *testing.T) {
-	// v0.3.8's loosened threshold: rp<=2 && rb<256 (was rp==0 && rb==0).
-	cfg, state, now := testConfig(), NewState(), time.Now()
-	actions := ClrFast(cfg, state, []Flow{tcpFlow("CLOSE", 1, 0, 2, 255)}, now)
-	if len(actions) != 2 {
-		t.Fatalf("actions = %+v, want a promotion (rp=2,rb=255 is within the loosened threshold)", actions)
+	const synAck, ack, rst, hello = 60, 52, 40, 52 + 517
+	const w10SynAck, w10Ack, w10Hello = 52, 40, 40 + 517 // no timestamps: Windows
+	cases := []struct {
+		name string
+		flow Flow
+		want bool
+	}{
+		{"reset in answer to the request", tcpFlow("CLOSE", 3, 60+ack+hello, 2, synAck+rst), true},
+		{"the same, the request acknowledged first", tcpFlow("CLOSE", 3, 60+ack+hello, 3, synAck+ack+rst), true},
+		{"the same from Windows", tcpFlow("CLOSE", 3, 52+w10Ack+w10Hello, 2, w10SynAck+rst), true},
+		{"a short plain-HTTP request from Windows", tcpFlow("CLOSE", 3, 52+w10Ack+40+78, 2, w10SynAck+rst), true},
+
+		// The client's own doing: a program that raced several connections
+		// drops the losers. Measured 2026-12-27: this alone put healthy sites
+		// into the redirect set.
+		{"cancelled before the SYN-ACK arrived", tcpFlow("CLOSE", 2, 60+rst, 1, synAck), false},
+		{"connected and dropped without asking", tcpFlow("CLOSE", 3, 60+ack+rst, 1, synAck), false},
+		{"dropped with the request still on its way", tcpFlow("CLOSE", 4, 60+ack+hello+rst, 1, synAck), false},
+
+		{"answered, then reset", tcpFlow("CLOSE", 5, 60+3*ack+hello, 4, synAck+ack+1492+rst), false},
+		{"reset after a long upload", tcpFlow("CLOSE", 400, 400*1492, 201, synAck+199*ack+rst), false},
+		{"closed the normal way", tcpFlow("TIME_WAIT", 5, 60+3*ack+hello, 3, synAck+2*ack), false},
+	}
+	for _, c := range cases {
+		cfg, state, now := testConfig(), NewState(), time.Now()
+		got := ClrFast(cfg, state, []Flow{c.flow}, now)
+		if promoted := len(got) == 2; promoted != c.want {
+			t.Errorf("%s: actions = %+v, promoted = %v, want %v", c.name, got, promoted, c.want)
+		}
 	}
 }
 
-func TestClrFast_TCPClose_TooMuchReply(t *testing.T) {
+// Four datagrams out and none back is what every QUIC handshake looks like for
+// one round trip, and a tick lands there often enough: on a live router this
+// rule listed 4 of 4 healthy QUIC servers (2026-12-27).
+func TestClrFast_QUICIsNotItsBusiness(t *testing.T) {
 	cfg, state, now := testConfig(), NewState(), time.Now()
-	actions := ClrFast(cfg, state, []Flow{tcpFlow("CLOSE", 1, 0, 3, 0)}, now)
-	if len(actions) != 0 {
-		t.Errorf("actions = %+v, want none (rp=3 exceeds the threshold)", actions)
-	}
-}
-
-func TestClrFast_QUIC(t *testing.T) {
-	cfg, state, now := testConfig(), NewState(), time.Now()
-	actions := ClrFast(cfg, state, []Flow{udpFlow(443, 3, 0, 0, 0)}, now)
-	if len(actions) != 2 {
-		t.Fatalf("actions = %+v, want a promotion", actions)
+	for i := 0; i < 20; i++ {
+		now = now.Add(classifyIntervalForTest)
+		if got := ClrFast(cfg, state, []Flow{udpFlow(443, uint64(4+i), 5000, 0, 0)}, now); len(got) != 0 {
+			t.Fatalf("actions = %+v, want none", got)
+		}
 	}
 }
 
 func TestClrFast_SkipsNonLANAndPrivateDst(t *testing.T) {
 	cfg, now := testConfig(), time.Now()
-	nonLAN := tcpFlow("SYN_SENT", 5, 0, 0, 0)
+	nonLAN := tcpFlow("SYN_SENT", 5, 300, 0, 0)
 	nonLAN.Src = "203.0.113.9"
-	privateDst := tcpFlow("SYN_SENT", 5, 0, 0, 0)
+	privateDst := tcpFlow("SYN_SENT", 5, 300, 0, 0)
 	privateDst.Dst = "10.1.1.1"
 
-	if got := ClrFast(cfg, NewState(), []Flow{nonLAN}, now); len(got) != 0 {
+	if got := clrFastTwice(t, cfg, NewState(), []Flow{nonLAN}, now); len(got) != 0 {
 		t.Errorf("non-LAN src: actions = %+v, want none", got)
 	}
-	if got := ClrFast(cfg, NewState(), []Flow{privateDst}, now); len(got) != 0 {
+	if got := clrFastTwice(t, cfg, NewState(), []Flow{privateDst}, now); len(got) != 0 {
 		t.Errorf("private dst: actions = %+v, want none", got)
+	}
+}
+
+// How a connection fares inside the tunnel says nothing about the direct path.
+func TestDetectors_SkipTunnelledConnections(t *testing.T) {
+	cfg, now := testConfig(), time.Now()
+	silentSYN, stall := tcpFlow("SYN_SENT", 5, 300, 0, 0), tcpFlow("ESTABLISHED", 6, 3000, 2, 112)
+	reset := tcpFlow("CLOSE", 3, 681, 2, 100)
+
+	for _, f := range []Flow{silentSYN, reset} {
+		if got := ClrFast(cfg, NewState(), []Flow{f}, now); len(got) == 0 && f.TCPState == "CLOSE" {
+			t.Fatalf("setup: %+v should be promoted when it is direct", f)
+		}
+		if got := clrFastTwice(t, cfg, NewState(), []Flow{tunnelled(f)}, now); len(got) != 0 {
+			t.Errorf("ClrFast, %s: actions = %+v, want none", f.TCPState, got)
+		}
+	}
+	if got := clrSoftTwice(t, cfg, NewState(), []Flow{stall}, now); len(got) != 2 {
+		t.Fatalf("setup: a direct stall should be promoted, got %+v", got)
+	}
+	if got := clrSoftTwice(t, cfg, NewState(), []Flow{tunnelled(stall)}, now); len(got) != 0 {
+		t.Errorf("ClrSoft: actions = %+v, want none", got)
+	}
+
+	state := NewState()
+	for i := 0; i < 20; i++ { // late stall: keeps sending, the replies have stopped
+		f := tunnelled(tcpFlow("ESTABLISHED", uint64(20+4*i), 9000, 15, 9000))
+		if got := ClrSoft(cfg, state, []Flow{f}, now.Add(time.Duration(i)*classifyIntervalForTest)); len(got) != 0 {
+			t.Fatalf("late stall: actions = %+v, want none", got)
+		}
 	}
 }
 
@@ -97,7 +239,7 @@ func TestClrFast_SkipsExcludedRangeDst(t *testing.T) {
 		}
 		return "", false
 	}
-	actions := ClrFast(cfg, NewState(), []Flow{tcpFlow("SYN_SENT", 5, 0, 0, 0)}, now)
+	actions := clrFastTwice(t, cfg, NewState(), []Flow{tcpFlow("SYN_SENT", 5, 300, 0, 0)}, now)
 	if len(actions) != 0 {
 		t.Errorf("actions = %+v, want none -- dst matches ExcludedRangeLookup", actions)
 	}
@@ -108,7 +250,7 @@ func TestExcludedRangeLookup_NotConsultedWhenNil(t *testing.T) {
 	if cfg.ExcludedRangeLookup != nil {
 		t.Fatal("testConfig()/DefaultConfig() should leave ExcludedRangeLookup nil")
 	}
-	actions := ClrFast(cfg, NewState(), []Flow{tcpFlow("SYN_SENT", 5, 0, 0, 0)}, time.Now())
+	actions := clrFastTwice(t, cfg, NewState(), []Flow{tcpFlow("SYN_SENT", 5, 300, 0, 0)}, time.Now())
 	if len(actions) == 0 {
 		t.Fatal("actions = none, want a promotion -- ExcludedRangeLookup unset should never veto")
 	}
@@ -122,42 +264,25 @@ func TestExcludedRangeLookup_NotConsultedWhenNil(t *testing.T) {
 func TestClrFast_SilentSYNOnNonWebPortNeverPromotes(t *testing.T) {
 	cfg, now := testConfig(), time.Now()
 	for _, dport := range []uint{6881, 51413, 25, 22, 3478} {
-		f := tcpFlow("SYN_SENT", 5, 0, 0, 0)
+		f := tcpFlow("SYN_SENT", 5, 300, 0, 0)
 		f.DPort = dport
-		if got := ClrFast(cfg, NewState(), []Flow{f}, now); len(got) != 0 {
+		if got := clrFastTwice(t, cfg, NewState(), []Flow{f}, now); len(got) != 0 {
 			t.Errorf("dport %d: actions = %+v, want none", dport, got)
 		}
 	}
 	for _, dport := range []uint{80, 443} {
-		f := tcpFlow("SYN_SENT", 5, 0, 0, 0)
+		f := tcpFlow("SYN_SENT", 5, 300, 0, 0)
 		f.DPort = dport
-		if got := ClrFast(cfg, NewState(), []Flow{f}, now); len(got) == 0 {
+		if got := clrFastTwice(t, cfg, NewState(), []Flow{f}, now); len(got) == 0 {
 			t.Errorf("dport %d: want a promotion, web traffic is the whole point", dport)
 		}
-	}
-}
-
-// TestClrJudge_NonWebFlowCannotRefreshOK covers the other half: a
-// torrent flow to an address promoted earlier must not keep renewing its
-// TTL, or an old mistake would never expire.
-func TestClrJudge_NonWebFlowCannotRefreshOK(t *testing.T) {
-	cfg, state, t0 := testConfig(), NewState(), time.Now()
-	state.OK[0].add(blockedDst, t0, cfg.OKRefreshBelow-time.Minute) // due for refresh
-	f := tcpFlow("ESTABLISHED", 5, 0, 5, 500)                       // healthy
-	f.DPort = 6881
-
-	if got := ClrJudge(cfg, state, []Flow{f}, t0); len(got) != 0 {
-		t.Errorf("actions = %+v, want none -- a non-web flow must not refresh", got)
-	}
-	if at := state.OK[0].at(blockedDst, t0); at.Sub(t0) >= cfg.OKTTL-time.Second {
-		t.Error("TTL was pushed back out by a non-web flow")
 	}
 }
 
 func TestClrFast_SkipsExistingCandidate(t *testing.T) {
 	cfg, state, now := testConfig(), NewState(), time.Now()
 	state.OK[0].add(blockedDst, now, time.Hour) // already confirmed
-	actions := ClrFast(cfg, state, []Flow{tcpFlow("SYN_SENT", 5, 0, 0, 0)}, now)
+	actions := clrFastTwice(t, cfg, state, []Flow{tcpFlow("SYN_SENT", 5, 300, 0, 0)}, now)
 	if len(actions) != 0 {
 		t.Errorf("actions = %+v, want none -- already in ok state", actions)
 	}
@@ -167,16 +292,55 @@ func TestClrFast_SkipsExistingCandidate(t *testing.T) {
 
 func TestClrSoft_TCPStall(t *testing.T) {
 	cfg, state, now := testConfig(), NewState(), time.Now()
-	// v0.3.8's loosened threshold: rp<=2 && rb<256 (was rp==0 && rb==0).
-	actions := ClrSoft(cfg, state, NewRateCache(), []Flow{tcpFlow("ESTABLISHED", 5, 1000, 2, 255)}, now)
-	if len(actions) != 2 {
-		t.Fatalf("actions = %+v, want an immediate promotion", actions)
+	actions := clrSoftTwice(t, cfg, state, []Flow{tcpFlow("ESTABLISHED", 5, 1000, 2, 112)}, now)
+	if len(actions) != 2 || actions[0].Reason != ReasonTCPStall {
+		t.Fatalf("actions = %+v, want a promotion on the second look", actions)
+	}
+}
+
+// A small answer is an answer: a 204 to a connectivity check, a TLS alert.
+func TestClrSoft_TCPStall_ShortAnswer(t *testing.T) {
+	cfg, state, now := testConfig(), NewState(), time.Now()
+	if got := clrSoftTwice(t, cfg, state, []Flow{tcpFlow("ESTABLISHED", 6, 1300, 2, 60+52+130)}, now); len(got) != 0 {
+		t.Errorf("actions = %+v, want none", got)
+	}
+}
+
+// A first flight of several packets with the answer still under way looks like
+// a stall for one round trip; so does one lost segment.
+func TestClrSoft_TCPStall_AnsweredBeforeTheSecondLook(t *testing.T) {
+	cfg, state, now := testConfig(), NewState(), time.Now()
+	ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 5, 3000, 1, 60)}, now)
+	if got := ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 7, 3100, 6, 5000)}, now.Add(classifyIntervalForTest)); len(got) != 0 {
+		t.Errorf("answered: actions = %+v, want none", got)
+	}
+	// An ACK is not an answer, but it is a sign of life: count from there.
+	state = NewState()
+	ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 5, 3000, 1, 60)}, now)
+	if got := ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 6, 3100, 2, 112)}, now.Add(classifyIntervalForTest)); len(got) != 0 {
+		t.Errorf("just acknowledged: actions = %+v, want none yet", got)
+	}
+	if got := ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 6, 3100, 2, 112)}, now.Add(2*classifyIntervalForTest)); len(got) != 2 {
+		t.Errorf("acknowledged and nothing more: actions = %+v, want the promotion", got)
+	}
+}
+
+// A client that left the network with a request unanswered closes nothing: the
+// entry stays ESTABLISHED for as long as conntrack keeps those.
+func TestClrSoft_AbandonedStallIsNoEvidence(t *testing.T) {
+	cfg, state, t0 := testConfig(), NewState(), time.Now()
+	state.Cooldown[0].add(blockedDst, t0, cfg.CooldownTTL)
+	for now := t0; now.Sub(t0) < 20*time.Minute; now = now.Add(classifyIntervalForTest) {
+		if got := ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 9, 5000, 1, 60)}, now); len(got) != 0 {
+			t.Fatalf("%v later: actions = %+v, want none", now.Sub(t0), got)
+		}
+		state.Expire(now)
 	}
 }
 
 func TestClrSoft_TCPStall_NotEnoughData(t *testing.T) {
 	cfg, state, now := testConfig(), NewState(), time.Now()
-	actions := ClrSoft(cfg, state, NewRateCache(), []Flow{tcpFlow("ESTABLISHED", 5, 999, 0, 0)}, now)
+	actions := clrSoftTwice(t, cfg, state, []Flow{tcpFlow("ESTABLISHED", 5, 999, 1, 60)}, now)
 	if len(actions) != 0 {
 		t.Errorf("actions = %+v, want none (ob below threshold)", actions)
 	}
@@ -190,57 +354,104 @@ func TestClrSoft_SkipsExcludedRangeDst(t *testing.T) {
 		}
 		return "", false
 	}
-	actions := ClrSoft(cfg, NewState(), NewRateCache(), []Flow{tcpFlow("ESTABLISHED", 5, 1000, 2, 255)}, now)
+	actions := clrSoftTwice(t, cfg, NewState(), []Flow{tcpFlow("ESTABLISHED", 5, 1000, 2, 112)}, now)
 	if len(actions) != 0 {
 		t.Errorf("actions = %+v, want none -- dst matches ExcludedRangeLookup", actions)
 	}
 }
 
-func TestClrSoft_TCPLateStall_NeedsThreePasses(t *testing.T) {
-	cfg, state, cache := testConfig(), NewState(), NewRateCache()
-	t0 := time.Now()
+// lateStallAt shows ClrSoft one connection every half a second, which has been
+// answered so far and sends another packet at each of the times given (seconds),
+// answered no more. It returns when that got it promoted, 0 for never.
+func lateStallAt(t *testing.T, flow func(op uint64) Flow, sends ...float64) time.Duration {
+	t.Helper()
+	cfg, state, t0 := testConfig(), NewState(), time.Now()
+	for d := time.Duration(0); d <= 20*time.Second; d += classifyIntervalForTest {
+		op := uint64(20)
+		for _, s := range sends {
+			if s <= d.Seconds() {
+				op++
+			}
+		}
+		got := ClrSoft(cfg, state, []Flow{flow(op)}, t0.Add(d))
+		state.Expire(t0.Add(d))
+		if len(got) == 0 {
+			continue
+		}
+		udp := flow(op).L4Proto == 17
+		if len(got) != 2 || got[0].Reason != ReasonLateStall || !state.Test[protoIndex(udp)].has(blockedDst, t0.Add(d)) {
+			t.Fatalf("after %v: actions = %+v, want a probation for a late stall", d, got)
+		}
+		if state.Watch[protoIndex(udp)].has(blockedDst, t0.Add(d)) {
+			t.Error("the watch should be over once the address is promoted")
+		}
+		return d
+	}
+	return 0
+}
 
-	// Pass 1: no prior sample -- just records it.
-	if got := ClrSoft(cfg, state, cache, []Flow{tcpFlow("ESTABLISHED", 8, 0, 1, 0)}, t0); len(got) != 0 {
-		t.Fatalf("pass 1 actions = %+v, want none (no prior sample yet)", got)
+func TestClrSoft_LateStall(t *testing.T) {
+	var steady []float64
+	for s := 0.3; s < 20; s += 0.4 {
+		steady = append(steady, s)
 	}
+	cases := []struct {
+		name  string
+		sends []float64
+		want  time.Duration
+	}{
+		{"repeated less and less often", []float64{0.3, 0.6, 1.2, 2.4, 4.8, 9.6}, 5500 * time.Millisecond},
+		{"sending on and on", steady, 5 * time.Second},
+		{"repeated once, late in the watch", []float64{0.3, 6.2}, 7 * time.Second},
+		{"a last ACK, then nothing", []float64{0.3}, 0},
+		{"idle, then one packet unanswered", []float64{6.2}, 0},
+		{"a last ACK and a window update", []float64{0.3, 0.6}, 0},
+	}
+	for _, c := range cases {
+		for proto, flow := range map[string]func(op uint64) Flow{
+			"tcp":  func(op uint64) Flow { return tcpFlow("ESTABLISHED", op, 100*op, 20, 20000) },
+			"quic": func(op uint64) Flow { return udpFlow(443, op, 100*op, 20, 20000) },
+		} {
+			if got := lateStallAt(t, flow, c.sends...); got != c.want {
+				t.Errorf("%s, %s: promoted after %v, want %v (0 is never)", proto, c.name, got, c.want)
+			}
+		}
+	}
+}
 
-	// Pass 2 (+2s): op increased (active), rp unchanged (silent) ->
-	// starts watching, does not promote yet.
-	got := ClrSoft(cfg, state, cache, []Flow{tcpFlow("ESTABLISHED", 12, 0, 1, 0)}, t0.Add(2*time.Second))
-	if len(got) != 0 {
-		t.Fatalf("pass 2 actions = %+v, want none (just started watching)", got)
-	}
-	if !state.Watch[0].has(blockedDst, t0.Add(2*time.Second)) {
-		t.Fatal("pass 2 should have started a watch entry")
-	}
-
-	// Pass 3 (+7s from t0, i.e. 5s after the watch started -- within
-	// WatchTTL(8s)-WatchRetryBelow(4s) of expiring): still active,
-	// still silent -> confirmed late-stall, promote.
-	got = ClrSoft(cfg, state, cache, []Flow{tcpFlow("ESTABLISHED", 16, 0, 1, 0)}, t0.Add(7*time.Second))
-	if len(got) != 2 {
-		t.Fatalf("pass 3 actions = %+v, want a promotion (confirmed late-stall)", got)
-	}
-	if state.Watch[0].has(blockedDst, t0.Add(7*time.Second)) {
-		t.Error("watch entry should be cleared once promoted")
-	}
-	if !state.Test[0].has(blockedDst, t0.Add(7*time.Second)) {
-		t.Error("dst should now be in the test state")
+// An idle connection sends its last ACK, and seconds later asks for something
+// else. Each time a look comes between the packet and what follows it. That
+// used to be two sightings of a stall.
+func TestClrSoft_LateStall_CaughtTwiceInMidQuestion(t *testing.T) {
+	cfg, state, t0 := testConfig(), NewState(), time.Now()
+	for d := time.Duration(0); d <= 20*time.Second; d += classifyIntervalForTest {
+		f := tcpFlow("ESTABLISHED", 20, 2000, 20, 20000)
+		if d >= 500*time.Millisecond {
+			f.OP, f.OB = 21, 2052
+		}
+		if d >= 5*time.Second {
+			f.OP, f.OB = 22, 2600
+		}
+		if d >= 5500*time.Millisecond {
+			f.RP, f.RB = 25, 27000
+		}
+		if got := ClrSoft(cfg, state, []Flow{f}, t0.Add(d)); len(got) != 0 {
+			t.Fatalf("after %v: actions = %+v, want none", d, got)
+		}
 	}
 }
 
 func TestClrSoft_TCPLateStall_RepliesResumingCancelsIt(t *testing.T) {
-	cfg, state, cache := testConfig(), NewState(), NewRateCache()
+	cfg, state := testConfig(), NewState()
 	t0 := time.Now()
-	ClrSoft(cfg, state, cache, []Flow{tcpFlow("ESTABLISHED", 8, 0, 1, 0)}, t0)
-	ClrSoft(cfg, state, cache, []Flow{tcpFlow("ESTABLISHED", 12, 0, 1, 0)}, t0.Add(2*time.Second))
+	ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 8, 0, 1, 0)}, t0)
+	ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 12, 0, 1, 0)}, t0.Add(2*time.Second))
 	if !state.Watch[0].has(blockedDst, t0.Add(2*time.Second)) {
 		t.Fatal("expected watching to have started")
 	}
 	// Reply side becomes active again (rp increased) -- replSilent is now
 	// false, so the watch is neither confirmed nor re-armed by this pass.
-	got := ClrSoft(cfg, state, cache, []Flow{tcpFlow("ESTABLISHED", 16, 0, 5, 0)}, t0.Add(4*time.Second))
+	got := ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 16, 0, 5, 0)}, t0.Add(4*time.Second))
 	if len(got) != 0 {
 		t.Errorf("actions = %+v, want none once replies resumed", got)
 	}
@@ -257,20 +468,20 @@ func TestClrSoft_TCPLateStall_RepliesResumingCancelsIt(t *testing.T) {
 // regression scenario for AR-04: without clearing the watch entry when
 // replies resume, a later and genuinely unrelated stall to the same dst
 // -- arriving before the stale entry's own WatchTTL expires -- would be
-// mistaken by watchOrConfirmLateStall for the second half of a
-// two-observation confirmation and promoted off a single fresh sample.
+// mistaken by lateStall for the second half of a two-observation
+// confirmation and promoted off a single fresh sample.
 func TestAR04_ResumedRepliesDontLeaveAStaleWatchForALaterStall(t *testing.T) {
-	cfg, state, cache := testConfig(), NewState(), NewRateCache()
+	cfg, state := testConfig(), NewState()
 	t0 := time.Now()
 
-	ClrSoft(cfg, state, cache, []Flow{tcpFlow("ESTABLISHED", 8, 0, 1, 0)}, t0)
-	ClrSoft(cfg, state, cache, []Flow{tcpFlow("ESTABLISHED", 12, 0, 1, 0)}, t0.Add(2*time.Second))
+	ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 8, 0, 1, 0)}, t0)
+	ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 12, 0, 1, 0)}, t0.Add(2*time.Second))
 	if !state.Watch[0].has(blockedDst, t0.Add(2*time.Second)) {
 		t.Fatal("expected watching to have started")
 	}
 
 	// Replies resume (rp: 1 -> 5) -- the stall is over.
-	ClrSoft(cfg, state, cache, []Flow{tcpFlow("ESTABLISHED", 16, 0, 5, 0)}, t0.Add(4*time.Second))
+	ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 16, 0, 5, 0)}, t0.Add(4*time.Second))
 	if state.Watch[0].has(blockedDst, t0.Add(4*time.Second)) {
 		t.Fatal("watch entry should have been cleared once replies resumed")
 	}
@@ -280,7 +491,7 @@ func TestAR04_ResumedRepliesDontLeaveAStaleWatchForALaterStall(t *testing.T) {
 	// (otherwise only cleared at +10s) would still be within
 	// WatchRetryBelow(4s) of expiring here, and this single fresh sample
 	// would be mistaken for the confirming second observation.
-	got := ClrSoft(cfg, state, cache, []Flow{tcpFlow("ESTABLISHED", 20, 0, 5, 0)}, t0.Add(6*time.Second))
+	got := ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 20, 0, 5, 0)}, t0.Add(6*time.Second))
 	if len(got) != 0 {
 		t.Fatalf("actions = %+v, want none -- this is only the first observation of the new stall", got)
 	}
@@ -300,352 +511,22 @@ func TestClrSoft_SilentNonQUICUDPNeverPromotes(t *testing.T) {
 	cfg, now := testConfig(), time.Now()
 	for _, dport := range []uint{80, 53, 67, 68, 123, 6881, 51413} {
 		state := NewState()
-		got := ClrSoft(cfg, state, NewRateCache(), []Flow{udpFlow(dport, 100, 0, 0, 0)}, now)
+		got := ClrSoft(cfg, state, []Flow{udpFlow(dport, 100, 0, 0, 0)}, now)
 		if len(got) != 0 {
 			t.Errorf("dport %d: actions = %+v, want none", dport, got)
 		}
 	}
 }
 
-func TestClrSoft_QUICLateStall_ThreePasses(t *testing.T) {
-	cfg, state, cache := testConfig(), NewState(), NewRateCache()
-	t0 := time.Now()
-	flow := func(op uint64) Flow { return udpFlow(443, op, 0, 1, 0) }
-
-	ClrSoft(cfg, state, cache, []Flow{flow(8)}, t0)
-	ClrSoft(cfg, state, cache, []Flow{flow(12)}, t0.Add(2*time.Second))
-	got := ClrSoft(cfg, state, cache, []Flow{flow(16)}, t0.Add(7*time.Second))
-	if len(got) != 2 {
-		t.Fatalf("actions = %+v, want a confirmed QUIC-LATE-STALL promotion", got)
-	}
-	if !state.Test[1].has(blockedDst, t0.Add(7*time.Second)) {
-		t.Error("dst should be in the udp test state")
-	}
-}
-
-func TestRateCache_PruneDropsUnseenFlows(t *testing.T) {
-	cfg, state, cache := testConfig(), NewState(), NewRateCache()
-	t0 := time.Now()
-	f := tcpFlow("ESTABLISHED", 8, 0, 1, 0)
-	ClrSoft(cfg, state, cache, []Flow{f}, t0) // records a sample
-
-	// The flow vanishes from conntrack for one pass (closed, or just not
-	// in this scan) -- its sample must be pruned, not carried forward
-	// indefinitely.
-	ClrSoft(cfg, state, cache, nil, t0.Add(2*time.Second))
-	if _, ok := cache.samples[flowKey(f)]; ok {
-		t.Error("a flow absent from a whole pass should have its sample pruned")
-	}
-}
-
-// --- ClrJudge ---
-
-func TestClrJudge_TestToOK(t *testing.T) {
+func TestDirectWatch_ForgetsConnectionsThatAreGone(t *testing.T) {
 	cfg, state, now := testConfig(), NewState(), time.Now()
-	// AR-01: promoted on an earlier tick, not this one -- ClrJudge skips
-	// judging a Test entry created with exactly this same now (see
-	// skipFreshTestPromotion), so seeding it with `now` here would make
-	// this test assert on a case the fix no longer reaches.
-	state.Test[0].add(blockedDst, now.Add(-time.Second), cfg.TestTTL)
-	f := tcpFlow("ESTABLISHED", 1, 0, 2, 0) // rp>=2 -> good
-
-	actions := ClrJudge(cfg, state, []Flow{f}, now)
-	if len(actions) != 1 || actions[0].Kind != ActionAddIP {
-		t.Fatalf("actions = %+v, want [AddIP] into the ok tier", actions)
+	ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 8, 0, 1, 0)}, now)
+	if len(state.direct.flows) != 1 {
+		t.Fatalf("setup: flows = %v, want the connection", state.direct.flows)
 	}
-	if state.Test[0].has(blockedDst, now) {
-		t.Error("should have left the test tier")
-	}
-	if !state.OK[0].has(blockedDst, now) {
-		t.Error("should have entered the ok tier")
-	}
-}
-
-func TestClrJudge_TestToCooldown(t *testing.T) {
-	cfg, state, now := testConfig(), NewState(), time.Now()
-	state.Test[0].add(blockedDst, now.Add(-time.Second), cfg.TestTTL) // AR-01: earlier tick, see TestClrJudge_TestToOK
-	f := tcpFlow("SYN_SENT", 3, 0, 0, 0)                              // even via the tunnel, no reply -> failed
-
-	actions := ClrJudge(cfg, state, []Flow{f}, now)
-	if len(actions) != 2 || actions[0].Kind != ActionRemoveIP || actions[1].Kind != ActionDeleteConntrack {
-		t.Fatalf("actions = %+v, want [RemoveIP, DeleteConntrack]", actions)
-	}
-	if state.Test[0].has(blockedDst, now) {
-		t.Error("should have left the test tier")
-	}
-	if !state.Cooldown[0].has(blockedDst, now) {
-		t.Error("should have entered cooldown")
-	}
-}
-
-func TestClrJudge_TestUndecided(t *testing.T) {
-	cfg, state, now := testConfig(), NewState(), time.Now()
-	state.Test[0].add(blockedDst, now.Add(-time.Second), cfg.TestTTL) // AR-01: earlier tick, see TestClrJudge_TestToOK
-	f := tcpFlow("ESTABLISHED", 2, 0, 0, 0)                           // neither threshold met yet
-
-	actions := ClrJudge(cfg, state, []Flow{f}, now)
-	if len(actions) != 0 {
-		t.Errorf("actions = %+v, want none while still undecided", actions)
-	}
-	if !state.Test[0].has(blockedDst, now) {
-		t.Error("should remain in the test tier until judged one way or the other")
-	}
-}
-
-// TestAR01_SameTickPromotionNotImmediatelyJudged is the regression test
-// for the audit's own numerical example: adaptiveRouteClassifyLoop runs
-// ClrSoft then ClrJudge back to back, on the same flows slice and the
-// same now, applying the resulting Actions to the real ipset only
-// afterward. This flow satisfies both ClrSoft's TCP-STALL immediate-
-// promotion condition (OP>=5, OB>=1000, RP<=2, RB<256) and judgeTest's
-// own "good" signal (RP>=2) simultaneously -- without the fix, ClrJudge
-// would confirm it OK for cfg.OKTTL (hours) in the very same call that
-// promoted it, before REDIRECT/ipset for it has been applied to the
-// kernel at all, off a conntrack read that predates the promotion
-// decision.
-func TestAR01_SameTickPromotionNotImmediatelyJudged(t *testing.T) {
-	cfg, state, now := testConfig(), NewState(), time.Now()
-	f := tcpFlow("ESTABLISHED", 5, 1000, 2, 0)
-
-	promoted := ClrSoft(cfg, state, NewRateCache(), []Flow{f}, now)
-	if len(promoted) != 2 || promoted[0].Kind != ActionAddIP {
-		t.Fatalf("ClrSoft actions = %+v, want a TCP-STALL promotion", promoted)
-	}
-	if !state.Test[0].has(blockedDst, now) {
-		t.Fatal("precondition: dst should now be in the test tier")
-	}
-
-	judged := ClrJudge(cfg, state, []Flow{f}, now)
-	if len(judged) != 0 {
-		t.Errorf("ClrJudge actions = %+v, want none -- a same-tick promotion must not be judged before its own REDIRECT is even applied (AR-01)", judged)
-	}
-	if !state.Test[0].has(blockedDst, now) {
-		t.Error("dst should remain in the test tier until a later tick judges it")
-	}
-	if state.OK[0].has(blockedDst, now) {
-		t.Error("dst must not be confirmed OK on the same tick it was only just promoted")
-	}
-}
-
-// TestAR01_JudgedNormallyOnALaterTick confirms the fix only defers
-// judging by (at least) one tick, rather than making a promoted entry
-// unjudgeable altogether.
-func TestAR01_JudgedNormallyOnALaterTick(t *testing.T) {
-	cfg, state, promotedAt := testConfig(), NewState(), time.Now()
-	f := tcpFlow("ESTABLISHED", 5, 1000, 2, 0)
-	if promoted := ClrSoft(cfg, state, NewRateCache(), []Flow{f}, promotedAt); len(promoted) != 2 {
-		t.Fatalf("ClrSoft actions = %+v, want a TCP-STALL promotion", promoted)
-	}
-
-	laterNow := promotedAt.Add(classifyIntervalForTest)
-	judged := ClrJudge(cfg, state, []Flow{f}, laterNow)
-	if len(judged) != 1 || judged[0].Kind != ActionAddIP {
-		t.Fatalf("actions = %+v, want [AddIP] -- a later tick must still judge normally", judged)
-	}
-	if !state.OK[0].has(blockedDst, laterNow) {
-		t.Error("dst should have been confirmed OK on the later tick")
-	}
-}
-
-// classifyIntervalForTest mirrors cmd/keenetic-xray's own classifyInterval
-// (500ms) -- this package doesn't import that constant (leaf package, no
-// dependency on cmd/keenetic-xray), just needs *some* realistic gap
-// between two ticks for TestAR01_JudgedNormallyOnALaterTick.
-const classifyIntervalForTest = 500 * time.Millisecond
-
-func TestClrJudge_OKChurn(t *testing.T) {
-	cfg, state, now := testConfig(), NewState(), time.Now()
-	state.OK[0].add(blockedDst, now, cfg.OKTTL)
-	f := tcpFlow("SYN_SENT", 4, 0, 0, 0) // even the tunnel path stopped working
-
-	actions := ClrJudge(cfg, state, []Flow{f}, now)
-	if len(actions) != 2 || actions[0].Kind != ActionRemoveIP {
-		t.Fatalf("actions = %+v, want [RemoveIP, DeleteConntrack]", actions)
-	}
-	if state.OK[0].has(blockedDst, now) {
-		t.Error("should have left the ok tier")
-	}
-	if !state.Cooldown[0].has(blockedDst, now) {
-		t.Error("should have entered its own (shorter) cooldown")
-	}
-}
-
-func TestClrJudge_OKRefreshedNearExpiry(t *testing.T) {
-	cfg, state := testConfig(), NewState()
-	t0 := time.Now()
-	// Add with a TTL just inside OKRefreshBelow(3h) of expiring.
-	almostExpired := cfg.OKRefreshBelow - time.Minute
-	state.OK[0].add(blockedDst, t0, almostExpired)
-	f := tcpFlow("ESTABLISHED", 5, 0, 5, 500) // healthy
-
-	actions := ClrJudge(cfg, state, []Flow{f}, t0)
-	if len(actions) != 1 || actions[0].Kind != ActionAddIP {
-		t.Fatalf("actions = %+v, want a refresh", actions)
-	}
-	if got := state.OK[0].at(blockedDst, t0); got.Sub(t0) < cfg.OKTTL-time.Second {
-		t.Errorf("expiry = %v from now, want it pushed back out to ~OKTTL", got.Sub(t0))
-	}
-}
-
-func TestClrJudge_OKNotYetDueForRefresh(t *testing.T) {
-	cfg, state := testConfig(), NewState()
-	t0 := time.Now()
-	state.OK[0].add(blockedDst, t0, cfg.OKTTL) // fresh, nowhere near expiring
-	f := tcpFlow("ESTABLISHED", 5, 0, 5, 500)  // healthy
-
-	actions := ClrJudge(cfg, state, []Flow{f}, t0)
-	if len(actions) != 0 {
-		t.Errorf("actions = %+v, want none -- not due for a refresh yet", actions)
-	}
-}
-
-// TestAR05_OKRefreshStopsAtMaxLifetime is the regression test for AR-05:
-// without a lifetime cap, a destination with recurring healthy traffic
-// gets its OKTTL refreshed indefinitely -- every refresh lands inside
-// OKRefreshBelow of the next expiry, so it never reaches one -- and so
-// never gets a chance to be tried DIRECT again even long after whatever
-// originally blocked it stopped applying. Once OKSince shows the entry
-// has already lived past maxOKLifetime (here forced by seeding OKSince
-// in the past), the same otherwise-refreshable healthy flow must no
-// longer extend it.
-func TestAR05_OKRefreshStopsAtMaxLifetime(t *testing.T) {
-	cfg, state := testConfig(), NewState()
-	t0 := time.Now()
-	almostExpired := cfg.OKRefreshBelow - time.Minute // due for a refresh on its own terms
-	state.OK[0].add(blockedDst, t0, almostExpired)
-	state.OKSince[0][blockedDst] = t0.Add(-maxOKLifetime(cfg)) // already at the cap
-	f := tcpFlow("ESTABLISHED", 5, 0, 5, 500)                  // healthy
-
-	actions := ClrJudge(cfg, state, []Flow{f}, t0)
-	if len(actions) != 0 {
-		t.Errorf("actions = %+v, want none -- the entry is past its max lifetime", actions)
-	}
-	if got := state.OK[0].at(blockedDst, t0); got.Sub(t0) != almostExpired {
-		t.Errorf("expiry = %v from now, want it left untouched at the original almostExpired", got.Sub(t0))
-	}
-}
-
-// TestAR05_OKRefreshStillWorksWellWithinLifetime is the negative
-// counterpart: a freshly-promoted entry due for a normal refresh must
-// still refresh normally, confirming the cap doesn't just disable
-// refreshing altogether.
-func TestAR05_OKRefreshStillWorksWellWithinLifetime(t *testing.T) {
-	cfg, state := testConfig(), NewState()
-	t0 := time.Now()
-	almostExpired := cfg.OKRefreshBelow - time.Minute
-	state.OK[0].add(blockedDst, t0, almostExpired)
-	state.OKSince[0][blockedDst] = t0 // just started
-	f := tcpFlow("ESTABLISHED", 5, 0, 5, 500)
-
-	actions := ClrJudge(cfg, state, []Flow{f}, t0)
-	if len(actions) != 1 || actions[0].Kind != ActionAddIP {
-		t.Fatalf("actions = %+v, want a refresh -- well within the lifetime cap", actions)
-	}
-	if got := state.OK[0].at(blockedDst, t0); got.Sub(t0) < cfg.OKTTL-time.Second {
-		t.Errorf("expiry = %v from now, want it pushed back out to ~OKTTL", got.Sub(t0))
-	}
-}
-
-// TestAR05_OKSinceBackfillsForUntrackedEntry covers an OK entry that
-// predates this fix, or was reloaded from disk (OKSince isn't
-// persisted, see State's own doc comment): the first refresh touch
-// should start its clock from now, not treat it as already at the cap.
-func TestAR05_OKSinceBackfillsForUntrackedEntry(t *testing.T) {
-	cfg, state := testConfig(), NewState()
-	t0 := time.Now()
-	almostExpired := cfg.OKRefreshBelow - time.Minute
-	state.OK[0].add(blockedDst, t0, almostExpired) // no OKSince entry at all
-	f := tcpFlow("ESTABLISHED", 5, 0, 5, 500)
-
-	actions := ClrJudge(cfg, state, []Flow{f}, t0)
-	if len(actions) != 1 || actions[0].Kind != ActionAddIP {
-		t.Fatalf("actions = %+v, want a refresh -- an untracked entry must not be treated as already expired", actions)
-	}
-	if got := state.OKSince[0][blockedDst]; !got.Equal(t0) {
-		t.Errorf("OKSince = %v, want backfilled to %v", got, t0)
-	}
-}
-
-// TestAR05_OKSinceClearedOnFailedJudgment confirms a dropped OK entry
-// doesn't leave a stale OKSince behind for a later, unrelated promotion
-// of the same destination to inherit.
-func TestAR05_OKSinceClearedOnFailedJudgment(t *testing.T) {
-	cfg, state, now := testConfig(), NewState(), time.Now()
-	state.OK[0].add(blockedDst, now, cfg.OKTTL)
-	state.OKSince[0][blockedDst] = now.Add(-time.Hour)
-	f := tcpFlow("SYN_SENT", 4, 0, 0, 0) // failed
-
-	ClrJudge(cfg, state, []Flow{f}, now)
-	if _, tracked := state.OKSince[0][blockedDst]; tracked {
-		t.Error("OKSince should have been cleared when the entry left the ok tier")
-	}
-}
-
-// TestAR02_GoodFlowProtectsSharedIPFromFailedSiblingFlow is the
-// regression test for the audit's AR-02: State.OK is keyed by
-// destination IP alone, not IP+port (see ClrJudge's own doc comment), so
-// a healthy flow to blockedDst:443 and a failed flow to blockedDst:80
-// share one ok-tier entry. Before this fix, ClrJudge judged and mutated
-// on each flow independently and immediately, so whichever flow happened
-// to come last in the conntrack scan -- not the actual evidence --
-// decided the outcome; a working :443 connection could be dropped from
-// the ipset because an unrelated, merely-stalled :80 connection to the
-// same IP was judged failed in the very same pass. Run with both
-// orderings to confirm the fix doesn't just get lucky with scan order.
-func TestAR02_GoodFlowProtectsSharedIPFromFailedSiblingFlow(t *testing.T) {
-	cfg, now := testConfig(), time.Now()
-	healthy := tcpFlow("ESTABLISHED", 5, 0, 5, 500) // :443, RP=5 -> healthy
-	failedFlow := Flow{L4Proto: 6, Proto: "tcp", Src: lanSrc, Dst: blockedDst,
-		SPort: 40001, DPort: 80, TCPState: "SYN_SENT", OP: 4, RP: 0} // :80, stalled -> failed
-
-	for _, flows := range [][]Flow{{failedFlow, healthy}, {healthy, failedFlow}} {
-		state := NewState()
-		state.OK[0].add(blockedDst, now, cfg.OKTTL)
-
-		actions := ClrJudge(cfg, state, flows, now)
-
-		if !state.OK[0].has(blockedDst, now) {
-			t.Errorf("flows=%+v: dst left the ok tier -- a same-tick healthy :443 flow must protect it from a failed :80 sibling", flows)
-		}
-		for _, a := range actions {
-			if a.Kind == ActionRemoveIP {
-				t.Errorf("flows=%+v: actions = %+v, want no RemoveIP", flows, actions)
-			}
-		}
-	}
-}
-
-// TestAR02_GoodFlowProtectsTestTierFromFailedSiblingFlow is the Test-tier
-// counterpart: a promotion in progress for blockedDst must still reach
-// the ok tier off a healthy :443 flow even when a failed :80 flow to the
-// same IP is judged in the same pass.
-func TestAR02_GoodFlowProtectsTestTierFromFailedSiblingFlow(t *testing.T) {
-	cfg, state, now := testConfig(), NewState(), time.Now()
-	state.Test[0].add(blockedDst, now.Add(-time.Second), cfg.TestTTL) // AR-01: earlier tick, see TestClrJudge_TestToOK
-
-	healthy := tcpFlow("ESTABLISHED", 1, 0, 2, 0) // :443, RP=2 -> good
-	failedFlow := Flow{L4Proto: 6, Proto: "tcp", Src: lanSrc, Dst: blockedDst,
-		SPort: 40001, DPort: 80, TCPState: "SYN_SENT", OP: 3, RP: 0} // :80, stalled -> failed
-
-	actions := ClrJudge(cfg, state, []Flow{failedFlow, healthy}, now)
-	if !state.OK[0].has(blockedDst, now) {
-		t.Errorf("dst should have reached the ok tier via the healthy :443 flow, actions = %+v", actions)
-	}
-	if state.Cooldown[0].has(blockedDst, now) {
-		t.Error("dst must not have been sent to cooldown by the failed :80 sibling")
-	}
-	for _, a := range actions {
-		if a.Kind == ActionRemoveIP {
-			t.Errorf("actions = %+v, want no RemoveIP", actions)
-		}
-	}
-}
-
-func TestClrJudge_IgnoresUntrackedDestination(t *testing.T) {
-	cfg, state, now := testConfig(), NewState(), time.Now()
-	f := tcpFlow("ESTABLISHED", 5, 0, 5, 500) // not in test or ok state at all
-	if got := ClrJudge(cfg, state, []Flow{f}, now); len(got) != 0 {
-		t.Errorf("actions = %+v, want none for a flow JUDGE isn't tracking", got)
+	ClrSoft(cfg, state, nil, now.Add(classifyIntervalForTest))
+	if len(state.direct.flows) != 0 {
+		t.Errorf("flows = %v, want nothing left", state.direct.flows)
 	}
 }
 

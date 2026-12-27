@@ -47,8 +47,8 @@ func ReasonLabel(reason string) string {
 	case classifier.ReasonSilentSYN:
 		return "SYN ушёл, ответа нет"
 	case classifier.ReasonClosedNoReply:
-		return "соединение закрылось без ответа"
-	case classifier.ReasonQUICNoReply:
+		return "в ответ на запрос соединение сбросили"
+	case classifier.ReasonQUICNoReply: // older agents only
 		return "QUIC без ответа"
 	case classifier.ReasonTCPStall:
 		return "TCP завис: данные ушли, ответа нет"

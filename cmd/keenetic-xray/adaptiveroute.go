@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -434,34 +435,14 @@ func applyAdaptiveRouteAtStartup(cfg *config.Config, logf func(string, ...any)) 
 // every single tick.
 func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 	statePath := adaptiveRouteStatePath()
-	var state *classifier.State
-	if _, err := os.Stat(adaptiveRouteResetMarkerPath()); err == nil {
-		// adaptiveRouteFlush (this package's own, or internal/
-		// botcontrol's -- both write this same marker, see either one's
-		// doc comment) asked for a clean start -- see its own doc
-		// comment for why this can't just rely on it having deleted
-		// statePath directly before triggering the restart that leads
-		// here: the *previous*
-		// process's own shutdown save (this same select loop's own
-		// ctx.Done() case, below) can silently recreate that file from
-		// its still-stale in-memory state after the delete already ran.
-		// Checking here instead is race-free: by the time this startup
-		// code runs, Entware's own stop-then-start restart sequence
-		// guarantees the previous process (and any final save it was
-		// going to do) has already finished. Remove both the marker
-		// (honored) and statePath itself (it may be the just-recreated
-		// stale copy) rather than leaving either for a future restart to
-		// trip over.
-		_ = os.Remove(adaptiveRouteResetMarkerPath())
-		_ = os.Remove(statePath)
-		state = classifier.NewState()
-		logf("adaptive-route: classifier state reset (requested via flush)")
-	} else if loaded, err := classifier.LoadState(statePath); err == nil {
-		state = loaded
-	} else {
-		state = classifier.NewState()
-	}
-	cache := classifier.NewRateCache()
+	state := loadAdaptiveState(statePath, adaptiveRouteResetMarkerPath(), func() error {
+		if cfg, err := config.Load(configPath()); err != nil || !cfg.AdaptiveRoute.Enabled || !keenetic.Available() {
+			return nil // switching it off has emptied the set already
+		}
+		fctx, cancel := context.WithTimeout(ctx, adaptiveRouteOpTimeout)
+		defer cancel()
+		return adaptiveroute.Flush(fctx, adaptiveRouteIPSet)
+	}, logf)
 	var clsCfg *classifier.Config
 	healthFails := 0
 	failedOpen := false
@@ -548,6 +529,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 		// is free and makes a changed setting apply within one tick
 		// instead of needing clsCfg rebuilt (which only happens on
 		// AdaptiveRoute.Enabled going false then true again).
+		clsCfg.RedirectPort = uint(cfg.AdaptiveRoute.EffectivePort())
 		clsCfg.OKTTL = cfg.AdaptiveRoute.EffectiveOKTTL()
 		clsCfg.BlockThreshold = cfg.AdaptiveRoute.EffectiveBlockThreshold()
 		clsCfg.KnownRangeMinPrefixBits = cfg.AdaptiveRoute.EffectiveKnownRangeMinPrefixBits()
@@ -587,14 +569,57 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 
 		var actions []classifier.Action
 		actions = append(actions, classifier.ClrFast(clsCfg, state, flows, now)...)
-		actions = append(actions, classifier.ClrSoft(clsCfg, state, cache, flows, now)...)
+		actions = append(actions, classifier.ClrSoft(clsCfg, state, flows, now)...)
 		actions = append(actions, classifier.ClrJudge(clsCfg, state, flows, now)...)
 		actions = append(actions, classifier.ClrBlockPromote(clsCfg, state, now)...)
-		recordLapsed(state, state.Expire(now), now)
+		recordLapsed(state, state.Expire(now), now, logf)
 
 		applyAdaptiveRouteActions(ctx, actions, logf)
 		_, _ = adaptiveroute.SnapshotIfDirty(snapshotPath, now, adaptiveSnapshotInterval)
 	}
+}
+
+// loadAdaptiveState returns the classifier state to start from: the saved one,
+// or an empty one when there is none, when it is unreadable, or when somebody
+// asked for a clean start.
+//
+// That request is markerPath: adaptiveRouteFlush (this package's own, or
+// internal/botcontrol's -- both write the same marker, see either one's doc
+// comment) can't just delete statePath before triggering the restart that leads
+// here, because the *previous* process's shutdown save (adaptiveRouteClassifyLoop's
+// ctx.Done() case) can silently recreate that file from its still-stale
+// in-memory state after the delete already ran. Checking here instead is
+// race-free: by the time this startup code runs, Entware's own stop-then-start
+// restart sequence guarantees the previous process (and any final save it was
+// going to do) has already finished. Both the marker (honored) and statePath (it
+// may be the just-recreated stale copy) are removed rather than left for a
+// future restart to trip over.
+//
+// A state judged by an older version is thrown away once, together with the
+// redirect set it describes (flushSet): "confirmed" did not mean much then, and
+// left alone the wrong ones would keep being refreshed for up to a day. Whatever
+// is really blocked is found again on its next use.
+func loadAdaptiveState(statePath, markerPath string, flushSet func() error, logf func(string, ...any)) *classifier.State {
+	if _, err := os.Stat(markerPath); err == nil {
+		_ = os.Remove(markerPath)
+		_ = os.Remove(statePath)
+		logf("adaptive-route: classifier state reset (requested via flush)")
+		return classifier.NewState()
+	}
+	state, err := classifier.LoadState(statePath)
+	switch {
+	case err == nil:
+		return state
+	case errors.Is(err, classifier.ErrOldState):
+		// Without the set emptied the old entries stay redirected, unknown to
+		// the classifier, until the kernel times each of them out.
+		if ferr := flushSet(); ferr != nil {
+			logf("adaptive-route: emptying the redirect set judged by an older version: %v", ferr)
+		} else {
+			logf("adaptive-route: starting with an empty list: the saved one was judged by an older version")
+		}
+	}
+	return classifier.NewState()
 }
 
 // liveEgress says whether the tunnel works right now: the failover daemon's

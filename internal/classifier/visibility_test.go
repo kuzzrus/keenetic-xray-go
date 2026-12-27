@@ -14,13 +14,16 @@ func TestActionReasons_FastDetectors(t *testing.T) {
 		flow   Flow
 		reason string
 	}{
-		{"silent SYN", tcpFlow("SYN_SENT", 2, 0, 0, 0), ReasonSilentSYN},
-		{"closed without a reply", tcpFlow("CLOSE", 1, 0, 2, 255), ReasonClosedNoReply},
-		{"QUIC without a reply", udpFlow(443, 3, 0, 0, 0), ReasonQUICNoReply},
+		{"silent SYN", tcpFlow("SYN_SENT", 2, 120, 0, 0), ReasonSilentSYN},
+		{"the request answered with a reset", tcpFlow("CLOSE", 3, 681, 2, 100), ReasonClosedNoReply},
 	}
 	for _, c := range cases {
 		cfg, state, now := testConfig(), NewState(), time.Now()
 		got := ClrFast(cfg, state, []Flow{c.flow}, now)
+		if len(got) == 0 { // silence takes a second look
+			now = now.Add(classifyIntervalForTest)
+			got = ClrFast(cfg, state, []Flow{c.flow}, now)
+		}
 		if len(got) != 2 {
 			t.Fatalf("%s: actions = %+v, want a promotion", c.name, got)
 		}
@@ -38,54 +41,19 @@ func TestActionReasons_FastDetectors(t *testing.T) {
 
 func TestActionReasons_SoftDetectors(t *testing.T) {
 	cfg, state, now := testConfig(), NewState(), time.Now()
-	got := ClrSoft(cfg, state, NewRateCache(), []Flow{tcpFlow("ESTABLISHED", 5, 1000, 2, 255)}, now)
+	got := clrSoftTwice(t, cfg, state, []Flow{tcpFlow("ESTABLISHED", 5, 1000, 2, 112)}, now)
 	if len(got) != 2 || got[0].Tier != TierProbation || got[0].Reason != ReasonTCPStall {
 		t.Fatalf("stall: actions = %+v, want a probation with reason %q", got, ReasonTCPStall)
 	}
 
-	cfg, state, cache := testConfig(), NewState(), NewRateCache()
+	cfg, state = testConfig(), NewState()
 	t0 := time.Now()
-	ClrSoft(cfg, state, cache, []Flow{tcpFlow("ESTABLISHED", 8, 0, 1, 0)}, t0)
-	ClrSoft(cfg, state, cache, []Flow{tcpFlow("ESTABLISHED", 12, 0, 1, 0)}, t0.Add(2*time.Second))
-	got = ClrSoft(cfg, state, cache, []Flow{tcpFlow("ESTABLISHED", 16, 0, 1, 0)}, t0.Add(7*time.Second))
+	ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 8, 0, 1, 0)}, t0)
+	ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 12, 0, 1, 0)}, t0.Add(2*time.Second))
+	ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 16, 0, 1, 0)}, t0.Add(6*time.Second))
+	got = ClrSoft(cfg, state, []Flow{tcpFlow("ESTABLISHED", 16, 0, 1, 0)}, t0.Add(7*time.Second))
 	if len(got) != 2 || got[0].Tier != TierProbation || got[0].Reason != ReasonLateStall {
 		t.Fatalf("late stall: actions = %+v, want a probation with reason %q", got, ReasonLateStall)
-	}
-}
-
-func TestActionReasons_Judgements(t *testing.T) {
-	cfg, now := testConfig(), time.Now()
-
-	// probation judged good -> confirmed
-	state := NewState()
-	state.Test[0].add(blockedDst, now.Add(-time.Second), cfg.TestTTL)
-	got := ClrJudge(cfg, state, []Flow{tcpFlow("ESTABLISHED", 1, 0, 2, 0)}, now)
-	if len(got) != 1 || got[0].Tier != TierConfirmed || got[0].Reason != ReasonJudgedGood {
-		t.Errorf("good probation: actions = %+v, want a confirmed AddIP, reason %q", got, ReasonJudgedGood)
-	}
-
-	// probation judged failed
-	state = NewState()
-	state.Test[0].add(blockedDst, now.Add(-time.Second), cfg.TestTTL)
-	got = ClrJudge(cfg, state, []Flow{tcpFlow("SYN_SENT", 3, 0, 0, 0)}, now)
-	if len(got) != 2 || got[0].Kind != ActionRemoveIP || got[0].Reason != ReasonJudgedFailed {
-		t.Errorf("failed probation: actions = %+v, want a RemoveIP with reason %q", got, ReasonJudgedFailed)
-	}
-
-	// confirmed address stops working
-	state = NewState()
-	state.OK[0].add(blockedDst, now, cfg.OKTTL)
-	got = ClrJudge(cfg, state, []Flow{tcpFlow("SYN_SENT", 4, 0, 0, 0)}, now)
-	if len(got) != 2 || got[0].Kind != ActionRemoveIP || got[0].Reason != ReasonOKFailed {
-		t.Errorf("failed confirmed: actions = %+v, want a RemoveIP with reason %q", got, ReasonOKFailed)
-	}
-
-	// healthy confirmed address near expiry -> refreshed
-	state = NewState()
-	state.OK[0].add(blockedDst, now, cfg.OKRefreshBelow-time.Minute)
-	got = ClrJudge(cfg, state, []Flow{tcpFlow("ESTABLISHED", 5, 0, 5, 500)}, now)
-	if len(got) != 1 || got[0].Tier != TierConfirmed || got[0].Reason != ReasonOKRefresh {
-		t.Errorf("refresh: actions = %+v, want a confirmed AddIP, reason %q", got, ReasonOKRefresh)
 	}
 }
 
@@ -112,16 +80,16 @@ func TestUserExcluded_NeverClassified(t *testing.T) {
 	cfg, now := testConfig(), time.Now()
 	cfg.UserExcluded = userExcludeAddrs(blockedDst)
 
-	if got := ClrFast(cfg, NewState(), []Flow{tcpFlow("SYN_SENT", 5, 0, 0, 0)}, now); len(got) != 0 {
+	if got := clrFastTwice(t, cfg, NewState(), []Flow{tcpFlow("SYN_SENT", 5, 300, 0, 0)}, now); len(got) != 0 {
 		t.Errorf("ClrFast: actions = %+v, want none -- the operator excluded this address", got)
 	}
-	if got := ClrSoft(cfg, NewState(), NewRateCache(), []Flow{tcpFlow("ESTABLISHED", 5, 1000, 2, 255)}, now); len(got) != 0 {
+	if got := clrSoftTwice(t, cfg, NewState(), []Flow{tcpFlow("ESTABLISHED", 5, 1000, 2, 112)}, now); len(got) != 0 {
 		t.Errorf("ClrSoft: actions = %+v, want none -- the operator excluded this address", got)
 	}
 
 	// An address that is not on the list is unaffected.
 	cfg.UserExcluded = userExcludeAddrs("9.9.9.9")
-	if got := ClrFast(cfg, NewState(), []Flow{tcpFlow("SYN_SENT", 5, 0, 0, 0)}, now); len(got) != 2 {
+	if got := clrFastTwice(t, cfg, NewState(), []Flow{tcpFlow("SYN_SENT", 5, 300, 0, 0)}, now); len(got) != 2 {
 		t.Errorf("unrelated exclusion: actions = %+v, want the promotion to go through", got)
 	}
 }
@@ -326,11 +294,12 @@ func TestStateExpire_ReportsLapsedEntriesByTier(t *testing.T) {
 // shows up as lapsed -- only a probation with no verdict does.
 func TestStateExpire_JudgedProbationIsNotLapsed(t *testing.T) {
 	cfg, state, t0 := testConfig(), NewState(), time.Now()
-	acts := ClrFast(cfg, state, []Flow{tcpFlow("SYN_SENT", 2, 0, 0, 0)}, t0)
-	if len(acts) == 0 {
+	if acts := ClrFast(cfg, state, []Flow{tcpFlow("CLOSE", 3, 681, 2, 100)}, t0); len(acts) == 0 {
 		t.Fatal("setup: no promotion")
 	}
-	ClrJudge(cfg, state, []Flow{tcpFlow("ESTABLISHED", 4, 0, 4, 400)}, t0.Add(10*time.Second)) // confirmed
+	if acts := ClrJudge(cfg, state, []Flow{answeredFlow(3)}, t0.Add(10*time.Second)); len(acts) != 1 || acts[0].Tier != TierConfirmed {
+		t.Fatalf("setup: actions = %+v, want the address confirmed", acts)
+	}
 	for _, l := range state.Expire(t0.Add(2 * time.Minute)) {
 		if l.Tier == TierProbation {
 			t.Errorf("Expire reported %+v as a lapsed probation, but it was judged", l)
@@ -338,7 +307,7 @@ func TestStateExpire_JudgedProbationIsNotLapsed(t *testing.T) {
 	}
 
 	state = NewState()
-	ClrFast(cfg, state, []Flow{tcpFlow("SYN_SENT", 2, 0, 0, 0)}, t0)
+	clrFastTwice(t, cfg, state, []Flow{tcpFlow("SYN_SENT", 2, 120, 0, 0)}, t0)
 	lapsed := state.Expire(t0.Add(2 * time.Minute)) // nothing ever judged it
 	if len(lapsed) != 1 || lapsed[0].Tier != TierProbation || lapsed[0].Addr != blockedDst {
 		t.Errorf("Expire = %+v, want the unjudged probation reported as lapsed", lapsed)

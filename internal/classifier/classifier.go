@@ -65,85 +65,78 @@ const (
 // Why an Action happened, in the words the log and the list screen use.
 const (
 	ReasonSilentSYN     = "silent-syn"      // ClrFast: a SYN retried, nothing came back
-	ReasonClosedNoReply = "closed-no-reply" // ClrFast: TCP closed with next to no reply
-	ReasonQUICNoReply   = "quic-no-reply"   // ClrFast: QUIC packets, no reply
+	ReasonClosedNoReply = "closed-no-reply" // ClrFast: the request was answered with a reset
 	ReasonTCPStall      = "tcp-stall"       // ClrSoft: an established flow sent data and got ~nothing
 	ReasonLateStall     = "late-stall"      // ClrSoft: replies stopped mid-flow, seen twice
-	ReasonJudgedGood    = "judged-good"     // ClrJudge: the probation worked through the tunnel
-	ReasonJudgedFailed  = "judged-failed"   // ClrJudge: the probation did not help
-	ReasonOKFailed      = "ok-failed"       // ClrJudge: a confirmed address stopped working
-	ReasonOKRefresh     = "ok-refresh"      // ClrJudge: healthy near expiry, TTL extended
+	ReasonJudgedGood    = "judged-good"     // ClrJudge: data came back through the tunnel
+	ReasonJudgedFailed  = "judged-failed"   // ClrJudge: none did
+	ReasonOKFailed      = "ok-failed"       // ClrJudge: a confirmed address stopped answering
+	ReasonOKRefresh     = "ok-refresh"      // ClrJudge: still answering near expiry, TTL extended
 	ReasonBlockWiden    = "block-widen"     // ClrBlockPromote
 	ReasonExcluded      = "excluded"        // ClrPurgeExcluded: the operator excluded it
+
+	// ReasonQUICNoReply is no longer given to anything (see ClrFast); kept for
+	// what an agent of an older version still reports.
+	ReasonQUICNoReply = "quic-no-reply"
 )
 
 // promoteTest is upstream's promote_test (src/classifier.c): move dst
 // into the "test" tier (provisionally routed; ClrJudge decides later
 // whether it actually helped) and tear down the triggering flow's own
 // conntrack entry so a fresh connection goes through the now-redirected
-// path. reason is which detector fired (one of the Reason* constants).
-func promoteTest(cfg *Config, state *State, f Flow, now time.Time, reason string) []Action {
+// path. reason is which detector fired (one of the Reason* constants). sure is
+// false when an outage would have looked the same: such an address goes on
+// probation just as well, but takes more to get confirmed (State.doubted).
+func promoteTest(cfg *Config, state *State, f Flow, now time.Time, reason string, sure bool) []Action {
 	i := protoIndex(f.L4Proto == 17)
 	state.Test[i].add(f.Dst, now, cfg.TestTTL)
 	state.Watch[i].remove(f.Dst)
+	state.doubts[f.Dst] = doubt{begun: now, unsure: !sure, helped: state.doubts[f.Dst].helped}
 	return []Action{
 		{Kind: ActionAddIP, IP: f.Dst, TTL: cfg.TestTTL, Flow: f, Tier: TierProbation, Reason: reason},
 		{Kind: ActionDeleteConntrack, Flow: f},
 	}
 }
 
-// ClrFast mirrors upstream's clr_fast (src/classifier.c): a completely
-// silent SYN retry, or a TCP close with next to no reply, is suspicious
-// enough on its own to try routing through the tunnel immediately -- no
-// second opinion needed the way ClrSoft's late-stall detection wants
-// one.
+// ClrFast started as upstream's clr_fast (src/classifier.c): a SYN repeated
+// into silence, or a request answered with a reset, is suspicious enough on its
+// own to try the tunnel at once. Connections already in the tunnel are left out,
+// here and in ClrSoft: how they fare says nothing about the direct path.
+//
+// Two of upstream's rules turned out to describe healthy traffic, both measured
+// on a live router (2026-12-27; docs/HANDOFF-susanin.md has the numbers):
+//
+//   - "Closed with at most two replies" is any connection its own client
+//     cancelled, which browsers and apps do all the time to the losers of a
+//     race. See resetUnanswered for what is left of it.
+//   - "Three QUIC packets and no reply" is every QUIC handshake for the length
+//     of one round trip. Dropped altogether rather than made to look twice: a
+//     dead QUIC path says nothing about TCP, the only thing the tunnel carries
+//     (see internal/adaptiveroute), and a client whose QUIC goes nowhere is
+//     already trying TCP. If that is blocked too, the TCP rules see it.
 func ClrFast(cfg *Config, state *State, flows []Flow, now time.Time) []Action {
 	var actions []Action
-	for _, f := range flows {
-		if f.L4Proto != 6 && f.L4Proto != 17 {
+	state.look(cfg, flows, now)
+	for _, f := range state.direct.seen {
+		if f.L4Proto != 6 || isExcludedDst(cfg, f.Dst) {
 			continue
 		}
-		if !fromLAN(cfg, f.Src) || isPrivateDst(f.Dst) || isExcludedDst(cfg, f.Dst) ||
-			!promotableDst(f.L4Proto == 17, f.DPort) {
-			continue
-		}
-		if !candidateOK(state, f.L4Proto == 17, f.Dst, now) {
-			continue
-		}
-
+		reason, sure := "", false
 		switch {
-		case f.L4Proto == 6 && f.TCPState == "SYN_SENT" &&
-			f.OP >= uint64(cfg.FastSynMinOp) && f.RP == 0:
-			actions = append(actions, promoteTest(cfg, state, f, now, ReasonSilentSYN)...)
-		case f.L4Proto == 6 && f.TCPState == "CLOSE" &&
-			f.OP >= 1 && f.RP <= 2 && f.RB < 256:
-			actions = append(actions, promoteTest(cfg, state, f, now, ReasonClosedNoReply)...)
-		case f.L4Proto == 17 && f.DPort == 443 && f.OP >= 3 && f.RP == 0:
-			actions = append(actions, promoteTest(cfg, state, f, now, ReasonQUICNoReply)...)
+		case f.TCPState == "SYN_SENT" && f.OP >= uint64(cfg.FastSynMinOp) && f.RP == 0:
+			// The latest SYN has to have had its time as well: this look may
+			// have caught it on its way.
+			if f.due(cfg, now).Equal(f.sent) && !f.abandoned(cfg, now) {
+				reason, sure = ReasonSilentSYN, state.witnessed(cfg, f)
+			}
+		case resetUnanswered(f.Flow):
+			reason, sure = ReasonClosedNoReply, true
+		}
+		if reason != "" && candidateOK(state, f.Dst, now) {
+			actions = append(actions, promoteTest(cfg, state, f.Flow, now, reason, sure)...)
 		}
 	}
 	return actions
-}
-
-// rateSample is one flow's most recently observed (OP,RP) pair.
-type rateSample struct{ op, rp uint64 }
-
-// RateCache is ClrSoft's own per-pass bookkeeping: has this flow's
-// original side sent more since the last SOFT pass, while its reply
-// side stayed exactly as silent? That combination is what flags a
-// "still active, but the reply just went quiet" late-stall candidate.
-// Mirrors upstream's rc_* cache (src/classifier.c) -- a map instead of
-// a fixed linear-scan array, otherwise the same begin/sample/end shape.
-// Owned by the caller and reused across calls (SOFT-pass-scoped
-// bookkeeping, not classification state, so it doesn't live on State).
-type RateCache struct {
-	samples map[string]rateSample
-	seen    map[string]bool
-}
-
-// NewRateCache returns an empty, ready-to-use RateCache.
-func NewRateCache() *RateCache {
-	return &RateCache{samples: map[string]rateSample{}, seen: map[string]bool{}}
 }
 
 func flowKey(f Flow) string {
@@ -151,333 +144,164 @@ func flowKey(f Flow) string {
 		"|" + f.Dst + "|" + strconv.FormatUint(uint64(f.DPort), 10)
 }
 
-// beginPass resets seen-this-pass tracking -- call once before scanning.
-func (c *RateCache) beginPass() { c.seen = map[string]bool{} }
-
-// endPass drops every sample not touched in the pass just finished --
-// call once after scanning. A flow that vanished from conntrack (closed,
-// or timed out) stops being sampled, exactly like upstream's rc_end.
-func (c *RateCache) endPass() {
-	for key := range c.samples {
-		if !c.seen[key] {
-			delete(c.samples, key)
-		}
-	}
-}
-
-// delta reports whether f has a prior sample from an earlier pass
-// (hadPrev), and if so whether its orig side is active (more packets
-// than last time) and its reply side is silent (same packet count as
-// last time) -- then records f's current counters as the new sample.
-func (c *RateCache) delta(f Flow) (origActive, replSilent, hadPrev bool) {
-	key := flowKey(f)
-	c.seen[key] = true
-	prev, ok := c.samples[key]
-	c.samples[key] = rateSample{op: f.OP, rp: f.RP}
-	if !ok {
-		return false, false, false
-	}
-	return f.OP > prev.op, f.RP == prev.rp, true
-}
-
 // ClrSoft mirrors upstream's clr_soft (src/classifier.c). Two distinct
 // signals: an established TCP flow that sent real data and got
-// essentially nothing back is promoted immediately (TCP-STALL); one
+// essentially nothing back across two looks is promoted (TCP-STALL); one
 // that's still actively sending AND has gotten *some* reply, but whose
 // reply side suddenly goes quiet for roughly a full watch window, gets
 // the two-observation late-stall treatment (the DPI-throttle-after-
 // initial-response pattern -- see the classifier's package doc comment
 // and docs/HANDOFF-susanin.md for why this matters for YouTube/
-// Instagram specifically). UDP mirrors both cases for non-QUIC and QUIC
-// respectively.
-func ClrSoft(cfg *Config, state *State, cache *RateCache, flows []Flow, now time.Time) []Action {
+// Instagram specifically). UDP has the second one only, for QUIC.
+func ClrSoft(cfg *Config, state *State, flows []Flow, now time.Time) []Action {
 	var actions []Action
-	cache.beginPass()
-	for _, f := range flows {
-		if f.L4Proto != 6 && f.L4Proto != 17 {
+	state.look(cfg, flows, now)
+	for _, f := range state.direct.seen {
+		tcp := f.L4Proto == 6
+		if (tcp && f.TCPState != "ESTABLISHED") || isExcludedDst(cfg, f.Dst) {
 			continue
 		}
-		if !fromLAN(cfg, f.Src) || isPrivateDst(f.Dst) || isExcludedDst(cfg, f.Dst) ||
-			!promotableDst(f.L4Proto == 17, f.DPort) {
-			continue
-		}
-		udp := f.L4Proto == 17
-
 		switch {
-		case f.L4Proto == 6 && f.TCPState == "ESTABLISHED":
-			if f.OP >= 5 && f.OB >= 1000 && f.RP <= 2 && f.RB < 256 {
-				if candidateOK(state, udp, f.Dst, now) {
-					actions = append(actions, promoteTest(cfg, state, f, now, ReasonTCPStall)...)
-				}
-				continue
+		case tcp && f.OP >= 5 && f.OB >= 1000 && f.RP <= 2 && silent(f.Flow):
+			if f.unanswered(cfg, now) && candidateOK(state, f.Dst, now) {
+				sure := state.accepted(cfg, f, now) || state.witnessed(cfg, f)
+				actions = append(actions, promoteTest(cfg, state, f.Flow, now, ReasonTCPStall, sure)...)
 			}
-			if f.OP >= 8 && f.RP > 0 {
-				if origActive, replSilent, hadPrev := cache.delta(f); hadPrev {
-					switch {
-					case origActive && replSilent:
-						actions = append(actions, watchOrConfirmLateStall(cfg, state, udp, f, now)...)
-					case !replSilent:
-						// AR-04: replies resumed -- drop any pending
-						// watch entry now, on direct evidence, instead
-						// of leaving it to expire on its own WatchTTL.
-						// Otherwise a later, unrelated stall to the same
-						// dst arriving inside that window would find
-						// state.Watch already populated and
-						// watchOrConfirmLateStall could mistake it for
-						// the second half of a two-observation
-						// confirmation -- promoting off one fresh
-						// sample instead of the two genuinely
-						// independent ones the watch mechanism exists
-						// to require.
-						state.Watch[protoIndex(udp)].remove(f.Dst)
-					}
-				}
-			}
-		case f.L4Proto == 17:
-			// QUIC late-stall only. Upstream also promoted *silent*
-			// non-QUIC UDP here (12+ packets, no reply, excluding
-			// 53/67/68/123) -- deliberately dropped: promotableDst above
-			// now admits only UDP 443, which made that branch
-			// unreachable, and it was precisely what caught BitTorrent
-			// DHT/uTP traffic. See promotableDst's own doc comment for
-			// the incident.
-			if f.HasReply && f.OP >= 8 {
-				if origActive, replSilent, hadPrev := cache.delta(f); hadPrev {
-					switch {
-					case origActive && replSilent:
-						actions = append(actions, watchOrConfirmLateStall(cfg, state, udp, f, now)...)
-					case !replSilent:
-						// AR-04: see the TCP branch's own comment above.
-						state.Watch[protoIndex(udp)].remove(f.Dst)
-					}
-				}
-			}
+		case f.OP >= 8 && f.RP > 0:
+			actions = append(actions, lateStall(cfg, state, f, now)...)
 		}
 	}
-	cache.endPass()
 	return actions
 }
 
-// watchOrConfirmLateStall is the watch-then-confirm block ClrSoft shares
-// between TCP and QUIC: first sighting of "active but reply gone quiet"
-// starts a short watch window; if it's *still* in that state close to
-// the window's end (seen again, roughly WatchTTL-WatchRetryBelow later,
-// since ClrSoft only runs every soft_interval), that's a confirmed
-// late-stall, not one noisy sample -- promote it.
-func watchOrConfirmLateStall(cfg *Config, state *State, udp bool, f Flow, now time.Time) []Action {
-	i := protoIndex(udp)
-	if !state.Watch[i].has(f.Dst, now) {
-		if candidateOK(state, udp, f.Dst, now) {
-			state.Watch[i].add(f.Dst, now, cfg.WatchTTL)
+// lateStall is the watch-then-confirm half of ClrSoft, for a connection that
+// was being answered and is not any more. The first look at one that has sent
+// something and got nothing back starts a watch on its destination. That alone
+// means little: the packet may have been an ACK, which nobody answers, or its
+// reply still on the way. But if the client is still sending towards the end of
+// the watch, and that goes unanswered for a whole look as well, it is a stall.
+// (Upstream took a second look like the first one for it, so a healthy
+// connection caught twice in mid-question was enough.)
+func lateStall(cfg *Config, state *State, c directConn, now time.Time) []Action {
+	if c.first.Equal(now) {
+		return nil // nothing to compare with yet
+	}
+	watch := state.Watch[protoIndex(c.L4Proto == 17)]
+	if c.got.Equal(now) {
+		// AR-04: replies resumed -- drop any pending watch entry now, on
+		// direct evidence, instead of leaving it to expire on its own
+		// WatchTTL. Otherwise a later, unrelated stall to the same dst
+		// arriving inside that window would be mistaken for the second half
+		// of this one -- promoting off one fresh sample instead of the two
+		// genuinely independent ones the watch mechanism exists to require.
+		watch.remove(c.Dst)
+		return nil
+	}
+	if !candidateOK(state, c.Dst, now) {
+		return nil
+	}
+	ends := watch.at(c.Dst, now)
+	if ends.IsZero() {
+		if c.sent.Equal(now) {
+			watch.add(c.Dst, now, cfg.WatchTTL)
 		}
 		return nil
 	}
-	at := state.Watch[i].at(f.Dst, now)
-	if at.IsZero() || at.Sub(now) > cfg.WatchRetryBelow {
+	if c.due(cfg, now).Before(ends.Add(-cfg.WatchRetryBelow)) || c.abandoned(cfg, now) {
 		return nil
 	}
-	if !candidateOK(state, udp, f.Dst, now) {
-		return nil
-	}
-	state.Watch[i].remove(f.Dst)
-	return promoteTest(cfg, state, f, now, ReasonLateStall)
+	return promoteTest(cfg, state, c.Flow, now, ReasonLateStall, state.witnessed(cfg, c))
 }
 
-// ClrJudge mirrors upstream's clr_judge (src/classifier.c): for a
-// destination currently in the test tier, decide whether routing it
-// through the tunnel actually fixed it (promote to ok) or didn't (drop
-// to cooldown); for one already in the ok tier, decide whether it's
-// still healthy or has stopped working (drop to a shorter cooldown) --
-// and opportunistically refresh a healthy ok entry's TTL before it
-// expires. See the package doc comment for why this checks State
-// directly instead of a conntrack mark the way upstream does.
+// ClrJudge decides what became of the addresses in the redirect set: whether
+// the tunnel helped one on probation (confirm it, or drop it to cooldown), and
+// whether a confirmed one still works (extend its TTL near expiry, or drop it).
 //
-// AR-01: the caller (adaptiveRouteClassifyLoop) runs ClrFast, ClrSoft,
-// then ClrJudge back to back on one call with one shared flows slice and
-// one shared now, and only applies the whole batch of Actions to the
-// real ipset afterward. A destination ClrFast/ClrSoft just promoted to
-// Test earlier in that same call has its own REDIRECT Action still only
-// queued, not yet applied -- and f itself is still the pre-promotion
-// conntrack snapshot that triggered the promotion, not evidence of
-// anything that happened through the tunnel. Judging it right here would
-// score a connection that (as far as the kernel is concerned) never
-// actually went through the tunnel at all, on data that predates the
-// promotion decision -- confirmed reachable exactly as the audit
-// describes: a single ESTABLISHED flow with a couple of reply packets
-// already on it (RP>=2) satisfies both ClrSoft's TCP-STALL promotion and
-// judgeTest's "good" signal simultaneously, so the same flow that
-// triggers the promotion can also immediately confirm it, in one pass,
-// before REDIRECT exists. skipFreshTestPromotion below identifies that
-// case without any new state: a Test entry always expires at exactly
-// now+cfg.TestTTL at the moment promoteTest creates it, so an entry
-// whose expiry is still exactly that far out was necessarily created
-// with *this* now -- i.e. earlier in this very call, not on a previous
-// tick.
+// Only what came back through the tunnel counts. Upstream's clr_judge, and this
+// port until 2026-12-27, took two reply packets for a success. But the replies
+// to a redirected connection come from our own xray, which accepts every
+// connection and acknowledges every request on the spot, whether or not
+// anything behind it ever answers: dead servers got confirmed for hours, and
+// nothing was ever judged failed. So:
 //
-// AR-02: State.Test/State.OK are keyed by destination IP alone (see the
-// package doc comment), matching the REDIRECT ipset's own IP-only
-// membership -- port-scoping for blast radius lives in the iptables rule
-// itself (internal/adaptiveroute's redirectPorts), not in this state. One
-// consequence: two different conntrack flows to the same IP on different
-// eligible ports (e.g. :80 and :443, both promotableDst) share one
-// judgment. flows' own order is whatever ScanConntrack happened to
-// enumerate that tick -- not meaningful, and not something a caller
-// should have to reason about -- so without the pre-pass below, a flow
-// that confirmed a destination healthy could have that confirmation
-// immediately discarded by a *different*, unrelated flow to the same
-// destination judged failed right after it, in the very same call.
-// goodThisTick runs a first, read-only pass over every qualifying flow to
-// collect each (protocol, dst) that had at least one good/healthy flow
-// this tick, so the second, mutating pass can refuse to let a
-// failed-only flow undo it.
+//   - only connections that went through the tunnel are looked at (viaTunnel).
+//     A direct one to the same address, including the very one that put it on
+//     probation (AR-01), proves nothing about the tunnel;
+//   - good means that data arrived since the previous look;
+//   - failed means that connections which had asked for something were kept
+//     waiting, for cfg.AnswerWait in all, while others got their answers.
+//
+// A destination gets one verdict per look however many connections it has, and
+// an answer to any of them wins (AR-02): the redirect set is keyed by address
+// alone, so the verdict is about the address, not about one of its ports. Nor
+// does it matter which protocol put it on probation: QUIC to a redirected
+// address is refused (internal/adaptiveroute), so either way TCP is what the
+// tunnel has to carry.
+//
+// A failed address only leaves the redirect set. Its connections still waiting
+// in the tunnel are not torn down the way promoteTest tears down a direct one:
+// without the conntrack entry nothing xray says about them, not even that it
+// has given up, would reach the client any more.
 func ClrJudge(cfg *Config, state *State, flows []Flow, now time.Time) []Action {
-	type judgeKey struct {
-		i   int
-		dst string
-	}
-	goodThisTick := map[judgeKey]bool{}
-	for _, f := range flows {
-		if f.L4Proto != 6 && f.L4Proto != 17 {
-			continue
-		}
-		if !fromLAN(cfg, f.Src) || !promotableDst(f.L4Proto == 17, f.DPort) {
-			continue
-		}
-		i := protoIndex(f.L4Proto == 17)
-		var good bool
-		switch {
-		case state.Test[i].has(f.Dst, now) && !skipFreshTestPromotion(cfg, state, i, f.Dst, now):
-			good, _ = testVerdict(f)
-		case state.OK[i].has(f.Dst, now):
-			good, _ = okVerdict(f)
-		default:
-			continue
-		}
-		if good {
-			goodThisTick[judgeKey{i, f.Dst}] = true
-		}
-	}
-
 	var actions []Action
-	for _, f := range flows {
-		if f.L4Proto != 6 && f.L4Proto != 17 {
-			continue
+	state.look(cfg, flows, now)
+	for _, n := range state.tunnel.news {
+		switch i, tier := state.tierOf(n.dst, now); tier {
+		case TierProbation:
+			actions = append(actions, judgeTest(cfg, state, i, n, now)...)
+		case TierConfirmed:
+			actions = append(actions, judgeOK(cfg, state, i, n, now)...)
+		default:
+			if n.answered {
+				state.stillHelps(n.dst, now)
+			}
 		}
-		// Same port gate as ClrFast/ClrSoft (see promotableDst): a
-		// non-web flow must not keep an entry alive either, or a
-		// torrent swarm's own traffic to an address promoted earlier
-		// would refresh its TTL indefinitely and the mistake would
-		// never expire. Symmetric by design -- such a flow can no
-		// longer justify a drop either, matching the fact that it can
-		// no longer justify a promotion.
-		if !fromLAN(cfg, f.Src) || !promotableDst(f.L4Proto == 17, f.DPort) {
-			continue
-		}
-		udp := f.L4Proto == 17
-		i := protoIndex(udp)
-
-		switch {
-		case state.Test[i].has(f.Dst, now):
-			if skipFreshTestPromotion(cfg, state, i, f.Dst, now) {
-				continue
-			}
-			if good, failed := testVerdict(f); failed && !good && goodThisTick[judgeKey{i, f.Dst}] {
-				continue // a sibling flow to the same dst confirmed it good this tick
-			}
-			actions = append(actions, judgeTest(cfg, state, udp, f, now)...)
-		case state.OK[i].has(f.Dst, now):
-			if healthy, failed := okVerdict(f); failed && !healthy && goodThisTick[judgeKey{i, f.Dst}] {
-				continue // a sibling flow to the same dst confirmed it healthy this tick
-			}
-			actions = append(actions, judgeOK(cfg, state, udp, f, now)...)
+	}
+	for dst := range state.tunnel.waits {
+		if _, tier := state.tierOf(dst, now); tier == "" {
+			delete(state.tunnel.waits, dst)
 		}
 	}
 	return actions
 }
 
-// skipFreshTestPromotion reports whether dst's Test-tier entry was
-// created with exactly this now -- see ClrJudge's own doc comment for
-// why that means "earlier in this same call," not "on a previous tick,"
-// and must not be judged yet.
-func skipFreshTestPromotion(cfg *Config, state *State, i int, dst string, now time.Time) bool {
-	return state.Test[i].at(dst, now).Sub(now) == cfg.TestTTL
+// judgeTest judges an address on probation. An answer that may mean no more than
+// the end of an outage has to come twice (State.doubted). A failure while the
+// tunnel answered nobody else either may be the tunnel's own, and earns the short
+// cooldown only.
+func judgeTest(cfg *Config, state *State, i int, n tunnelNews, now time.Time) []Action {
+	if n.answered {
+		if state.doubted(n.dst, now) {
+			return nil
+		}
+		state.drop(n.dst)
+		state.OK[i].add(n.dst, now, cfg.OKTTL)
+		state.OKSince[i][n.dst] = now // AR-05: see judgeOK's own doc comment
+		return []Action{{Kind: ActionAddIP, IP: n.dst, TTL: cfg.OKTTL, Tier: TierConfirmed, Reason: ReasonJudgedGood}}
+	}
+
+	w := state.waited(cfg, n.dst, now)
+	if w.total < cfg.AnswerWait {
+		return nil
+	}
+	cooldown := cfg.CooldownTTL
+	if w.unproven(cfg) {
+		cooldown = cfg.CooldownOKTTL
+	}
+	state.drop(n.dst)
+	state.Cooldown[i].add(n.dst, now, cooldown)
+	return []Action{{Kind: ActionRemoveIP, IP: n.dst, Reason: ReasonJudgedFailed}}
 }
 
-// testVerdict computes judgeTest's own good/failed thresholds without
-// mutating anything -- extracted so ClrJudge's first pass (see its own
-// doc comment, AR-02) can consult the same numbers judgeTest itself
-// applies, rather than keeping two copies that could drift.
-func testVerdict(f Flow) (good, failed bool) {
-	if f.L4Proto == 6 {
-		if f.RP >= 2 || f.RB >= 128 {
-			good = true
-		}
-		if (f.TCPState == "SYN_SENT" && f.OP >= 3 && f.RP == 0) ||
-			(f.TCPState == "ESTABLISHED" && f.OP >= 10 && f.OB >= 3000 && f.RP <= 1 && f.RB < 128) {
-			failed = true
-		}
-		return good, failed
-	}
-	if f.RP >= 1 {
-		good = true
-	}
-	if (f.DPort == 443 && f.OP >= 10 && f.RP == 0) || (f.DPort != 443 && f.OP >= 20 && f.RP == 0) {
-		failed = true
-	}
-	return good, failed
-}
-
-func judgeTest(cfg *Config, state *State, udp bool, f Flow, now time.Time) []Action {
-	i := protoIndex(udp)
-	good, failed := testVerdict(f)
-
-	switch {
-	case good:
-		state.OK[i].add(f.Dst, now, cfg.OKTTL)
-		state.OKSince[i][f.Dst] = now // AR-05: see judgeOK's own doc comment
-		state.Test[i].remove(f.Dst)
-		state.Watch[i].remove(f.Dst)
-		state.Cooldown[i].remove(f.Dst)
-		return []Action{{Kind: ActionAddIP, IP: f.Dst, TTL: cfg.OKTTL, Tier: TierConfirmed, Reason: ReasonJudgedGood}}
-	case failed:
-		state.Test[i].remove(f.Dst)
-		state.Watch[i].remove(f.Dst)
-		state.Cooldown[i].add(f.Dst, now, cfg.CooldownTTL)
-		return []Action{
-			{Kind: ActionRemoveIP, IP: f.Dst, Reason: ReasonJudgedFailed},
-			{Kind: ActionDeleteConntrack, Flow: f},
-		}
-	}
-	return nil
-}
-
-// okVerdict is judgeOK's own testVerdict counterpart -- see that
-// function's doc comment.
-func okVerdict(f Flow) (healthy, failed bool) {
-	if f.L4Proto == 6 {
-		if f.RP >= 2 || f.RB >= 128 {
-			healthy = true
-		}
-		if (f.TCPState == "SYN_SENT" && f.OP >= 4 && f.RP == 0) ||
-			(f.TCPState == "ESTABLISHED" && f.OP >= 15 && f.OB >= 5000 && f.RP <= 1 && f.RB < 128) {
-			failed = true
-		}
-		return healthy, failed
-	}
-	if f.RP >= 1 {
-		healthy = true
-	}
-	if f.DPort == 443 && f.OP >= 16 && f.RP == 0 {
-		failed = true
-	}
-	return healthy, failed
-}
-
-// judgeOK's healthy-refresh branch below is capped by maxOKLifetime
+// judgeOK judges a confirmed address. It is dropped only for silence that the
+// tunnel was provably not responsible for (tunnelWait.proven): an outage must
+// not cost the addresses that were confirmed before it.
+//
+// The refresh is capped by maxOKLifetime
 // (AR-05): without it, a destination whose block was later lifted -- or
 // that was never really blocked, just caught a transient false positive
 // -- would stay routed through the tunnel forever. OKRefreshBelow's own
-// window means any healthy flow within the last stretch of an entry's
+// window means any answer within the last stretch of an entry's
 // TTL extends it straight back out to a full new one, so a destination
 // with even occasional regular use in practice never reaches its own
 // expiry to get a chance at being tried DIRECT again -- there is no
@@ -488,40 +312,33 @@ func okVerdict(f Flow) (healthy, failed bool) {
 // normal use. If it's genuinely still blocked, ClrFast/ClrSoft detect
 // and re-promote it the same way they did the first time, typically
 // within one soft_interval of the next real connection attempt.
-func judgeOK(cfg *Config, state *State, udp bool, f Flow, now time.Time) []Action {
-	i := protoIndex(udp)
-	healthy, failed := okVerdict(f)
-
-	switch {
-	case failed && !healthy:
-		state.OK[i].remove(f.Dst)
-		delete(state.OKSince[i], f.Dst)
-		state.Test[i].remove(f.Dst)
-		state.Watch[i].remove(f.Dst)
-		state.Cooldown[i].add(f.Dst, now, cfg.CooldownOKTTL)
-		return []Action{
-			{Kind: ActionRemoveIP, IP: f.Dst, Reason: ReasonOKFailed},
-			{Kind: ActionDeleteConntrack, Flow: f},
+func judgeOK(cfg *Config, state *State, i int, n tunnelNews, now time.Time) []Action {
+	if !n.answered {
+		if w := state.waited(cfg, n.dst, now); w.proven < cfg.OKAnswerWait {
+			return nil
 		}
-	case healthy && !failed:
-		at := state.OK[i].at(f.Dst, now)
-		if !at.IsZero() && at.Sub(now) <= cfg.OKRefreshBelow {
-			since, tracked := state.OKSince[i][f.Dst]
-			if !tracked {
-				// Entry predates this fix, or was loaded from disk
-				// (OKSince isn't persisted) -- start its clock now
-				// rather than treating it as already-expired.
-				since = now
-				state.OKSince[i][f.Dst] = since
-			}
-			if now.Sub(since) >= maxOKLifetime(cfg) {
-				return nil
-			}
-			state.OK[i].add(f.Dst, now, cfg.OKTTL)
-			return []Action{{Kind: ActionAddIP, IP: f.Dst, TTL: cfg.OKTTL, Tier: TierConfirmed, Reason: ReasonOKRefresh}}
-		}
+		state.drop(n.dst)
+		state.Cooldown[i].add(n.dst, now, cfg.CooldownOKTTL)
+		return []Action{{Kind: ActionRemoveIP, IP: n.dst, Reason: ReasonOKFailed}}
 	}
-	return nil
+
+	delete(state.tunnel.waits, n.dst)
+	if state.OK[i].at(n.dst, now).Sub(now) > cfg.OKRefreshBelow {
+		return nil
+	}
+	since, tracked := state.OKSince[i][n.dst]
+	if !tracked {
+		// Entry predates this fix, or was loaded from disk
+		// (OKSince isn't persisted) -- start its clock now
+		// rather than treating it as already-expired.
+		since = now
+		state.OKSince[i][n.dst] = since
+	}
+	if now.Sub(since) >= maxOKLifetime(cfg) {
+		return nil
+	}
+	state.OK[i].add(n.dst, now, cfg.OKTTL)
+	return []Action{{Kind: ActionAddIP, IP: n.dst, TTL: cfg.OKTTL, Tier: TierConfirmed, Reason: ReasonOKRefresh}}
 }
 
 // maxOKLifetimeMultiple sets how many OKTTL cycles a single OK-tier

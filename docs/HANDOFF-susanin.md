@@ -573,6 +573,7 @@ confirmed / block) and a `Reason` (`silent-syn`, `closed-no-reply`,
 `quic-no-reply`, `tcp-stall`, `late-stall`, `judged-good`, `judged-failed`,
 `ok-failed`, `ok-refresh`, `block-widen`, `excluded`); a probation's AddIP
 also carries the flow that tripped it, so the log can name the LAN client.
+(`quic-no-reply` is no longer produced, see 2026-12-27 below.)
 The first words of the log lines are unchanged:
 
     adaptive-route: redirecting 1.2.3.4 [probation 60s: silent-syn, client 192.168.1.50 tcp/443]
@@ -644,3 +645,107 @@ direct-versus-proxy verification of a probation (it conflicts with the 500 ms
 reaction goal and needs its own design), and any threshold tuning: the lapsed
 count exists to say which of the three is worth doing, and only real traffic
 can answer that.
+
+## 2026-12-27 -- an honest verdict, and outages stop counting as blocks
+
+"Confirmed" used to mean nothing. A redirected connection ends in our own
+xray, which accepts every connection and acknowledges every request by
+itself, so the old test for success ("two reply packets") held for any
+address the moment a client connected to it. Nothing was ever judged failed.
+Meanwhile two of the five detectors fired on healthy traffic all day long, and
+those two made up 64 % of all probations. From the log of the live router, 1133
+of them:
+
+| trigger | probations | what it really was |
+|---|---|---|
+| `closed-no-reply` | 385 | any connection its own client cancelled, which programs do all the time to the losers of a race. Done on purpose, it put a healthy site into the tunnel 3 times out of 3 |
+| `quic-no-reply` | 341 | any QUIC handshake, for the length of one round trip: 4 healthy QUIC servers out of 4 got listed |
+| `silent-syn` | 227 | a blocked address, or any address at all while the provider was down |
+| `tcp-stall` | 136 | the same, or a large first flight whose answer was still on its way |
+| `late-stall` | 44 | the same, or two harmless moments some seconds apart |
+
+**What conntrack can prove.** The source port of the replies tells whether a
+connection went through the tunnel: xray's own port is the trace our REDIRECT
+leaves (`viaTunnel`). Its counters cover whole packets, so "did any data come
+back" is worked out from their weight: more than bare packets of that number
+could weigh (`received`, `silent`, `asked` in `internal/classifier/evidence.go`).
+
+**The rules now.**
+
+- `silent-syn`: the SYN was repeated, and the repeated one went unanswered
+  for a whole look (half a second) as well.
+- `closed-no-reply`: a reset in answer to a request. Two replies at least: with
+  only the SYN-ACK there, it was the client who hung up.
+- `quic-no-reply` is gone. A dead QUIC path says nothing about TCP, the only
+  thing the tunnel carries. The name stays known for what older agents report.
+- `tcp-stall`: a request with nothing but ACKs back, across two looks.
+- `late-stall`: as before, but the later packet has to go unanswered for a
+  whole look.
+- A connection whose client has not sent anything for 5 seconds is no evidence
+  of anything: nobody is asking any more.
+- Confirmed: data came back *through the tunnel*. Failed: requests waited there
+  for 6 seconds in all while others were being answered; out for 5 minutes, or
+  for 30 seconds if the tunnel answered nobody at all in that time.
+- A confirmed address is dropped after 10 seconds of the same, but only while
+  the tunnel demonstrably worked for others.
+
+**An outage looks exactly like a block**: every address goes silent, directly
+and through the tunnel, and when the connection is back the answers come
+through the tunnel, because that is where everything has been sent meanwhile.
+So silence is held against an address only if somebody else was answered
+between the client's last two packets and shortly before the latter
+(`State.witnessed`; an address that has just accepted the connection and then
+says nothing is its own witness), and only if the tunnel was not silent for
+everybody at the time or later: that is what it looks like when the provider's
+way abroad is down and sites at home go on working. "Answered" means data for
+TCP: connections routed through Proxy0 look direct in conntrack, and the
+router's own proxy client accepts them even with everything behind it dead.
+Otherwise the address is redirected just the same, but an answer does not
+confirm it: the probation runs out after its minute, the direct path gets
+another try, and if that fails and the tunnel helps again within 15 minutes of
+its last answer, it counts (`State.doubted`). The price: in a house where
+nothing else is going on, a blocked site may hang for its two or three seconds
+once more when its first connection is gone. The log says when that happens:
+
+    adaptive-route: 1.2.3.4 did answer through the tunnel, but after an outage it would have, too: trying it directly once more
+
+**Measured** on a bench: three network namespaces, a 60 ms round trip, real
+xray at both ends, the real classifier, ipset and iptables; the same scenarios
+for v0.32.132 and for this change. The bench is not in the repository;
+`internal/classifier/judge_test.go` plays the same cases tick by tick.
+
+| | v0.32.132 | now |
+|---|---|---|
+| healthy sites opened during a 20 s outage, confirmed afterwards (of 25) | 23 | 0 |
+| ... with nothing else going on | 24 | 0 |
+| ... with sites at home still working | 25 | 0 |
+| healthy sites with a connection open through the outage, confirmed afterwards (of 40) | 40 | 0 |
+| dead servers confirmed (of 6) | 6, and their /24 with a healthy neighbour | 0 |
+| healthy sites confirmed because connections to them were cancelled (of 2) | 2 | 0 |
+| handshakes with a healthy QUIC server broken in 45 s | 44 | 0 |
+| a blocked site opens after: SYN dropped / reset / request swallowed | 2.2 / 2.4 / 2.8 s | 2.2 / 2.4 / 2.8 s |
+| the three passes over 1500 connections, on a PC | 0.59 ms | 0.17 ms |
+
+Kernels from 5.14 on no longer count a repeated SYN in an entry that is still
+SYN_SENT ([netfilter: conntrack: do not renew entry stuck in tcp SYN_SENT
+state](https://lore.kernel.org/all/20210707161844.20827-3-pablo@netfilter.org/)),
+so `silent-syn` could never fire there. The routers' kernels are older and do
+count it (227 times in that log); the bench, on 6.8, had to count the SYNs with
+a packet socket.
+
+The saved state has a version now. A list judged by the old rules is thrown away
+once, together with the ipset (`loadAdaptiveState`): left alone, the wrong
+entries would have kept being refreshed for up to a day.
+
+**What it still does not see:**
+
+- The freeze after the first 16 KB or so of an answer. The client has nothing
+  more to say then, so nothing looks unanswered. Neither version catches it.
+- "The tunnel helps" is not "the direct path does not work". A healthy address
+  that did go silent for a moment while others were answered, or one whose port
+  80 is dead while its 443 is fine, is confirmed if somebody opens it within
+  that minute. That needs a direct attempt by the router itself.
+- A confirmed address is not rechecked before its time is up.
+- Whether the counters of a direct connection keep moving once the router's
+  hardware NAT has taken it over is not known. If they do not, there are fewer
+  witnesses, and the line above turns up in the log more often than it should.

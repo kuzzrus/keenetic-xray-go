@@ -45,28 +45,22 @@ func TestIsPrivateDst(t *testing.T) {
 func TestCandidateOK(t *testing.T) {
 	now := time.Now()
 	state := NewState()
-	if !candidateOK(state, false, "1.2.3.4", now) {
+	if !candidateOK(state, "1.2.3.4", now) {
 		t.Fatal("a destination with no state at all should be a candidate")
 	}
-	state.OK[0].add("1.2.3.4", now, time.Hour)
-	if candidateOK(state, false, "1.2.3.4", now) {
-		t.Error("a destination already in ok should not be a candidate")
-	}
-	state.OK[0].remove("1.2.3.4")
-
-	state.Test[0].add("1.2.3.4", now, time.Hour)
-	if candidateOK(state, false, "1.2.3.4", now) {
-		t.Error("a destination already in test should not be a candidate")
-	}
-	state.Test[0].remove("1.2.3.4")
-
-	state.Cooldown[0].add("1.2.3.4", now, time.Hour)
-	if candidateOK(state, false, "1.2.3.4", now) {
-		t.Error("a destination in cooldown should not be a candidate")
-	}
-
-	// A separate protocol's state must not interfere.
-	if !candidateOK(state, true, "1.2.3.4", now) {
-		t.Error("tcp cooldown should not block the same address as a udp candidate")
+	// Whichever protocol put it there: the redirect set has one entry per
+	// address, and re-adding it for a probation would cut a confirmed entry's
+	// kernel timeout from hours to a minute.
+	for i, proto := range []string{"tcp", "udp"} {
+		for name, set := range map[string]ttlSet{"ok": state.OK[i], "test": state.Test[i], "cooldown": state.Cooldown[i]} {
+			set.add("1.2.3.4", now, time.Hour)
+			if candidateOK(state, "1.2.3.4", now) {
+				t.Errorf("a destination in the %s %s tier should not be a candidate", proto, name)
+			}
+			if !candidateOK(state, "1.2.3.4", now.Add(2*time.Hour)) {
+				t.Errorf("an expired %s %s entry should not count", proto, name)
+			}
+			set.remove("1.2.3.4")
+		}
 	}
 }

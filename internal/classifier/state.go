@@ -81,10 +81,11 @@ type State struct {
 
 	// What the passes remember between two looks at conntrack: bookkeeping,
 	// not classification. Never saved -- a restart costs a second look.
-	looked time.Time // the latest look
-	direct directWatch
-	tunnel tunnelWatch
-	doubts map[string]doubt // by address, those on probation or lately so
+	looked  time.Time // the latest look
+	resumed time.Time // the latest one that was the first, or the first in a while
+	direct  directWatch
+	tunnel  tunnelWatch
+	doubts  map[string]doubt // by address, those on probation or lately so
 }
 
 // NewState returns an empty, ready-to-use State.

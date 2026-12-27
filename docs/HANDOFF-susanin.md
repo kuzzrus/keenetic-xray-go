@@ -693,16 +693,19 @@ could weigh (`received`, `silent`, `asked` in `internal/classifier/evidence.go`)
 and through the tunnel, and when the connection is back the answers come
 through the tunnel, because that is where everything has been sent meanwhile.
 So silence is held against an address only if somebody else was answered
-between the client's last two packets (`State.witnessed`; an address that has
-just accepted the connection and then says nothing is its own witness), and
-only if the tunnel was not silent for everybody at the time or later: that is
-what it looks like when the provider's way abroad is down and sites at home go
-on working. Otherwise the address is redirected just the same, but an answer
-does not confirm it: the probation runs out after its minute, the direct path
-gets another try, and if that fails and the tunnel helps again within 5
-minutes, it counts (`State.doubted`). The price: in a house where nothing else
-is going on, a blocked site may hang for its two or three seconds once more
-after the first minute. The log says when that happens:
+between the client's last two packets and shortly before the latter
+(`State.witnessed`; an address that has just accepted the connection and then
+says nothing is its own witness), and only if the tunnel was not silent for
+everybody at the time or later: that is what it looks like when the provider's
+way abroad is down and sites at home go on working. "Answered" means data for
+TCP: connections routed through Proxy0 look direct in conntrack, and the
+router's own proxy client accepts them even with everything behind it dead.
+Otherwise the address is redirected just the same, but an answer does not
+confirm it: the probation runs out after its minute, the direct path gets
+another try, and if that fails and the tunnel helps again within 15 minutes of
+its last answer, it counts (`State.doubted`). The price: in a house where
+nothing else is going on, a blocked site may hang for its two or three seconds
+once more when its first connection is gone. The log says when that happens:
 
     adaptive-route: 1.2.3.4 did answer through the tunnel, but after an outage it would have, too: trying it directly once more
 

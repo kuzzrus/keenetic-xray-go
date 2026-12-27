@@ -127,7 +127,7 @@ func ClrFast(cfg *Config, state *State, flows []Flow, now time.Time) []Action {
 			// The latest SYN has to have had its time as well: this look may
 			// have caught it on its way.
 			if f.due(cfg, now).Equal(f.sent) && !f.abandoned(cfg, now) {
-				reason, sure = ReasonSilentSYN, state.witnessed(f)
+				reason, sure = ReasonSilentSYN, state.witnessed(cfg, f)
 			}
 		case resetUnanswered(f.Flow):
 			reason, sure = ReasonClosedNoReply, true
@@ -164,10 +164,7 @@ func ClrSoft(cfg *Config, state *State, flows []Flow, now time.Time) []Action {
 		switch {
 		case tcp && f.OP >= 5 && f.OB >= 1000 && f.RP <= 2 && silent(f.Flow):
 			if f.unanswered(cfg, now) && candidateOK(state, f.Dst, now) {
-				// The address itself will do as the one that was answered a
-				// moment ago: it has just accepted this connection. An outage
-				// that began right between the two is a rare thing.
-				sure := now.Sub(state.alive()) <= cfg.ProofWindow
+				sure := state.accepted(cfg, f, now) || state.witnessed(cfg, f)
 				actions = append(actions, promoteTest(cfg, state, f.Flow, now, ReasonTCPStall, sure)...)
 			}
 		case f.OP >= 8 && f.RP > 0:
@@ -213,7 +210,7 @@ func lateStall(cfg *Config, state *State, c directConn, now time.Time) []Action 
 	if c.due(cfg, now).Before(ends.Add(-cfg.WatchRetryBelow)) || c.abandoned(cfg, now) {
 		return nil
 	}
-	return promoteTest(cfg, state, c.Flow, now, ReasonLateStall, state.witnessed(c))
+	return promoteTest(cfg, state, c.Flow, now, ReasonLateStall, state.witnessed(cfg, c))
 }
 
 // ClrJudge decides what became of the addresses in the redirect set: whether
@@ -254,6 +251,10 @@ func ClrJudge(cfg *Config, state *State, flows []Flow, now time.Time) []Action {
 			actions = append(actions, judgeTest(cfg, state, i, n, now)...)
 		case TierConfirmed:
 			actions = append(actions, judgeOK(cfg, state, i, n, now)...)
+		default:
+			if n.answered {
+				state.stillHelps(n.dst, now)
+			}
 		}
 	}
 	for dst := range state.tunnel.waits {

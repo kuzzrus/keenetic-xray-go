@@ -93,6 +93,7 @@ func (s *State) look(cfg *Config, flows []Flow, now time.Time) {
 		// The first look of all, or the first in a while. It shows replies
 		// that came some time ago, nobody knows when: no sign of life.
 		s.direct.alive, s.tunnel.alive = directAlive, tunnelAlive
+		s.resumed = now
 	}
 }
 
@@ -113,7 +114,7 @@ func (s *State) alive() time.Time {
 // doing. Those to excluded destinations are among them: such an address is never
 // classified, but it does show that the connection to the provider works.
 type directWatch struct {
-	alive time.Time             // the latest look that showed a new reply to any of them
+	alive time.Time             // the latest look that showed new data for any of them
 	flows map[string]directFlow // by flowKey, as of the latest look
 	seen  []directConn          // the same, for the passes to go through
 }
@@ -122,6 +123,7 @@ type directWatch struct {
 // first showed the thing.
 type directFlow struct {
 	op, rp uint64
+	data   int64     // received
 	first  time.Time // the connection
 	sent   time.Time // its latest packet from the client
 	before time.Time // the packet before that
@@ -149,7 +151,11 @@ func (d *directWatch) see(key string, f Flow, fl directFlow, heard, now time.Tim
 	if isNew || replied {
 		fl.got = now
 	}
-	if replied && f.RP > 0 {
+	// Of a TCP connection only data is a sign of life. Some that pass for
+	// direct ones here go to an interface of the router's own, such as Proxy0,
+	// and that accepts them on the spot even with the provider down.
+	data := received(f)
+	if replied && f.RP > 0 && (f.L4Proto == 17 || (data >= minAnswer && data > fl.data)) {
 		d.alive = now
 	}
 	switch {
@@ -158,7 +164,7 @@ func (d *directWatch) see(key string, f Flow, fl directFlow, heard, now time.Tim
 	case replied || fl.asking.IsZero():
 		fl.asking = now
 	}
-	fl.op, fl.rp = f.OP, f.RP
+	fl.op, fl.rp, fl.data = f.OP, f.RP, data
 	d.flows[key] = fl
 	d.seen = append(d.seen, directConn{f, fl})
 }
@@ -282,21 +288,42 @@ type doubt struct {
 	helped time.Time // when it last answered through the tunnel all the same
 }
 
-// secondTry is how long a doubted answer is remembered for the next probation:
-// State.Expire forgets it after that.
-const secondTry = 5 * time.Minute
+// secondTry is how long the last answer of a doubted address is remembered for
+// the next probation: State.Expire forgets it after that. Browsers keep an idle
+// connection for five minutes or so, and the next try directly is only made
+// after that.
+const secondTry = 15 * time.Minute
 
 // witnessed reports whether, between the client's last two packets, somebody
 // else got an answer. If neither of the two did, then not for want of a
 // connection to the provider. Only answers that came before the latest packet
 // left count: one from the same look, or a later one, may be the end of an
-// outage that has swallowed the packet.
+// outage that has swallowed the packet. Nor does one from long before it, which
+// may be older than the outage.
 //
 // An outage need not be complete, though: when only the provider's way abroad
 // is down, sites at home go on answering. What gives that one away is the
 // tunnel, which leads abroad as well and is in trouble at the same time.
-func (s *State) witnessed(c directConn) bool {
-	return !c.before.IsZero() && !c.heard.Before(c.before) && s.tunnel.trouble.Before(c.before)
+func (s *State) witnessed(cfg *Config, c directConn) bool {
+	return !c.before.IsZero() && !c.heard.Before(c.before) &&
+		c.sent.Sub(c.heard) <= cfg.ProofWindow && s.tunnel.trouble.Before(c.before)
+}
+
+// accepted reports whether the address itself has replied to c a moment ago.
+// One that has just accepted the connection and then says nothing is its own
+// witness. An outage that began right between the two is a rare thing.
+func (s *State) accepted(cfg *Config, c directConn, now time.Time) bool {
+	return now.Sub(c.got) <= cfg.ProofWindow && !c.got.Equal(s.resumed)
+}
+
+// stillHelps notes that the tunnel has answered for dst, which is in no tier. If
+// its last probation ended in doubt, connections from then may live on for long,
+// and the direct path gets its other try only when they are gone.
+func (s *State) stillHelps(dst string, now time.Time) {
+	if d, ok := s.doubts[dst]; ok && !d.helped.IsZero() {
+		d.helped = now
+		s.doubts[dst] = d
+	}
 }
 
 // doubted decides whether the answer that dst, on probation, has just given is

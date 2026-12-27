@@ -321,7 +321,13 @@ func TestLook_SignsOfLife(t *testing.T) {
 		before, after Flow // the same connection at two looks
 		alive         bool
 	}{
-		{"a reply", tcpFlow("SYN_SENT", 1, 60, 0, 0), tcpFlow("ESTABLISHED", 2, 112, 1, 60), true},
+		// Proxy0 and its like accept and acknowledge on the router itself.
+		{"a connection accepted", tcpFlow("SYN_SENT", 1, 60, 0, 0), tcpFlow("ESTABLISHED", 2, 112, 1, 60), false},
+		{"a request acknowledged", tcpFlow("ESTABLISHED", 2, 112, 1, 60), tcpFlow("ESTABLISHED", 3, 681, 2, 112), false},
+		{"a request answered", tcpFlow("ESTABLISHED", 3, 681, 2, 112), tcpFlow("ESTABLISHED", 3, 681, 3, 1604), true},
+		{"an answer and then an ACK", tcpFlow("ESTABLISHED", 9, 900, 9, 9000), tcpFlow("ESTABLISHED", 12, 1200, 10, 9052), false},
+		{"a QUIC reply", udpFlow(443, 1, 1200, 0, 0), udpFlow(443, 1, 1200, 1, 60), true},
+		{"a QUIC port used again", udpFlow(443, 9, 9000, 9, 9000), udpFlow(443, 1, 1200, 0, 0), false},
 		{"an old reply", tcpFlow("ESTABLISHED", 9, 900, 9, 9000), tcpFlow("ESTABLISHED", 12, 1200, 9, 9000), false},
 		{"the same port used again", tcpFlow("ESTABLISHED", 9, 900, 9, 9000), tcpFlow("SYN_SENT", 1, 60, 0, 0), false},
 		{"xray accepting a connection", tunnelled(tcpFlow("SYN_SENT", 1, 60, 0, 0)), waitingFlow(), false},
@@ -584,8 +590,11 @@ func TestClrJudge_WhatElseWasGoingOn(t *testing.T) {
 			return []Flow{toward(tcpFlow("ESTABLISHED", uint64(9+i), 900, uint64(9+i), uint64(9000+1500*i)), excluded, 50000)}
 		}, true},
 		{"new connections that work", func(i int) []Flow {
-			return []Flow{toward(tcpFlow("ESTABLISHED", 2, 112, 1, 60), otherDst, uint(50000+i))}
+			return []Flow{toward(tcpFlow("ESTABLISHED", 3, 681, 3, 1604), otherDst, uint(50000+i))}
 		}, true},
+		{"new connections accepted, perhaps by the router itself", func(i int) []Flow {
+			return []Flow{toward(tcpFlow("ESTABLISHED", 3, 681, 2, 112), otherDst, uint(50000+i))}
+		}, false},
 		{"QUIC", func(i int) []Flow {
 			return []Flow{toward(udpFlow(443, uint64(9+i), 9000, uint64(9+i), 9000), otherDst, 50000)}
 		}, true},
@@ -623,7 +632,11 @@ func TestClrJudge_WhatElseWasGoingOn(t *testing.T) {
 					s.tick(old...)
 				}
 
-				s.accuse(reason, c.others)
+				var others func(i int) []Flow
+				if c.others != nil {
+					others = func(i int) []Flow { return c.others(i + 1) }
+				}
+				s.accuse(reason, others)
 				got := s.tick(toward(answeredFlow(3), blockedDst, 41000))
 				if confirmed := len(got) == 1 && got[0].Tier == TierConfirmed; confirmed != c.sure || (!c.sure && len(got) != 0) {
 					t.Errorf("answered through the tunnel: actions = %+v, want it confirmed: %v", got, c.sure)
@@ -648,7 +661,7 @@ func TestClrJudge_AResetNeedsNoWitness(t *testing.T) {
 // connection, so the first probation runs out; the direct path fails once more,
 // the tunnel helps once more, and that settles it.
 func TestClrJudge_TheSecondAnswerInARowCounts(t *testing.T) {
-	for _, pause := range []time.Duration{0, 3 * time.Minute, 10 * time.Minute} {
+	for _, pause := range []time.Duration{0, 10 * time.Minute, 20 * time.Minute} {
 		s := newJudgeSim(t)
 		s.accuse(ReasonSilentSYN, nil)
 		for i := 0; i < 10; i++ {
@@ -660,7 +673,7 @@ func TestClrJudge_TheSecondAnswerInARowCounts(t *testing.T) {
 
 		s.accuse(ReasonSilentSYN, nil)
 		got := s.tick(toward(answeredFlow(3), blockedDst, 41001))
-		want := pause <= 3*time.Minute // later than that it is a new story
+		want := pause <= 10*time.Minute // later than that it is a new story
 		if confirmed := len(got) == 1 && got[0].Tier == TierConfirmed; confirmed != want {
 			t.Errorf("a second time %v after the first: actions = %+v, want it confirmed: %v", pause, got, want)
 		}
@@ -678,6 +691,56 @@ func TestClrJudge_ASilentFirstTryDoesNotCount(t *testing.T) {
 	s.now = s.now.Add(s.cfg.CooldownOKTTL)
 	s.accuse(ReasonSilentSYN, nil)
 	s.wantNothing(s.tick(toward(answeredFlow(3), blockedDst, 41001)), "the first answer it has ever given")
+}
+
+// The page that was opened then goes on using its connection through the tunnel
+// for as long as it likes. The direct path gets its second try only afterwards.
+func TestClrJudge_ADoubtLivesAsLongAsItsConnection(t *testing.T) {
+	s := newJudgeSim(t)
+	s.accuse(ReasonSilentSYN, nil)
+	for i := uint64(0); i < 40; i++ {
+		s.wantNothing(s.tick(toward(answeredFlow(3+i), blockedDst, 41000)), "in doubt, then in no tier")
+		s.now = s.now.Add(time.Minute)
+	}
+	s.wantTier(blockedDst, "")
+	s.accuse(ReasonSilentSYN, nil)
+	if got := s.tick(toward(answeredFlow(3), blockedDst, 41001)); len(got) != 1 || got[0].Tier != TierConfirmed {
+		t.Errorf("actions = %+v, want the address confirmed", got)
+	}
+}
+
+// Others were answered since the client's previous packet, but long before the
+// one that got no answer: the outage may have begun in between.
+func TestState_WitnessesGoStale(t *testing.T) {
+	s := newJudgeSim(t)
+	at := func(ago time.Duration) time.Time { return s.now.Add(-ago) }
+	for _, c := range []struct {
+		before, heard, sent time.Duration
+		want                bool
+	}{
+		{time.Second, time.Second, 0, true},
+		{time.Minute, time.Second, 0, true},
+		{time.Minute, s.cfg.ProofWindow, 0, true},
+		{time.Minute, s.cfg.ProofWindow + classifyIntervalForTest, 0, false},
+		{time.Second, 2 * time.Second, 0, false},
+	} {
+		d := directConn{directFlow: directFlow{before: at(c.before), heard: at(c.heard), sent: at(c.sent)}}
+		if got := s.state.witnessed(s.cfg, d); got != c.want {
+			t.Errorf("packets %v and %v ago, others answered %v ago: witnessed = %v", c.before, c.sent, c.heard, got)
+		}
+	}
+}
+
+// At a start nobody knows how long ago the address accepted the connection.
+func TestClrSoft_AStallFoundAtAStartIsInDoubt(t *testing.T) {
+	s := newJudgeSim(t)
+	s.state = NewState()
+	stalled := func(i int) Flow { return accused[ReasonTCPStall](i) }
+	s.wantNothing(s.tick(stalled(1)), "a single look")
+	if got := s.tick(stalled(2)); len(got) != 2 || got[0].Reason != ReasonTCPStall {
+		t.Fatalf("setup: actions = %+v, want a probation", got)
+	}
+	s.wantNothing(s.tick(toward(answeredFlow(3), blockedDst, 41000)), "it may have been an outage")
 }
 
 func TestClrJudge_ForgetsDoubts(t *testing.T) {

@@ -11,7 +11,7 @@ const ver51 = "          release: 5.01.C.3.0-1\n            title: 5.1.3\n      
 const ver43 = "            title: 4.3.7\n"
 
 // runningConfig with the operator's own hand-made lists plus one of ours,
-// modeled on the real `buba` output.
+// modeled on a real router's output.
 const rcFixture = `interface Proxy0
     description keenetic-xray
     up

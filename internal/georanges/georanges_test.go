@@ -85,27 +85,15 @@ func TestParse_WideEntrySpansMultipleBuckets(t *testing.T) {
 	}
 }
 
-// TestParse_LookupMatchesTheIncidentAddress uses the real RIPE
-// sub-allocation (138.124.255.0/24, "Cloudrix Infrastructure", RU --
-// confirmed via RIPEstat/whois) covering 138.124.255.106, the user's own
-// backup VPN server that kept getting swept into the adaptive-route
-// tunnel and prompted this whole feature. Confirms the lookup mechanism
-// itself is correct against a real, meaningful address, not just
-// synthetic ones.
-//
-// NOTE: this /24 does NOT currently appear in this package's real
-// upstream source (HackingGate/Country-IP-Blocks) -- it derives only
-// from the coarse top-level RIPE delegated-stats file, which still
-// attributes this address's containing legacy block (138.124.0.0/15) to
-// a 1993 Swiss allocation, not the modern per-customer RU
-// sub-assignment RDAP/whois shows today. See the russia-ip-exclusion-plan
-// memory for what that gap means for this feature's real-world coverage
-// of the address that originally motivated it.
-func TestParse_LookupMatchesTheIncidentAddress(t *testing.T) {
-	table := Parse("138.124.255.0/24\n")
-	cidr, ok := table.Lookup("138.124.255.106")
-	if !ok || cidr != "138.124.255.0/24" {
-		t.Fatalf("Lookup(138.124.255.106) = %q, %v, want 138.124.255.0/24, true", cidr, ok)
+// TestParse_LookupInALoneBlock: the case that prompted this whole
+// feature, a server in Russia that kept getting swept into the
+// adaptive-route tunnel, sat in a single /24 with nothing Russian next
+// to it.
+func TestParse_LookupInALoneBlock(t *testing.T) {
+	table := Parse("198.51.100.0/24\n")
+	cidr, ok := table.Lookup("198.51.100.106")
+	if !ok || cidr != "198.51.100.0/24" {
+		t.Fatalf("Lookup(198.51.100.106) = %q, %v, want 198.51.100.0/24, true", cidr, ok)
 	}
 }
 

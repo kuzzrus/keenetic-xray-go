@@ -3,7 +3,7 @@ package georanges
 import "testing"
 
 const overlapTable = `
-138.124.254.0/23
+198.51.100.0/23
 5.255.192.0/18
 77.88.0.0/24
 `
@@ -12,13 +12,13 @@ func TestOverlaps_ContainedBothWays(t *testing.T) {
 	tbl := Parse(overlapTable)
 
 	// The promoted block sits inside a Russian range.
-	if !tbl.Overlaps("138.124.255.0/24") {
+	if !tbl.Overlaps("198.51.101.0/24") {
 		t.Error("a /24 inside a listed /23 must count as overlapping")
 	}
 	// The promoted block swallows a Russian range -- the widening case
 	// that motivated this method, where a KnownRangeLookup match drags
 	// in far more than the service that tripped the promotion.
-	if !tbl.Overlaps("138.124.0.0/16") {
+	if !tbl.Overlaps("198.51.0.0/16") {
 		t.Error("a /16 containing a listed /23 must count as overlapping")
 	}
 	// Exact match.
@@ -31,8 +31,8 @@ func TestOverlaps_DisjointIsClean(t *testing.T) {
 	tbl := Parse(overlapTable)
 
 	for _, cidr := range []string{
-		"138.124.0.0/24",   // same first octet, different bucket neighbour
-		"138.124.252.0/23", // directly adjacent, below
+		"198.51.0.0/24",  // same first octet, different bucket neighbour
+		"198.51.98.0/23", // directly adjacent, below
 		"8.8.8.0/24",
 		"77.88.1.0/24", // adjacent, above
 	} {
@@ -72,7 +72,7 @@ func TestOverlaps_NilAndEmptyAreSafe(t *testing.T) {
 // Lookup's and Parse's own tolerance of malformed input.
 func TestOverlaps_BadInputIsNoVeto(t *testing.T) {
 	tbl := Parse(overlapTable)
-	for _, bad := range []string{"", "not-a-cidr", "138.124.255.106", "2a00::/32"} {
+	for _, bad := range []string{"", "not-a-cidr", "198.51.101.106", "2a00::/32"} {
 		if tbl.Overlaps(bad) {
 			t.Errorf("Overlaps(%q) = true, want false", bad)
 		}
@@ -80,15 +80,15 @@ func TestOverlaps_BadInputIsNoVeto(t *testing.T) {
 }
 
 // TestOverlaps_TheIncidentBlock ties the method back to the case it
-// exists for: a /24 promotion next door to the user's own Russian-hosted
-// server, and the /18 a known-range match would have widened it to, must
-// both be refused.
+// exists for: a /24 promotion next door to a server hosted in Russia,
+// and the /18 a known-range match would have widened it to, must both be
+// refused.
 func TestOverlaps_TheIncidentBlock(t *testing.T) {
 	tbl := Parse(overlapTable)
-	if !tbl.Overlaps("138.124.255.0/24") {
-		t.Error("the /24 holding 138.124.255.106 must be flagged")
+	if !tbl.Overlaps("198.51.101.0/24") {
+		t.Error("the /24 next door must be flagged")
 	}
-	if !tbl.Overlaps("138.124.192.0/18") {
+	if !tbl.Overlaps("198.51.64.0/18") {
 		t.Error("the /18 a known-range widening would reach must be flagged")
 	}
 }
@@ -98,7 +98,7 @@ func TestPackageOverlaps_UsesCurrentTable(t *testing.T) {
 	t.Cleanup(func() { current.Store(prev) })
 
 	SetCurrent(Parse(overlapTable))
-	if !Overlaps("138.124.255.0/24") {
+	if !Overlaps("198.51.101.0/24") {
 		t.Error("package-level Overlaps should consult the current table")
 	}
 	if Overlaps("8.8.8.0/24") {

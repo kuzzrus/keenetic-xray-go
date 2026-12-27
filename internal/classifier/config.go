@@ -146,7 +146,7 @@ type Config struct {
 	// (or, through a KnownRangeLookup match, its /18) was therefore
 	// still redirected, with the address-level veto working exactly as
 	// designed and simply never asked. Mixed legacy space makes that
-	// ordinary rather than exotic: 138.124.0.0/17 alone is split between
+	// ordinary rather than exotic: one such /17 alone is split between
 	// 36 ASNs, 7 of them Russian, across 82 separate /24s.
 	//
 	// nil -> no block-level check, the original behavior every existing

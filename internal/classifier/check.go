@@ -35,7 +35,7 @@ const (
 	// this time, there is something about the clients' connections that ours do
 	// not have. No other check clears it then, and the tunnel has to show
 	// whether it helps. A single SYN is too little to conclude that from, see
-	// ClrFast.
+	// ClrFast, and of an address that is there for its name nobody has complained.
 	clearedFor = 24 * time.Hour
 )
 
@@ -74,7 +74,7 @@ type check struct {
 	reason   string // what it is, or was, accused of
 	flow     Flow   // the connection that did it
 	name     string // the host name to check it under, "" when none is known
-	nameSure bool   // it is the one that flow had asked for
+	nameSure bool   // it is that of the site that flow was made to reach
 	pause
 	cleared time.Time // when a check last took the address out of the redirect set
 }
@@ -115,12 +115,20 @@ func checkable(cfg *Config, f Flow) bool {
 
 // accuse notes what has just put f's destination on probation, for ClrCheck to
 // look into.
-func (s *State) accuse(cfg *Config, f Flow, reason string, now time.Time) {
-	if !checkable(cfg, f) {
+func (s *State) accuse(cfg *Config, f directConn, reason string, now time.Time) {
+	if !checkable(cfg, f.Flow) {
 		delete(s.checks, f.Dst)
 		return
 	}
-	s.checks[f.Dst] = check{reason: reason, flow: f, pause: pause{until: now}, cleared: s.checks[f.Dst].cleared}
+	c := f.accused(cfg, reason)
+	c.until, c.cleared = now, s.checks[f.Dst].cleared
+	s.checks[f.Dst] = c
+}
+
+// accused is what there is to say about c when it speaks against its address.
+func (c directConn) accused(cfg *Config, reason string) check {
+	name := sureName(cfg, c)
+	return check{reason: reason, flow: c.Flow, name: name, nameSure: name != ""}
 }
 
 // awaited reports whether the first check of dst's accusation is still to come.
@@ -155,8 +163,8 @@ func (c directConn) urgency() uint64 {
 func (c check) question(cfg *Config) Action {
 	a := Action{Kind: ActionCheckDirect, IP: c.flow.Dst, Flow: c.flow, Reason: c.reason, Name: c.name, NameSure: c.nameSure}
 	if !a.NameSure && cfg.NameOf != nil {
-		if name, sure := cfg.NameOf(c.flow); name != "" {
-			a.Name, a.NameSure = name, sure
+		if name, from := cfg.NameOf(c.flow); name != "" {
+			a.Name, a.NameSure = name, from == NameAsked
 		}
 	}
 	return a
@@ -201,24 +209,27 @@ func ClrCheck(cfg *Config, state *State, flows []Flow, now time.Time) []Action {
 			continue
 		}
 		if f.far.Equal(now) { // no need to try that ourselves
-			at := siteOf(check{flow: f.Flow}.question(cfg))
+			at := siteOf(f.accused(cfg, "").question(cfg))
 			p := state.idle[at]
 			p.until = later(p.until, now.Add(pauseWorks[0]))
 			state.idle[at] = p
 		}
-		if state.stuck(cfg, f, now) && candidateOK(state, f.Dst, now) && !isExcludedDst(cfg, f.Dst) {
+		if state.stuck(cfg, f, now) && candidateOK(state, f.Dst, now) && !isExcludedDst(cfg, f.Dst) && !excludedSite(cfg, f) {
 			stuck = append(stuck, f)
 		}
 	}
 	sort.Slice(stuck, func(i, j int) bool { return stuck[i].urgency() > stuck[j].urgency() })
 	for _, f := range stuck {
-		a := check{reason: ReasonFrozen, flow: f.Flow}.question(cfg)
+		a := f.accused(cfg, ReasonFrozen).question(cfg)
 		ask(a, state.idle[siteOf(a)])
 	}
-	for i := range state.Test {
-		for dst := range state.Test[i] {
-			if c, accused := state.checks[dst]; accused && state.Test[i].has(dst, now) {
-				ask(c.question(cfg), c.pause)
+	for _, byName := range []bool{false, true} { // those that somebody has complained about go first
+		for i := range state.Test {
+			for dst := range state.Test[i] {
+				c, accused := state.checks[dst]
+				if d := state.doubts[dst]; accused && state.Test[i].has(dst, now) && d.byName == byName && !d.unused {
+					ask(c.question(cfg), c.pause)
+				}
 			}
 		}
 	}
@@ -245,7 +256,7 @@ func ClrChecked(cfg *Config, state *State, r CheckResult, now time.Time) []Actio
 		// Nothing but a silence speaks against it so far, so for anything that a
 		// server may do of its own accord the name has to be the right one.
 		cut := verdict == directpath.Frozen || (r.Asked.NameSure && (verdict == directpath.NoAnswer || verdict == directpath.Reset))
-		if cut && candidateOK(state, dst, now) {
+		if cut && candidateOK(state, dst, now) && !(r.Asked.NameSure && excludedName(cfg, r.Asked.Name)) {
 			return state.cutOff(cfg, r, now)
 		}
 		state.leaveAlone(r, now)
@@ -273,6 +284,14 @@ func ClrChecked(cfg *Config, state *State, r CheckResult, now time.Time) []Actio
 	if hasty && (blocked || verdict == directpath.Works) {
 		state.hasty.learn(blocked, now)
 	}
+	var actions []Action
+	switch {
+	case !c.nameSure:
+	case verdict == directpath.Works:
+		actions = state.fine(c.name)
+	case blocked && (tier == TierConfirmed || c.reason == ReasonKnownName):
+		actions = state.learn(cfg, c.name, now) // the tunnel has already helped
+	}
 
 	switch {
 	case blocked && tier == TierConfirmed:
@@ -283,12 +302,12 @@ func ClrChecked(cfg *Config, state *State, r CheckResult, now time.Time) []Actio
 		d := state.doubts[dst]
 		d.proven = true
 		state.doubts[dst] = d
-	case verdict == directpath.Works && c.disproved() && (c.reason == ReasonFirstSYN || now.Sub(c.cleared) >= clearedFor):
+	case verdict == directpath.Works && c.disproved() && (c.reason == ReasonFirstSYN || c.reason == ReasonKnownName || now.Sub(c.cleared) >= clearedFor):
 		c.cleared = now
 		state.checks[dst] = c
 		state.drop(dst)
 		state.leaveAlone(r, now)
-		return []Action{{Kind: ActionRemoveIP, IP: dst, Reason: ReasonWorksDirectly, Name: c.name}}
+		return append(actions, Action{Kind: ActionRemoveIP, IP: dst, Reason: ReasonWorksDirectly, Name: c.name})
 	case tier == TierProbation:
 		c.pause = c.longer(pauseProbation, now)
 	case verdict == directpath.Works:
@@ -300,14 +319,13 @@ func ClrChecked(cfg *Config, state *State, r CheckResult, now time.Time) []Actio
 
 	switch {
 	case tier == TierConfirmed:
-		return nil
 	case state.doubts[dst].answered() && !state.doubted(dst, now):
-		return state.confirm(cfg, i, dst, now) // ClrJudge has only been waiting for this
+		actions = append(actions, state.confirm(cfg, i, dst, now)...) // ClrJudge has only been waiting for this
 	case blocked:
 		state.Test[i].add(dst, now, cfg.ProvenTTL)
-		return []Action{{Kind: ActionAddIP, IP: dst, TTL: cfg.ProvenTTL, Tier: TierProbation, Reason: ReasonProven, Name: c.name}}
+		actions = append(actions, Action{Kind: ActionAddIP, IP: dst, TTL: cfg.ProvenTTL, Tier: TierProbation, Reason: ReasonProven, Name: c.name})
 	}
-	return nil
+	return actions
 }
 
 // disproved reports whether the direct path working for us means that c's
@@ -340,7 +358,11 @@ func (s *State) leaveAlone(r CheckResult, now time.Time) {
 func (s *State) cutOff(cfg *Config, r CheckResult, now time.Time) []Action {
 	dst := r.Asked.IP
 	s.Test[0].add(dst, now, cfg.ProvenTTL)
-	s.doubts[dst] = doubt{begun: now, proven: true}
+	d := doubt{begun: now, proven: true}
+	if r.Asked.NameSure {
+		d.name = r.Got.Name
+	}
+	s.doubts[dst] = d
 	s.checks[dst] = check{
 		reason: ReasonFrozen, flow: r.Asked.Flow, name: r.Got.Name, nameSure: r.Asked.NameSure,
 		pause: pause{until: now.Add(cfg.ProvenTTL)}, cleared: s.checks[dst].cleared,
@@ -348,7 +370,7 @@ func (s *State) cutOff(cfg *Config, r CheckResult, now time.Time) []Action {
 	actions := []Action{{Kind: ActionAddIP, IP: dst, TTL: cfg.ProvenTTL, Flow: r.Asked.Flow, Tier: TierProbation, Reason: ReasonFrozen, Name: r.Got.Name}}
 	for _, f := range s.direct.seen {
 		if f.Dst == dst && f.L4Proto == 6 {
-			actions = append(actions, Action{Kind: ActionDeleteConntrack, Flow: f.Flow})
+			actions = append(actions, s.tear(f.Flow))
 		}
 	}
 	return actions

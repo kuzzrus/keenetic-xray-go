@@ -81,7 +81,8 @@ var (
 		out, err := exec.CommandContext(ctx, "ipset", args...).Output()
 		return string(out), err
 	}
-	ipsetPresent = func() bool { return exec.Command("ipset", "-v").Run() == nil }
+	ipsetAddQuick = addOverNetlink
+	ipsetPresent  = func() bool { return exec.Command("ipset", "-v").Run() == nil }
 	// opkg.Install runs `opkg update` first (a stale index makes the install
 	// fail as "not found") and turns a failure into a reason an operator can
 	// act on instead of a bare exit status.
@@ -175,6 +176,10 @@ func EnsureIPSet(ctx context.Context, name string) error {
 // entry a no-op instead of an error (this also refreshes that entry's
 // timeout to the new value, ipset's own behavior).
 func AddIP(ctx context.Context, setName, ip string, ttl time.Duration) error {
+	if ipsetAddQuick(setName, ip, ttl) == nil {
+		return nil
+	}
+	// Whatever the reason, the tool gets to try as well, and it can say what is wrong.
 	args := []string{"add", setName, ip, "-exist"}
 	if ttl > 0 {
 		args = append(args, "timeout", strconv.Itoa(int(ttl/time.Second)))

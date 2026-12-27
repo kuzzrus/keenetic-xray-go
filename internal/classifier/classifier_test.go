@@ -282,9 +282,12 @@ func TestClrFast_SilentSYNOnNonWebPortNeverPromotes(t *testing.T) {
 func TestClrFast_SkipsExistingCandidate(t *testing.T) {
 	cfg, state, now := testConfig(), NewState(), time.Now()
 	state.OK[0].add(blockedDst, now, time.Hour) // already confirmed
-	actions := clrFastTwice(t, cfg, state, []Flow{tcpFlow("SYN_SENT", 5, 300, 0, 0)}, now)
-	if len(actions) != 0 {
-		t.Errorf("actions = %+v, want none -- already in ok state", actions)
+	f := tcpFlow("SYN_SENT", 5, 300, 0, 0)
+	actions := clrFastTwice(t, cfg, state, []Flow{f}, now)
+	// Still direct, it can only have set out before the address was confirmed. That
+	// one connection is moved into the tunnel, and that is all.
+	if len(actions) != 1 || actions[0].Kind != ActionDeleteConntrack || actions[0].Flow != f {
+		t.Errorf("actions = %+v, want nothing but the connection torn down -- already in ok state", actions)
 	}
 }
 

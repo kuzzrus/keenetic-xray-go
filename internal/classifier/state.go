@@ -91,6 +91,9 @@ type State struct {
 	checks   map[string]check    // by address, those accused of something: see ClrCheck
 	idle     map[site]pause      // these work, though connections to them may look stuck
 	checking map[string]checkRun // by address, the checks under way
+
+	names    map[string]KnownName // the sites that have proved to be blocked, see ClrNamed
+	namesRev int                  // counts the changes to which ones there are
 }
 
 // NewState returns an empty, ready-to-use State.
@@ -102,6 +105,8 @@ func NewState() *State {
 		checks:   map[string]check{},
 		idle:     map[site]pause{},
 		checking: map[string]checkRun{},
+
+		names: map[string]KnownName{},
 	}
 	for i := 0; i < 2; i++ {
 		s.Test[i] = ttlSet{}
@@ -174,7 +179,11 @@ func (s *State) Expire(now time.Time) []Lapsed {
 	for i := 0; i < 2; i++ {
 		udp := i == 1
 		for _, addr := range s.Test[i].expire(now) {
-			gone = append(gone, Lapsed{Addr: addr, UDP: udp, Tier: TierProbation, InDoubt: s.doubts[addr].answered()})
+			tier := TierProbation
+			if s.doubts[addr].unused {
+				tier = TierNamed
+			}
+			gone = append(gone, Lapsed{Addr: addr, UDP: udp, Tier: tier, InDoubt: s.doubts[addr].answered()})
 		}
 		for _, addr := range s.OK[i].expire(now) {
 			gone = append(gone, Lapsed{Addr: addr, UDP: udp, Tier: TierConfirmed})

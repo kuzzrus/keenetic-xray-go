@@ -27,7 +27,12 @@ type checkSim struct {
 func newCheckSim(t *testing.T) *checkSim {
 	s := &checkSim{judgeSim: newJudgeSim(t), names: map[uint]string{}}
 	s.cfg.MaxChecks, s.cfg.WANAddr = 2, wanAddr
-	s.cfg.NameOf = func(f Flow) (string, bool) { return s.names[f.SPort], s.names[f.SPort] != "" }
+	s.cfg.NameOf = func(f Flow) (string, NameSource) {
+		if s.names[f.SPort] == "" {
+			return "", NameUnknown
+		}
+		return s.names[f.SPort], NameAsked
+	}
 	return s
 }
 
@@ -344,7 +349,7 @@ func TestClrCheck_TheMostUrgentFirst(t *testing.T) {
 			s.idle(3*time.Second, flows(true, 0)...)
 			s.probation(blockedDst)
 			s.cfg.MaxChecks = 1
-			s.state.accuse(s.cfg, leaving(tcpFlow("CLOSE", 4, 1000, 2, 112)), ReasonClosedNoReply, s.now)
+			s.state.accuse(s.cfg, directConn{Flow: leaving(tcpFlow("CLOSE", 4, 1000, 2, 112))}, ReasonClosedNoReply, s.now)
 			for i, want := range []string{"9.9.9.4", "9.9.9.2", "9.9.9.3", "9.9.9.1", "9.9.9.5", blockedDst} {
 				s.tick(flows(true, 1)...)
 				if len(s.asked) != 1 || s.asked[0].IP != want {
@@ -414,8 +419,11 @@ func TestClrChecked_NotFrozen(t *testing.T) {
 	} {
 		s := newCheckSim(t)
 		// A server may refuse any name but its own.
-		sure := verdict != directpath.NoAnswer && verdict != directpath.Reset
-		s.cfg.NameOf = func(Flow) (string, bool) { return "site.example", sure }
+		from := NameAsked
+		if verdict == directpath.NoAnswer || verdict == directpath.Reset {
+			from = NameGuess
+		}
+		s.cfg.NameOf = func(Flow) (string, NameSource) { return "site.example", from }
 		for i, pause := range append(pauses, pauses[2]) {
 			sport := uint(42000 + i)
 			s.tick(toward(frozenDownload(10), blockedDst, sport), elsewhere(i))
@@ -423,7 +431,7 @@ func TestClrChecked_NotFrozen(t *testing.T) {
 			if len(asked) != 1 {
 				t.Fatalf("%s, time %d: asked %+v, want one check", verdict, i+1, asked)
 			}
-			s.wantNothing(s.answer(asked[0], verdict, "site.example", sure), "the connection may just have been idle")
+			s.wantNothing(s.answer(asked[0], verdict, "site.example", from == NameAsked), "the connection may just have been idle")
 			s.now = s.now.Add(pause - 10*time.Second)
 			s.tick(toward(frozenDownload(10), blockedDst, sport+100))
 			if _, asked := s.idle(3*time.Second, toward(frozenDownload(19), blockedDst, sport+100)); len(asked) != 0 {
@@ -735,7 +743,7 @@ func TestClrChecked_WorksDirectly(t *testing.T) {
 func TestClrChecked_TCPKnowsNothingAboutQUIC(t *testing.T) {
 	s := newCheckSim(t)
 	s.probation(blockedDst)
-	s.state.accuse(s.cfg, leaving(udpFlow(443, 20, 20000, 5, 5000)), ReasonLateStall, s.now)
+	s.state.accuse(s.cfg, directConn{Flow: leaving(udpFlow(443, 20, 20000, 5, 5000))}, ReasonLateStall, s.now)
 	s.tick()
 	if len(s.asked) != 1 {
 		t.Fatalf("setup: asked %+v", s.asked)

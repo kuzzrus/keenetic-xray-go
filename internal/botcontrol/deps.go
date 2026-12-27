@@ -63,6 +63,14 @@ func (h *RouterHandler) ensureDeps(ctx context.Context, f featuredeps.Feature) f
 	return featuredeps.Ensure(ctx, f)
 }
 
+// ensureRequiredDeps is ensureDeps for only what f cannot work without.
+func (h *RouterHandler) ensureRequiredDeps(ctx context.Context, f featuredeps.Feature) featuredeps.Result {
+	if h.EnsureDeps != nil {
+		return h.EnsureDeps(ctx, f)
+	}
+	return featuredeps.EnsureRequired(ctx, f)
+}
+
 // depsNotes renders what Ensure did as extra lines for a chat reply -- a "✅"
 // line per package installed, a "⚠️" line per optional one that could not be --
 // each starting with a newline, "" when it did nothing.

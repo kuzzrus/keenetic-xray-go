@@ -60,11 +60,7 @@ func (h *RouterHandler) l7sniOn(ctx context.Context) (string, error) {
 func (h *RouterHandler) l7sniOff(ctx context.Context) (string, error) {
 	var warn string
 	if keenetic.Available() {
-		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		if err := l7capture.ClearRules(cctx); err != nil {
-			warn = fmt.Sprintf("\n⚠️ не удалось убрать NFLOG-правила: %v", err)
-		}
-		cancel()
+		warn = clearNameRules(ctx)
 	}
 	h.Config.L7SNI.Enabled = false
 	if err := h.Config.Save(h.ConfigPath); err != nil {
@@ -74,6 +70,17 @@ func (h *RouterHandler) l7sniOff(ctx context.Context) (string, error) {
 		warn += fmt.Sprintf("\n⚠️ автоматический перезапуск не удался (%v) — перезапустите вручную: ♻️ Рестарт демона", err)
 	}
 	return "L7 SNI выключается, демон перезапускается…" + warn, nil
+}
+
+// clearNameRules takes the capture's rules out of the firewall and returns what
+// the reply should say if that did not work, "" if it did.
+func clearNameRules(ctx context.Context) string {
+	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	if err := l7capture.ClearRules(cctx); err != nil {
+		return fmt.Sprintf("\n⚠️ не удалось убрать NFLOG-правила: %v", err)
+	}
+	return ""
 }
 
 // l7sniQUIC sets the QUIC (UDP/443) mode of the L7 capture -- the bot side of
@@ -159,7 +166,7 @@ func (h *RouterHandler) l7sniShow(ctx context.Context) string {
 		b.WriteString("\n➡️ QUIC-перехват включается кнопками «👁 QUIC наблюдение» (только считает) или «⚡ QUIC действие» (переправляет).")
 	}
 	if !cfg.AdaptiveRoute.Enabled {
-		b.WriteString("\n⚠️ Адаптивная маршрутизация выключена — включи её на экране выше (⬅️ Назад): без неё L7 SNI ничего не переправляет, только считает. Выключать её ради L7 не нужно.")
+		b.WriteString("\n⚠️ Адаптивная маршрутизация выключена — включи её на экране 🎯 Адаптивная маршрутизация: без неё L7 SNI ничего не переправляет, только считает. Выключать её ради L7 не нужно.")
 	}
 	if cfg.L7SNI.Enabled && h.L7SNINames != nil {
 		// What the capture matches names against -- the config's lists and the

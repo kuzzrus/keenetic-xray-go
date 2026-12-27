@@ -324,6 +324,146 @@ func TestRouterHandler_AdaptiveRouteOn_MissingToolStopsTheSwitch(t *testing.T) {
 	}
 }
 
+// The one button brings the site names along, and says what it did.
+func TestRouterHandler_AdaptiveSwitchOn_BringsTheNames(t *testing.T) {
+	r := newDepsRig(t)
+	r.h.InitScript = "/bin/true"
+	r.h.Config.AdaptiveRoute.OKTTLHours, r.h.Config.L7SNI.QUIC = 12, config.L7SNIQUICObserve
+	rules := 0
+	r.h.ReconcileL7SNI = func(context.Context) error { rules++; return nil }
+
+	out, err := r.h.switchAdaptiveOn(context.Background(), "\n✅ поставил ipset — список адресов")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rules != 1 {
+		t.Errorf("the capture's rules were tried %d times, want once", rules)
+	}
+	if len(r.features) != 1 || r.features[0] != featuredeps.L7SNI {
+		t.Errorf("asked for the needs of %v, want L7 SNI", r.features)
+	}
+	saved, err := config.Load(r.h.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !saved.AdaptiveRoute.Enabled || !saved.L7SNI.Enabled {
+		t.Errorf("saved: adaptive routing %v, names %v, want both on", saved.AdaptiveRoute.Enabled, saved.L7SNI.Enabled)
+	}
+	if saved.AdaptiveRoute.OKTTLHours != 12 || saved.L7SNI.QUIC != config.L7SNIQUICObserve {
+		t.Errorf("the switch changed settings it should leave alone: %+v %+v", saved.AdaptiveRoute, saved.L7SNI)
+	}
+	if !strings.Contains(out, "включена") || !strings.Contains(out, "перезапускается") || !strings.Contains(out, "поставил ipset") || strings.Contains(out, "⚠️") {
+		t.Errorf("reply:\n%s", out)
+	}
+}
+
+// A firmware without the NFLOG modules still gets adaptive routing.
+func TestRouterHandler_AdaptiveSwitchOn_WorksWithoutTheNames(t *testing.T) {
+	r := newDepsRig(t)
+	r.result = missingRequired("модули ядра NFLOG")
+
+	out, err := r.h.switchAdaptiveOn(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, _ := config.Load(r.h.ConfigPath)
+	if !saved.AdaptiveRoute.Enabled || saved.L7SNI.Enabled {
+		t.Errorf("saved: adaptive routing %v, names %v, want on and off", saved.AdaptiveRoute.Enabled, saved.L7SNI.Enabled)
+	}
+	if !strings.Contains(out, "по имени роутер не сможет") || !strings.Contains(out, "модули ядра NFLOG") {
+		t.Errorf("the reply does not say what is missing:\n%s", out)
+	}
+}
+
+// The check of the kernel modules passes a firmware that has none of them: it
+// takes what is not there as a file for built in. The rules tell.
+func TestRouterHandler_AdaptiveSwitchOn_FirmwareRefusesTheRules(t *testing.T) {
+	r := newDepsRig(t)
+	r.h.InitScript = "/bin/true"
+	r.h.ReconcileL7SNI = func(context.Context) error {
+		// the real one places rules only for names that the saved config has on
+		if saved, _ := config.Load(r.h.ConfigPath); !saved.L7SNI.Enabled {
+			t.Error("the rules were tried before the config was saved")
+		}
+		return errors.New("iptables: No chain/target/match by that name.")
+	}
+
+	out, err := r.h.switchAdaptiveOn(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, _ := config.Load(r.h.ConfigPath)
+	if !saved.AdaptiveRoute.Enabled || saved.L7SNI.Enabled || r.h.Config.L7SNI.Enabled {
+		t.Errorf("adaptive routing %v, names %v (in memory %v), want on, off and off",
+			saved.AdaptiveRoute.Enabled, saved.L7SNI.Enabled, r.h.Config.L7SNI.Enabled)
+	}
+	if !strings.Contains(out, "по имени роутер не сможет") || !strings.Contains(out, "No chain/target/match") {
+		t.Errorf("the reply does not say what is missing:\n%s", out)
+	}
+	if strings.Contains(out, "перезапускается") {
+		t.Errorf("a restart for nothing:\n%s", out)
+	}
+}
+
+// Names that are on already need nothing: no packages, no restart of the daemon.
+func TestRouterHandler_AdaptiveSwitchOn_LeavesRunningNamesAlone(t *testing.T) {
+	r := newDepsRig(t)
+	r.h.InitScript = "/bin/true"
+	r.h.Config.L7SNI.Enabled = true
+	r.h.ReconcileL7SNI = func(context.Context) error { t.Error("the rules were touched"); return nil }
+	out, err := r.h.switchAdaptiveOn(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.features) != 0 || strings.Contains(out, "перезапускается") {
+		t.Errorf("asked for %v, reply %q", r.features, out)
+	}
+	if saved, _ := config.Load(r.h.ConfigPath); !saved.AdaptiveRoute.Enabled || !saved.L7SNI.Enabled {
+		t.Error("both should be on")
+	}
+}
+
+// A switch that could not be saved has not been switched, in either direction.
+func TestRouterHandler_AdaptiveSwitch_NotSavedIsNotSwitched(t *testing.T) {
+	r := newDepsRig(t)
+	file := filepath.Join(t.TempDir(), "a file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.h.ConfigPath = filepath.Join(file, "c.json")
+
+	if _, err := r.h.switchAdaptiveOn(context.Background(), ""); err == nil {
+		t.Fatal("want the save error")
+	}
+	if r.h.Config.AdaptiveRoute.Enabled || r.h.Config.L7SNI.Enabled {
+		t.Error("left on in memory after a failed save")
+	}
+
+	r.h.Config.AdaptiveRoute.Enabled, r.h.Config.L7SNI.Enabled = true, true
+	if _, err := r.h.adaptiveRouteOff(context.Background()); err == nil {
+		t.Fatal("want the save error")
+	}
+	if !r.h.Config.AdaptiveRoute.Enabled || !r.h.Config.L7SNI.Enabled {
+		t.Error("left off in memory after a failed save")
+	}
+}
+
+func TestRouterHandler_AdaptiveRouteOff_TakesTheNamesAlong(t *testing.T) {
+	r := newDepsRig(t)
+	r.h.Config.AdaptiveRoute.Enabled, r.h.Config.L7SNI.Enabled = true, true
+	r.h.Config.L7SNI.QUIC = config.L7SNIQUICAct
+	if _, err := r.h.Handle(context.Background(), Command{Action: ActionAdaptiveRouteOff}); err != nil {
+		t.Fatal(err)
+	}
+	saved, _ := config.Load(r.h.ConfigPath)
+	if saved.AdaptiveRoute.Enabled || saved.L7SNI.Enabled {
+		t.Errorf("saved: adaptive routing %v, names %v, want both off", saved.AdaptiveRoute.Enabled, saved.L7SNI.Enabled)
+	}
+	if saved.L7SNI.QUIC != config.L7SNIQUICAct {
+		t.Errorf("the QUIC mode is gone: %q", saved.L7SNI.QUIC)
+	}
+}
+
 // --- the bot waits for a router that is installing something ------------------
 
 // answerAfter plays a slow router: it takes the next queued command, works for
@@ -382,8 +522,8 @@ func TestTelegramBot_L7SNIScreenDoesNotWaitLongForAButtonThatInstallsNothing(t *
 	fake.waitForEditContaining(t, 3*time.Second, "не ответил")
 }
 
-// The router card path (adaptive routing's button is a plain "act:" one).
-func TestTelegramBot_CardButtonThatInstallsWaitsForTheRouter(t *testing.T) {
+// The adaptive switch, on a screen of its own.
+func TestTelegramBot_AdaptiveSwitchWaitsForAnInstallingRouter(t *testing.T) {
 	fake, store, msgID := slowRouterBot(t)
 	answerAfter(t, store, "home", 400*time.Millisecond, Result{Output: "Адаптивная маршрутизация включена\n✅ поставил ipset — для ipset"})
 
@@ -394,10 +534,30 @@ func TestTelegramBot_CardButtonThatInstallsWaitsForTheRouter(t *testing.T) {
 	}
 }
 
-func TestTelegramBot_CardButtonThatInstallsNothingDoesNotWaitLong(t *testing.T) {
+func TestTelegramBot_AdaptiveSwitchOffDoesNotWaitLong(t *testing.T) {
 	fake, store, msgID := slowRouterBot(t)
 	answerAfter(t, store, "home", 400*time.Millisecond, Result{Output: "выключено"})
 
 	fake.pushCallback(1, msgID, "act:adrt_off:home")
+	fake.waitForEditContaining(t, 3*time.Second, "не ответил")
+}
+
+// The router card path: the watchdog's button may install cron, "status" nothing.
+func TestTelegramBot_CardButtonThatInstallsWaitsForTheRouter(t *testing.T) {
+	fake, store, msgID := slowRouterBot(t)
+	answerAfter(t, store, "home", 400*time.Millisecond, Result{Output: "вотчдог включён"})
+
+	fake.pushCallback(1, msgID, "act:wd_enable:home")
+	text := fake.waitForEditContaining(t, 3*time.Second, "вотчдог включён")
+	if strings.Contains(text, "не ответил") {
+		t.Errorf("the bot gave up before the router finished:\n%s", text)
+	}
+}
+
+func TestTelegramBot_CardButtonThatInstallsNothingDoesNotWaitLong(t *testing.T) {
+	fake, store, msgID := slowRouterBot(t)
+	answerAfter(t, store, "home", 400*time.Millisecond, Result{Output: "статус"})
+
+	fake.pushCallback(1, msgID, "act:status:home")
 	fake.waitForEditContaining(t, 3*time.Second, "не ответил")
 }

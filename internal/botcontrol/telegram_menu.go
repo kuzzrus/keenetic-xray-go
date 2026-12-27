@@ -56,6 +56,7 @@ func routerCardKB(id string) inlineKeyboard {
 		{{Text: "🔗 Источники", CallbackData: "srcm:" + id}, {Text: "🐕 Вотчдог", CallbackData: "wdm:" + id}, {Text: "🔌 RCI", CallbackData: "rcim:" + id}},
 		{{Text: "⚙️ Порты и транспорт", CallbackData: "ptm:" + id}, {Text: "🧩 Ядро xray", CallbackData: "corem:" + id}},
 		{{Text: "📍 Маршруты", CallbackData: "rtm:" + id}, {Text: "🧩 Дополнения", CallbackData: "adnm:" + id}},
+		{{Text: "🎯 Адаптивная маршрутизация", CallbackData: "adrt:" + id}},
 		{{Text: "🔄 Обновить подписку", CallbackData: "act:sub_refresh:" + id}, {Text: "♻️ Рестарт демона", CallbackData: "act:restart:" + id}},
 		{{Text: "🔁 Обновить агент", CallbackData: "upd:" + id}, {Text: "✏️ Переименовать", CallbackData: "rename:" + id}},
 		{{Text: "📦 Установка агента", CallbackData: "install:" + id}, {Text: "🗑 Удалить роутер", CallbackData: "del:" + id}},
@@ -171,7 +172,6 @@ func portsTransportScreenKB(id string) inlineKeyboard {
 		{{Text: "1280", CallbackData: "ptmss:" + id + ":1280"}, {Text: "MSS: Выкл", CallbackData: "ptmss:" + id + ":off"}},
 		{{Text: "🔌 WG-транспорт", CallbackData: "wgt:" + id}, {Text: "🧭 DNS", CallbackData: "dnsm:" + id}},
 		{{Text: "🕳 TUN-транспорт (эксперим.)", CallbackData: "tunt:" + id}},
-		{{Text: "🎯 Адаптивная маршрутизация", CallbackData: "adrt:" + id}},
 		{{Text: "📊 Показать", CallbackData: "act:proxy0_show:" + id}, {Text: "⬅️ Назад", CallbackData: "router:" + id}},
 	}}
 }
@@ -222,76 +222,6 @@ func tunTransportScreenKB(id string) inlineKeyboard {
 	return inlineKeyboard{InlineKeyboard: [][]inlineButton{
 		{{Text: "✅ Включить", CallbackData: "act:tun_on:" + id}, {Text: "⛔ Выключить", CallbackData: "act:tun_off:" + id}},
 		{{Text: "📊 Показать", CallbackData: "act:tun_show:" + id}, {Text: "⬅️ Назад", CallbackData: "ptm:" + id}},
-	}}
-}
-
-func adaptiveRouteScreenText(id string) string {
-	return "🎯 Адаптивная маршрутизация " + id + "\n\n" +
-		"Свой классификатор следит за conntrack и сам ловит адреса, которые выглядят " +
-		"заблокированными (соединение не открывается, сброшено в ответ на запрос или замерло) — " +
-		"без списка доменов. Такой адрес сначала пускается в туннель на пробу: пришли через него " +
-		"данные — остаётся там на часы, не пришли — возвращается на прямой путь. " +
-		"Заодно роутер сам пробует открыть его напрямую (и адреса соединений, замерших в самом " +
-		"начале): открылся — туннель не нужен. " +
-		"Пойманный адрес идёт через REDIRECT в локальный xray и едет тем же каналом " +
-		"(vless/naive), что уже активен по failover. QUIC (UDP/443) к такому адресу не " +
-		"пересылается: роутер сразу отвечает отказом (ICMP), и браузер или приложение " +
-		"уходит на TCP — тот самый, что заворачивается.\n\n" +
-		"⚠️ Тестовая фича, не до конца обкатана на разных сценариях — возможны шероховатости. " +
-		"Нельзя включать одновременно с аддоном susanin (🧩 Дополнения) — та же идея, " +
-		"конфликтующий дата-плейн; включение это теперь проверяет само.\n\n" +
-		"Памятка для SSH:\n" +
-		"`transport adaptive show|on|off|flush` — статус/вкл/выкл/очистить список адресов\n" +
-		"`transport adaptive list` — что сейчас перенаправлено и почему (то же, что 📋 ниже)\n" +
-		"`explain <имя|ip>` — идёт ли сайт в туннель и почему (в боте: /why " + id + " <имя|ip>)\n" +
-		"`transport adaptive excluded|exclude <ip|сеть>|include <ip|сеть>` — список исключений\n" +
-		"`transport adaptive check on|off` — проверка напрямую: вкл/выкл\n" +
-		"`keenetic-xray logs 200 | grep adaptive-route` — лог классификатора\n" +
-		"`tail -f /opt/var/log/keenetic-xray/daemon.log` — живой лог на лету, что куда редиректится прямо сейчас\n" +
-		"`/opt/etc/init.d/S99keenetic-xray restart` — полный рестарт демона\n\n" +
-		"⚠️ Если в туннель уходит то, что и так работает напрямую — это ложный улов классификатора: " +
-		"подтверждённый адрес держится до своего TTL, рестарт демона и выкл/вкл его не отпускают. " +
-		"Кнопка 🧹 Очистить список чистит и адреса, и память классификатора, и сама перезапускает " +
-		"демон — соединение коротко мигнёт, это ожидаемо.\n\n" +
-		"📋 Что перенаправлено — что в туннеле сейчас и почему: пробы (адрес на минуту пущен в туннель, смотрим, " +
-		"поможет ли), подтверждённые и забранные подсети, с устройством из LAN, которое их вызвало. Сверху счётчики " +
-		"за час и сутки: сколько проб подтвердилось, сколько истекло без вердикта, сколько не помогло.\n" +
-		"🚫 Исключения — адреса и сети, которые не должны уходить в туннель никогда. Исключить можно из карточки " +
-		"адреса: он сразу пропадёт из перенаправления, а классификатор и l7sni его больше не вернут. " +
-		"↩️ возвращает запись.\n\n" +
-		"TTL подтверждённых адресов (сколько держать адрес перенаправленным без переповторной проверки) — кнопки ниже.\n\n" +
-		"Порог укрупнения блока — если несколько подтверждённых адресов оказались в одной /24, " +
-		"классификатор забирает в туннель всю сеть целиком, а не только их (нужно для CDN с " +
-		"быстрой ротацией адресов вроде Instagram). Обратная сторона: у крупного " +
-		"мультисервисного провайдера (Яндекс, Ozon, ...) так может задеть и никогда не " +
-		"блокировавшиеся соседние сервисы. Откл — только точные адреса, без укрупнения вообще; " +
-		"чем выше порог, тем менее охотно срабатывает укрупнение — кнопки ниже.\n\n" +
-		"Потолок расширения блока — отдельная ручка: если классификатор узнал реальный диапазон " +
-		"провайдера (не просто /24-догадку) и укрупнение выше сработало, он может забрать в " +
-		"туннель диапазон целиком, вплоть до этого потолка. /24 — практически не расширяет за " +
-		"пределы обычной /24-догадки; /16 — разрешает забрать весь крупный провайдерский блок. " +
-		"Не отключает укрупнение (для этого — порог выше), только ограничивает, насколько широко " +
-		"оно может зайти — кнопки ниже.\n\n" +
-		"🔍 L7 SNI и QUIC — отдельная надстройка: читает имена TLS/HTTP (и QUIC) прямо с провода " +
-		"и досылает в тот же список адресов совпадения с твоими routes, даже если DNS-запрос сам " +
-		"роутер не видел. Включение, режимы QUIC и счётчики — на своём экране, кнопка ниже.\n\n" +
-		"Состояние — 📊 Показать."
-}
-
-func adaptiveRouteScreenKB(id string) inlineKeyboard {
-	return inlineKeyboard{InlineKeyboard: [][]inlineButton{
-		{{Text: "✅ Включить", CallbackData: "act:adrt_on:" + id}, {Text: "⛔ Выключить", CallbackData: "act:adrt_off:" + id}},
-		{{Text: "TTL: 6ч", CallbackData: "adttl:" + id + ":6"}, {Text: "12ч", CallbackData: "adttl:" + id + ":12"},
-			{Text: "18ч", CallbackData: "adttl:" + id + ":18"}, {Text: "24ч", CallbackData: "adttl:" + id + ":24"}},
-		{{Text: "Блок: Откл", CallbackData: "adblk:" + id + ":-1"}, {Text: "4", CallbackData: "adblk:" + id + ":4"},
-			{Text: "8", CallbackData: "adblk:" + id + ":8"}, {Text: "16", CallbackData: "adblk:" + id + ":16"}},
-		{{Text: "Потолок: /24", CallbackData: "adwid:" + id + ":24"}, {Text: "/20", CallbackData: "adwid:" + id + ":20"},
-			{Text: "/18 (по умолч.)", CallbackData: "adwid:" + id + ":18"}, {Text: "/16", CallbackData: "adwid:" + id + ":16"}},
-		{{Text: "Проверка напрямую: вкл", CallbackData: "adchk:" + id + ":on"}, {Text: "Откл", CallbackData: "adchk:" + id + ":off"}},
-		{{Text: "🔍 L7 SNI и QUIC", CallbackData: "adxQ:" + id}},
-		{{Text: "📋 Что перенаправлено", CallbackData: "adxO:" + id}, {Text: "🚫 Исключения", CallbackData: "adxX:" + id}},
-		{{Text: "🧹 Очистить список", CallbackData: "act:adrt_flush:" + id}},
-		{{Text: "📊 Показать", CallbackData: "act:adrt_show:" + id}, {Text: "⬅️ Назад", CallbackData: "ptm:" + id}},
 	}}
 }
 
@@ -428,14 +358,6 @@ func callbackAction(name string) string {
 		return ActionTunTransportOn
 	case "tun_off":
 		return ActionTunTransportOff
-	case "adrt_show":
-		return ActionAdaptiveRouteShow
-	case "adrt_on":
-		return ActionAdaptiveRouteOn
-	case "adrt_off":
-		return ActionAdaptiveRouteOff
-	case "adrt_flush":
-		return ActionAdaptiveRouteFlush
 	case "l7sni_on":
 		return ActionL7SNIOn
 	case "l7sni_off":
@@ -592,16 +514,11 @@ func (b *TelegramBot) handleCallback(ctx context.Context, cb tgCallbackQuery) {
 			return
 		}
 		b.editCB(ctx, cb, tunTransportScreenText(id), tunTransportScreenKB(id))
-	case strings.HasPrefix(data, "adrt:"):
-		id := strings.TrimPrefix(data, "adrt:")
-		if !b.Store.HasRouter(id) {
-			b.editCB(ctx, cb, "нет такого роутера: "+id, b.routersListKB())
-			return
-		}
-		b.editCB(ctx, cb, adaptiveRouteScreenText(id), adaptiveRouteScreenKB(id))
+	case b.handleAdaptiveSwitch(ctx, cb, data):
+		// the 🎯 Адаптивная маршрутизация screen: adrt, act:adrt_*, adttl/adblk/adwid/adchk
 	case strings.HasPrefix(data, "adx") && b.handleAdaptiveCallback(ctx, cb, data):
-		// the 🎯 lists: что перенаправлено / исключения (adxO/adxL/adxI/adxE/adxX/adxP/adxR)
-		// and the 🔍 L7 SNI и QUIC screen (adxQ/adxS)
+		// its lists: что в туннеле / исключения (adxO/adxL/adxI/adxE/adxX/adxP/adxR),
+		// ⚙️ Дополнительно (adxA) and the 🔍 L7 SNI и QUIC screen (adxQ/adxS)
 	case strings.HasPrefix(data, "diagf:"):
 		go b.sendDiagFile(ctx, cb.Message.Chat.ID, strings.TrimPrefix(data, "diagf:"))
 	case strings.HasPrefix(data, "ptwiz:"):
@@ -624,37 +541,6 @@ func (b *TelegramBot) handleCallback(ctx context.Context, cb tgCallbackQuery) {
 			return
 		}
 		b.enqueueCardArgs(ctx, cb, id, ActionSetMSS, []string{val})
-	case strings.HasPrefix(data, "adttl:"):
-		rest := strings.TrimPrefix(data, "adttl:")
-		id, hours, ok := strings.Cut(rest, ":")
-		if !ok {
-			b.editCB(ctx, cb, "плохая кнопка", mainMenuKB())
-			return
-		}
-		b.enqueueCardArgs(ctx, cb, id, ActionAdaptiveRouteSetTTL, []string{hours})
-	case strings.HasPrefix(data, "adblk:"):
-		rest := strings.TrimPrefix(data, "adblk:")
-		id, n, ok := strings.Cut(rest, ":")
-		if !ok {
-			b.editCB(ctx, cb, "плохая кнопка", mainMenuKB())
-			return
-		}
-		b.enqueueCardArgs(ctx, cb, id, ActionAdaptiveRouteSetBlockThreshold, []string{n})
-	case strings.HasPrefix(data, "adwid:"):
-		rest := strings.TrimPrefix(data, "adwid:")
-		id, n, ok := strings.Cut(rest, ":")
-		if !ok {
-			b.editCB(ctx, cb, "плохая кнопка", mainMenuKB())
-			return
-		}
-		b.enqueueCardArgs(ctx, cb, id, ActionAdaptiveRouteSetKnownRangeWidth, []string{n})
-	case strings.HasPrefix(data, "adchk:"):
-		id, on, ok := strings.Cut(strings.TrimPrefix(data, "adchk:"), ":")
-		if !ok {
-			b.editCB(ctx, cb, "плохая кнопка", mainMenuKB())
-			return
-		}
-		b.enqueueCardArgs(ctx, cb, id, ActionAdaptiveRouteSetCheck, []string{on})
 	case strings.HasPrefix(data, "corem:"):
 		id := strings.TrimPrefix(data, "corem:")
 		if !b.Store.HasRouter(id) {

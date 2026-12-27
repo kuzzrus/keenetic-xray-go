@@ -10,10 +10,6 @@ import (
 )
 
 func TestDiagProc_ReadsThisProcess(t *testing.T) {
-	total, avail, err := memInfo()
-	if err != nil || total <= 0 || avail <= 0 || avail > total {
-		t.Fatalf("memInfo = %d, %d, %v", total, avail, err)
-	}
 	u, err := procUsageOf(os.Getpid())
 	if err != nil {
 		t.Fatal(err)

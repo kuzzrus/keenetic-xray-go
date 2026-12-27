@@ -1741,8 +1741,8 @@ func (h *RouterHandler) ensureCore(ctx context.Context) (string, error) {
 
 // ensureCore0 is xraycore.Ensure (unless a test has swapped ensureCoreFn) for
 // this router: a downloaded core has to accept the config the daemon writes
-// before it replaces the installed one. One that does not, or that the flash has
-// no room for, is explained in Russian.
+// before it replaces the installed one. One that does not, or that this router is
+// too small for, is explained in Russian.
 func (h *RouterHandler) ensureCore0(ctx context.Context, opts xraycore.Options) (string, error) {
 	opts.Accepts = failover.CoreAccepts(ctx, h.Config, h.XrayBinary)
 	ensure := xraycore.Ensure
@@ -1754,8 +1754,8 @@ func (h *RouterHandler) ensureCore0(ctx context.Context, opts xraycore.Options) 
 	if errors.As(err, &refused) {
 		return "", coreRefusedMessage(refused)
 	}
-	if big := CoreTooBig(err); big != nil {
-		return "", big
+	if trouble := CoreTrouble(err); trouble != nil {
+		return "", trouble
 	}
 	return src, err
 }

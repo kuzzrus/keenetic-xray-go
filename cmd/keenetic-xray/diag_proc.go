@@ -6,34 +6,14 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"github.com/kuzzrus/keenetic-xray-go/internal/meminfo"
 )
 
 // These read /proc for diag's memory section: what the router has, and
 // what the daemon and every xray instance take -- the numbers asked for
 // by hand on 2026-09-28 (RSS, open files against the limit). Off Linux
 // there is no /proc, and they report that instead of guessing.
-
-// memInfo returns MemTotal and MemAvailable from /proc/meminfo, in kB.
-func memInfo() (totalKB, availKB int, err error) {
-	b, err := os.ReadFile("/proc/meminfo")
-	if err != nil {
-		return 0, 0, err
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 2 {
-			continue
-		}
-		n, _ := strconv.Atoi(f[1])
-		switch f[0] {
-		case "MemTotal:":
-			totalKB = n
-		case "MemAvailable:":
-			availKB = n
-		}
-	}
-	return totalKB, availKB, nil
-}
 
 // procUsage is diag's one line for a process.
 type procUsage struct {
@@ -97,12 +77,12 @@ func pidsNamed(name string) []int {
 
 // writeDiagMemory is diag's memory section.
 func writeDiagMemory(w io.Writer) {
-	total, avail, err := memInfo()
+	total, avail, err := meminfo.Read()
 	if err != nil {
 		fmt.Fprintf(w, "нет /proc (%v) — не на роутере\n", err)
 		return
 	}
-	fmt.Fprintf(w, "память: всего %d MB, доступно %d MB\n", total/1024, avail/1024)
+	fmt.Fprintf(w, "память: всего %d MB, доступно %d MB\n", total>>20, avail>>20)
 	line := func(label string, pid int) {
 		u, err := procUsageOf(pid)
 		if err != nil {

@@ -5,6 +5,12 @@
 // (~30 MB) is a problem on a small internal-flash /opt. So the default is
 // now a size-optimised (UPX-packed) build published from this project's
 // own releases, with `opkg install xray-core` kept as the fallback.
+//
+// A router with 128 MB of RAM (meminfo.Small) gets the same build unpacked, and
+// never opkg's. All of a packed program is in RAM for as long as it runs, 22 MB for
+// the lite core, and none of that can be given back. Of an unpacked one there is
+// what has run lately, and the kernel may drop it; its own are 2 MB when idle. The
+// flash compresses the file, so it takes only a third more there than a packed one.
 package xraycore
 
 import (
@@ -22,6 +28,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/diskspace"
+	"github.com/kuzzrus/keenetic-xray-go/internal/meminfo"
 	"github.com/kuzzrus/keenetic-xray-go/internal/netfetch"
 	"github.com/kuzzrus/keenetic-xray-go/internal/updatecheck"
 )
@@ -240,6 +248,7 @@ type Options struct {
 	version func(bin string) (string, error) // "<bin> version" first line; nil -> Version
 	free    func(path string) (int64, error) // free bytes on the filesystem of path; nil -> diskspace.FreeBytes
 	inUse   func(path string) bool           // whether a process runs the executable at path; nil -> executableInUse
+	lowRAM  func() bool                      // whether the core has to go in unpacked; nil -> meminfo.Small
 }
 
 // Ensure guarantees a runnable xray binary at opts.Dest and reports where
@@ -270,6 +279,10 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 		opts.Smaller = nil
 	}
 	opts.Flavor = effectiveFlavor(opts, dest, running)
+	lowRAM := meminfo.Small()
+	if opts.lowRAM != nil {
+		lowRAM = opts.lowRAM()
+	}
 
 	if !opts.Force && running {
 		// A runnable core is enough on the opkg path (opkg owns its
@@ -286,20 +299,19 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 		// installed core of another flavor is replaced. "" accepts any, but for
 		// the first superlite.
 		if opts.Prefer == "entware" || (!coreVersionKnownWrong(opts, dest, want) && !coreFlavorKnownWrong(opts, dest)) {
+			if lowRAM && opts.Prefer != "entware" && isPacked(dest) { // the right core in the wrong form
+				err := installVendored(ctx, opts, dest, smoke, true)
+				if err == nil {
+					return "vendored", nil
+				}
+				fmt.Fprintf(os.Stderr, "keenetic-xray: xray-core stays packed (%v)\n", err)
+			}
 			return "existing", nil
 		}
 	}
 
 	if opts.Prefer != "entware" {
-		err := installVendored(ctx, opts, dest, smoke)
-		var tight *FlashTightError
-		for len(opts.Smaller) > 0 && errors.As(err, &tight) && tight.TooBig {
-			opts.Flavor, opts.Smaller = opts.Smaller[0], opts.Smaller[1:]
-			if opts.Instead != nil {
-				opts.Instead(opts.Flavor, tight)
-			}
-			err = installVendored(ctx, opts, dest, smoke)
-		}
+		err := fetchCore(ctx, &opts, dest, smoke, lowRAM)
 		if err == nil {
 			return "vendored", nil
 		}
@@ -307,8 +319,10 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 		// and quietly getting that is the opposite of what they are for. And a
 		// core that runs is never traded for opkg's on a failed upgrade: a flavor
 		// or tag switch that cannot be fetched leaves it alone. A router that is
-		// short of flash has no room for opkg's core either.
-		if opts.Prefer == "vendored" || IsSmall(opts.Flavor) || running || errors.As(err, &tight) {
+		// short of flash has no room for opkg's core either, and one that is short
+		// of RAM starts it by luck: it asks for 33 MB in one piece.
+		var tight *FlashTightError
+		if opts.Prefer == "vendored" || IsSmall(opts.Flavor) || running || lowRAM || errors.As(err, &tight) {
 			return "", err
 		}
 		fmt.Fprintf(os.Stderr, "keenetic-xray: vendored xray-core unavailable (%v); trying opkg\n", err)
@@ -321,6 +335,32 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 		return "", fmt.Errorf("xray-core installed via opkg but %s still does not run: %w", dest, err)
 	}
 	return "entware", nil
+}
+
+// fetchCore puts a published core in place: opts.Flavor, or the biggest of
+// opts.Smaller that there is room for. One that goes in unpacked gives way to a
+// packed one where not even the smallest fits, or where the release has none.
+func fetchCore(ctx context.Context, opts *Options, dest string, smoke func(string) error, unpacked bool) error {
+	for {
+		err := installVendored(ctx, *opts, dest, smoke, unpacked)
+		var tight *FlashTightError
+		errors.As(err, &tight)
+		switch {
+		case unpacked && (errors.Is(err, errNotPublished) || tight != nil && tight.RAMFull):
+			unpacked = false
+		case tight == nil || !tight.TooBig:
+			return err // done, or nothing that a smaller one would change
+		case len(opts.Smaller) > 0:
+			opts.Flavor, opts.Smaller = opts.Smaller[0], opts.Smaller[1:]
+			if opts.Instead != nil {
+				opts.Instead(opts.Flavor, tight)
+			}
+		case unpacked:
+			unpacked = false
+		default:
+			return err
+		}
+	}
 }
 
 // coreVersionKnownWrong reports whether the core at dest reports a
@@ -429,7 +469,21 @@ func realOpkgInstall(ctx context.Context) error {
 	return c.Run()
 }
 
-func installVendored(ctx context.Context, opts Options, dest string, smoke func(string) error) error {
+// asset is a published core, opened for download.
+type asset struct {
+	name     string // of the core, without the .gz
+	base     string // the release series it is from
+	url, sum string // of what is downloaded
+	unpacked bool   // the program as it was built, gzipped for the way here
+	resp     *http.Response
+}
+
+// errNotPublished says that a release does not have the file asked for.
+var errNotPublished = errors.New("not published")
+
+// installVendored puts the published build of opts.Tag and opts.Flavor in place,
+// packed or unpacked.
+func installVendored(ctx context.Context, opts Options, dest string, smoke func(string) error, unpacked bool) error {
 	tag := opts.Tag
 	if tag == "" {
 		tag = DefaultTag
@@ -442,9 +496,13 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 
 	// The flavors share the asset name; they differ in the release.
 	name := fmt.Sprintf("xray-%s-linux-%s", tag, runtime.GOARCH)
-	assetURL := fmt.Sprintf("%s/%s/%s", strings.TrimRight(base, "/"), tag, name)
+	url := fmt.Sprintf("%s/%s/%s", strings.TrimRight(base, "/"), tag, name)
+	ext := ""
+	if unpacked {
+		ext = ".gz"
+	}
 
-	wantSum, err := fetchExpectedSum(ctx, hc, assetURL+".sha256", name)
+	wantSum, err := fetchExpectedSum(ctx, hc, url+".sha256", name+ext)
 	if err != nil {
 		switch opts.Flavor {
 		case FlavorLite:
@@ -474,15 +532,15 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 	// whether the flash around dest can hold the new core NEXT TO the old one,
 	// which the rename-over below needs. When it cannot (a router with ~22 MB
 	// of flash), the download is staged in RAM instead -- see installTight.
-	resp, err := openAsset(ctx, hc, assetURL)
-	if err != nil {
+	a := &asset{name: name, base: base, url: url + ext, sum: wantSum, unpacked: unpacked}
+	if a.resp, err = openAsset(ctx, hc, a.url); err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer a.resp.Body.Close()
 
-	need := assetSize(resp.ContentLength)
+	need := a.onFlash(diskspace.Compresses(dir))
 	if free, ferr := freeBytes(opts, dir, need+flashHeadroom); ferr == nil && free < need+flashHeadroom {
-		return installTight(opts, dest, resp, assetURL, name, base, wantSum, need, free, smoke)
+		return installTight(opts, dest, a, need, free, smoke)
 	}
 
 	tmpFile, err := os.CreateTemp(dir, filepath.Base(dest)+".*.tmp")
@@ -493,19 +551,13 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 	_ = tmpFile.Close()  // saveVerified reopens it -- CreateTemp only reserves the unique name
 	defer os.Remove(tmp) // no-op once the rename below succeeds; covers every early return below in one place
 
-	if err := saveVerified(resp, assetURL, tmp, wantSum); err != nil {
+	if err := saveVerified(a, tmp, a.unpacked); err != nil {
 		return err
 	}
 	if err := os.Chmod(tmp, 0o755); err != nil {
 		return err
 	}
-	if err := smoke(tmp); err != nil {
-		return fmt.Errorf("%s downloaded and verified but does not run (packed binary may be incompatible with this router): %w", name, err)
-	}
-	if err := checkFlavor(opts, name, base, tmp); err != nil {
-		return err
-	}
-	if err := checkAccepts(opts, name, tmp); err != nil {
+	if err := checkCore(opts, a, tmp, smoke, " (the build may be incompatible with this router)"); err != nil {
 		return err
 	}
 	// Out of time: the check above may not have really run, and the caller has
@@ -535,6 +587,23 @@ func removeStaleDownloads(dest string) {
 			_ = os.Remove(path)
 		}
 	}
+}
+
+// checkCore tries the new core at path: that it runs, that it is the build asked
+// for and that it takes this router's config. hint is what else to say of one that
+// does not run.
+func checkCore(opts Options, a *asset, path string, smoke func(string) error, hint string) error {
+	if err := smoke(path); err != nil {
+		if killed(err) {
+			_, free, _ := meminfo.Read()
+			return &NoMemoryError{Core: a.name, Free: free, Err: err}
+		}
+		return fmt.Errorf("%s downloaded and verified but does not run%s: %w", a.name, hint, err)
+	}
+	if err := checkFlavor(opts, a.name, a.base, path); err != nil {
+		return err
+	}
+	return checkAccepts(opts, a.name, path)
 }
 
 // checkFlavor refuses a download that is another flavor than asked for. They all
@@ -576,7 +645,7 @@ func fetchExpectedSum(ctx context.Context, hc *http.Client, url, want string) (s
 			return strings.ToLower(fields[0]), nil
 		}
 	}
-	return "", fmt.Errorf("no checksum for %q in %s", want, url)
+	return "", fmt.Errorf("no checksum for %q in %s: %w", want, url, errNotPublished)
 }
 
 // openAsset starts the GET of a release asset. The caller owns resp.Body.
@@ -596,15 +665,15 @@ func openAsset(ctx context.Context, hc *http.Client, url string) (*http.Response
 	return resp, nil
 }
 
-// saveVerified writes an opened asset to dest, bounded by maxAssetBytes, and
-// checks its sha256.
-func saveVerified(resp *http.Response, url, dest, wantSum string) error {
+// saveVerified writes an opened asset to dest, gunzipped if asked to, bounded by
+// maxAssetBytes, and checks its sha256 -- of what came, not of what was written.
+func saveVerified(a *asset, dest string, gunzip bool) error {
 	f, err := os.OpenFile(dest, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
 	h := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, maxAssetBytes+1))
+	n, copyErr := copyCore(f, io.TeeReader(io.LimitReader(a.resp.Body, maxAssetBytes+1), h), gunzip)
 	closeErr := f.Close()
 	if copyErr != nil {
 		return fmt.Errorf("writing %s: %w", dest, copyErr)
@@ -613,10 +682,10 @@ func saveVerified(resp *http.Response, url, dest, wantSum string) error {
 		return closeErr
 	}
 	if n > maxAssetBytes {
-		return fmt.Errorf("%s exceeds the %d byte limit", url, maxAssetBytes)
+		return fmt.Errorf("%s exceeds the %d byte limit", a.url, maxAssetBytes)
 	}
-	if got := hex.EncodeToString(h.Sum(nil)); got != wantSum {
-		return fmt.Errorf("%s checksum mismatch: got %s, want %s", url, got, wantSum)
+	if got := hex.EncodeToString(h.Sum(nil)); got != a.sum {
+		return fmt.Errorf("%s checksum mismatch: got %s, want %s", a.url, got, a.sum)
 	}
 	return nil
 }

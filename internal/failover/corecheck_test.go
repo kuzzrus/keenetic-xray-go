@@ -52,6 +52,27 @@ func twoSlots() *config.Config {
 	return cfg
 }
 
+// The config that a new core is asked about is the one it will be started with, a
+// small router's buffers included.
+func TestCoreAccepts_OnASmallRouter(t *testing.T) {
+	orig := smallRAM
+	defer func() { smallRAM = orig }()
+	cfg := twoSlots()
+	cfg.Profiles[0].Network, cfg.Profiles[0].Path = "xhttp", "/x"
+	cfg.BackupIndex = 0
+	for _, small := range []bool{true, false} {
+		smallRAM = func() bool { return small }
+		cores := &fakeCores{}
+		cores.install(t)
+		if err := CoreAccepts(context.Background(), cfg, "old")("new"); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(string(cores.last), "MaxReceiveBufferPerStream"); got != small {
+			t.Errorf("small = %v: the buffers are bounded: %v", small, got)
+		}
+	}
+}
+
 func TestCoreAccepts(t *testing.T) {
 	single := twoSlots()
 	single.BackupIndex = 0

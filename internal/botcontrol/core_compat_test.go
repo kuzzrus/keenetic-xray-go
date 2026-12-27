@@ -297,3 +297,23 @@ func TestCore_OneThatDoesNotFitIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// A core that starts and is killed at once has to be told from a broken one: the
+// router is short of memory, and that can be helped.
+func TestCore_OneThatWasKilledForMemoryIsExplained(t *testing.T) {
+	for free, want := range map[int64]string{
+		21 << 20: "не хватило оперативной памяти его запустить (свободно 21 МБ). Перезагрузите",
+		0:        "не хватило оперативной памяти его запустить. Перезагрузите",
+	} {
+		h, _ := tightHandler(t, nil, new([]string))
+		h.ensureCoreFn = func(context.Context, xraycore.Options) (string, error) {
+			return "", &xraycore.NoMemoryError{Core: "xray-v26.12.22-linux-mipsle", Free: free, Err: errors.New("signal: segmentation fault")}
+		}
+		for _, cmd := range []Command{{Action: ActionUpdateCore, Args: []string{"lite"}}, {Action: ActionEnsureCore}} {
+			_, err := h.Handle(context.Background(), cmd)
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: err = %v, want %q", cmd.Action, err, want)
+			}
+		}
+	}
+}

@@ -69,6 +69,9 @@ func coreCheckConfigs(t *testing.T) []coreCheckConfig {
 	naive := prod(Profile{Protocol: "naive", Remark: "Naive", Address: "n.example.com", Port: 8443, User: "alice", Password: "s3cret"})
 	naive.SidecarSOCKS = 20808
 
+	smallRAM := prod(with(func(p *Profile) { reality(p); p.Network, p.Path = "xhttp", "/x" }))
+	smallRAM.SmallRAM = true
+
 	xhttpTLS := func(p *Profile) {
 		p.Network, p.Security, p.SNI, p.Path, p.Host, p.Mode = "xhttp", "tls", "cdn.example.com", "/xhttp", "cdn.example.com", "stream-up"
 	}
@@ -77,6 +80,10 @@ func coreCheckConfigs(t *testing.T) []coreCheckConfig {
 	// written as other programs may write it: the case of "security" is free
 	echDownload := json.RawMessage(`{"downloadSettings":{"address":"d.example.com","port":443,"network":"xhttp","security":"TLS",` +
 		`"tlsSettings":{"serverName":"d.example.com","echConfigList":"https://1.1.1.1/dns-query"},"xhttpSettings":{"path":"/xhttp"}}}`)
+
+	smallRAMDownload := prod(with(xhttpTLS))
+	smallRAMDownload.Outbound.XHTTPExtra = json.RawMessage(strings.Replace(string(h3Download), "h3", "h2", 1))
+	smallRAMDownload.SmallRAM = true
 
 	shape := func(name string, opts XrayConfigOptions) coreCheckConfig {
 		return coreCheckConfig{name: name, opts: opts}
@@ -97,6 +104,8 @@ func coreCheckConfigs(t *testing.T) []coreCheckConfig {
 		shape("xhttp-tls-h3-download", prod(with(func(p *Profile) { xhttpTLS(p); p.XHTTPExtra = h3Download }))),
 		shape("xhttp-tls-ech-download", prod(with(func(p *Profile) { xhttpTLS(p); p.XHTTPExtra = echDownload }))),
 		shape("xhttp-reality", prod(with(func(p *Profile) { reality(p); p.Network, p.Path, p.Mode = "xhttp", "/x", "auto" }))),
+		shape("xhttp-reality-small-ram", smallRAM),
+		shape("xhttp-tls-download-small-ram", smallRAMDownload),
 		shape("grpc-reality", prod(with(func(p *Profile) { reality(p); p.Network, p.ServiceName = "grpc", "grpcsvc" }))),
 		shape("amneziawg", prod(Profile{
 			Protocol: "amneziawg", Remark: "AWG", Address: "awg.example.com", Port: 443,

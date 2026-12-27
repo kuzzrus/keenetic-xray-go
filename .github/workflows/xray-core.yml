@@ -5,8 +5,9 @@ name: Xray-core build
 # xray binary from this repo's releases instead of relying on the Entware
 # feed having a current xray-core for the arch. Produces, per arch:
 #   xray-<tag>-linux-<goarch>          UPX-packed, runs directly
-#   xray-<tag>-linux-<goarch>.xz       plain xz of the unpacked binary (fallback if UPX won't exec on a given router)
-#   *.sha256                           checksums for both
+#   xray-<tag>-linux-<goarch>.gz       the unpacked binary, for the routers with 128 MB of RAM (see internal/xraycore)
+#   xray-<tag>-linux-<goarch>.xz       plain xz of the same (fallback if UPX won't exec on a given router)
+#   *.sha256                           checksums for all three
 #   xray-<tag>-linux-<goarch>.provenance.txt
 # All uploaded to a release tagged  xray-core/<tag>  (separate from the
 # keenetic-xray release line). MPL-2.0 -- redistribution is fine, the
@@ -133,8 +134,7 @@ jobs:
           ref: ${{ inputs.xray_version }}
           path: xray-core
 
-      - name: Checkout this repo (for the AWG patch file)
-        if: ${{ needs.prepare.outputs.apply_patch == 'true' }}
+      - name: Checkout this repo (the AWG patch, go-overlay.sh)
         uses: actions/checkout@v7
         with:
           path: keenetic-xray-go
@@ -216,7 +216,10 @@ jobs:
           if [ "$CGO_ENABLED" = "1" ]; then
             ldflags="$ldflags -linkmode external -extldflags -static"
           fi
-          go build -ldflags "$ldflags" -o "$RUNNER_TEMP/xray" ./main
+          # Without it no router that is short of RAM could start the core.
+          overlay="$(sh ../keenetic-xray-go/packaging/go-overlay.sh make "$RUNNER_TEMP/go-overlay")"
+          go build -overlay "$overlay" -ldflags "$ldflags" -o "$RUNNER_TEMP/xray" ./main
+          sh ../keenetic-xray-go/packaging/go-overlay.sh check "$RUNNER_TEMP/xray"
 
       - name: Package
         env:
@@ -238,6 +241,8 @@ jobs:
 
           # xz fallback: plain compress of the unpacked binary
           xz -9 -e -k -c xray > "${base}.xz"
+          # the same for a router to install: it has no xz
+          gzip -9 -n -c xray > "${base}.gz"
 
           # UPX: primary, runs in place
           cp xray "$base"
@@ -246,7 +251,7 @@ jobs:
           upx -t "$base"
           sha_packed="$(sha256sum "$base" | awk '{print $1}')"
 
-          sha256sum "$base" "${base}.xz" > "${base}.sha256"
+          sha256sum "$base" "${base}.gz" "${base}.xz" > "${base}.sha256"
 
           go_ver="$(cd "$GITHUB_WORKSPACE/xray-core" && awk '/^go /{print $2; exit}' go.mod)"
           commit="$(cd "$GITHUB_WORKSPACE/xray-core" && git rev-parse HEAD)"
@@ -256,7 +261,7 @@ jobs:
             echo "commit:          ${commit}"
             cc_note=""
             [ "$CGO_ENABLED" = "1" ] && cc_note=" CC=${CROSS_CC} (static)"
-            echo "build:           GOOS=linux GOARCH=${GOARCH} GOMIPS=${GOMIPS:-} CGO_ENABLED=${CGO_ENABLED}${cc_note} GOFLAGS=-trimpath"
+            echo "build:           GOOS=linux GOARCH=${GOARCH} GOMIPS=${GOMIPS:-} CGO_ENABLED=${CGO_ENABLED}${cc_note} GOFLAGS=-trimpath, -overlay from keenetic-xray-go ${GITHUB_SHA} packaging/go-overlay.sh"
             echo "ldflags:         -s -w -buildid="
             echo "go:              go.mod declares ${go_ver}; built with $(go version | awk '{print $3}')"
             echo "pack:            $(upx --version | head -n1) -9 ${UPX_FLAGS}"
@@ -267,7 +272,7 @@ jobs:
             echo "license:         MPL-2.0 — https://github.com/XTLS/Xray-core/blob/${VER}/LICENSE"
           } > "${base}.provenance.txt"
 
-          ls -l "$base" "${base}.xz" "${base}.sha256" "${base}.provenance.txt"
+          ls -l "$base" "${base}.gz" "${base}.xz" "${base}.sha256" "${base}.provenance.txt"
 
       - name: Smoke test under QEMU
         env:
@@ -292,4 +297,4 @@ jobs:
         run: |
           cd "$RUNNER_TEMP"
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
-            "$BASE" "${BASE}.xz" "${BASE}.sha256" "${BASE}.provenance.txt"
+            "$BASE" "${BASE}.gz" "${BASE}.xz" "${BASE}.sha256" "${BASE}.provenance.txt"

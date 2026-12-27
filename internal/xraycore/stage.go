@@ -5,12 +5,12 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/diskspace"
+	"github.com/kuzzrus/keenetic-xray-go/internal/meminfo"
 )
 
 // The normal install writes the new core next to the old one and renames it
@@ -128,31 +128,35 @@ func executableInUse(path string) bool {
 
 // installTight installs the already-opened download into the space the old
 // core occupies. Everything that can fail without touching the old core is done
-// first: whether it fits at all, the in-use check, the download, its checksum and
-// smoke test in RAM.
-func installTight(opts Options, dest string, resp *http.Response, assetURL, name, base, wantSum string, need, free int64, smoke func(string) error) error {
+// first: whether it fits at all, the in-use check, the download and its checksum,
+// and the smoke test in RAM. An unpacked core would take too much of that, so it is
+// tried on flash only -- and never without a copy of the old one to go back to.
+func installTight(opts Options, dest string, a *asset, need, free int64, smoke func(string) error) error {
 	dir := filepath.Dir(dest)
 	stageRoot := opts.StageDir
 	if stageRoot == "" {
 		stageRoot = os.TempDir()
 	}
 
-	ramFree, err := freeBytes(opts, stageRoot, need+ramHeadroom)
+	size := assetSize(a.resp.ContentLength)
+	ramFree, err := ramRoom(opts, stageRoot, size+ramHeadroom)
 	if err != nil {
 		ramFree = -1 // unknown: try, the write itself will say
 	}
-	old, statErr := os.Stat(dest)
-	haveOld := statErr == nil
+	old, haveOld := installedCore(dest)
 	// The size first: nobody should stop xray for a core that cannot be kept. One
 	// that the server did not announce is no reason to refuse.
 	room, spare := free, int64(lastHeadroom)
+	if a.unpacked { // there is a smaller one to go to, the packed
+		spare = flashHeadroom
+	}
 	if haveOld { // one that already lives with less still gets its updates
-		room, spare = free+old.Size(), min(free, spare)
+		room, spare = free+old.flash, min(free, spare)
 	}
 	if len(opts.Smaller) > 0 {
 		spare = flashHeadroom
 	}
-	if resp.ContentLength > 0 && room < need+spare {
+	if a.resp.ContentLength > 0 && room < need+spare {
 		return &FlashTightError{Dir: dir, Free: room, Need: need + spare, RAMFree: ramFree, TooBig: true}
 	}
 	// Before downloading anything: a running core cannot be replaced this way.
@@ -160,7 +164,11 @@ func installTight(opts Options, dest string, resp *http.Response, assetURL, name
 	if haveOld && coreInUse(opts, dest) {
 		return inUse
 	}
-	if ramFree >= 0 && ramFree < need+ramHeadroom {
+	staging := size + ramHeadroom
+	if a.unpacked {
+		staging += old.ram
+	}
+	if ramFree >= 0 && ramFree < staging {
 		return &FlashTightError{Dir: dir, Free: free, Need: need, RAMFree: ramFree, RAMFull: true}
 	}
 	stage, err := os.MkdirTemp(stageRoot, "keenetic-xray-core-")
@@ -170,28 +178,26 @@ func installTight(opts Options, dest string, resp *http.Response, assetURL, name
 	defer os.RemoveAll(stage)
 
 	staged := filepath.Join(stage, "xray")
-	if err := saveVerified(resp, assetURL, staged, wantSum); err != nil {
+	if err := saveVerified(a, staged, false); err != nil {
 		return err
 	}
-	if err := os.Chmod(staged, 0o755); err != nil {
-		return err
-	}
-	if err := smoke(staged); err != nil {
-		return fmt.Errorf("%s downloaded and verified but does not run from %s (a binary this router cannot run, or a temp directory mounted noexec): %w", name, stageRoot, err)
-	}
-	if err := checkFlavor(opts, name, base, staged); err != nil {
-		return err
-	}
-	if err := checkAccepts(opts, name, staged); err != nil {
-		return err
+	if !a.unpacked {
+		if err := os.Chmod(staged, 0o755); err != nil {
+			return err
+		}
+		if err := checkCore(opts, a, staged, smoke, " from "+stageRoot+" (a binary this router cannot run, or a temp directory mounted noexec)"); err != nil {
+			return err
+		}
 	}
 
 	// A copy of the old core in RAM, if there is room for one beside the new.
 	backup := ""
-	if haveOld && (ramFree < 0 || ramFree-need >= old.Size()+ramHeadroom) {
+	if haveOld && (a.unpacked || ramFree < 0 || ramFree-size >= old.ram+ramHeadroom) {
 		b := filepath.Join(stage, "xray.old")
-		if copyFile(dest, b) == nil {
+		if err := old.copyTo(b); err == nil {
 			backup = b
+		} else if a.unpacked {
+			return fmt.Errorf("keeping a copy of the old core in %s: %w", stageRoot, err)
 		}
 	}
 
@@ -210,13 +216,21 @@ func installTight(opts Options, dest string, resp *http.Response, assetURL, name
 		// although the space is, on paper, free.
 		syncDir(dir)
 	}
-	err = putFile(staged, dest, wantSum, smoke)
+	err = putFile(staged, a.unpacked, dest, func(p string) error {
+		if a.unpacked {
+			return checkCore(opts, a, p, smoke, "")
+		}
+		if err := smoke(p); err != nil {
+			return fmt.Errorf("the core written to %s does not run: %w", dir, err)
+		}
+		return nil
+	})
 	if err == nil {
 		return nil
 	}
 	switch {
 	case backup != "":
-		if rerr := putFile(backup, dest, "", nil); rerr != nil {
+		if rerr := putFile(backup, !old.packed, dest, nil); rerr != nil {
 			return fmt.Errorf("writing the new core failed (%v) and putting the old one back failed too: %w", err, rerr)
 		}
 		return fmt.Errorf("writing the new core failed, the old one was put back: %w", err)
@@ -226,9 +240,23 @@ func installTight(opts Options, dest string, resp *http.Response, assetURL, name
 	return err
 }
 
-// putFile copies src to dest through a temp file in dest's directory, reads
-// back what the flash really holds, smoke-tests it and renames it into place.
-func putFile(src, dest, wantSum string, smoke func(string) error) error {
+// ramRoom is how much can be staged in dir, which on a router is in RAM: its tmpfs
+// may be bigger than what is left of that.
+func ramRoom(opts Options, dir string, want int64) (int64, error) {
+	free, err := freeBytes(opts, dir, want)
+	if _, avail, merr := meminfo.Read(); merr == nil && avail > 0 && (err != nil || avail < free) {
+		return avail, nil
+	}
+	return free, err
+}
+
+// readBack is a variable for the tests, which have no broken flash.
+var readBack = fileSHA256
+
+// putFile copies the core src, gunzipping it if asked to, to dest through a temp
+// file in dest's directory, reads back what the flash really holds, has check look
+// at it and renames it into place.
+func putFile(src string, gunzip bool, dest string, check func(string) error) error {
 	tmpFile, err := os.CreateTemp(filepath.Dir(dest), filepath.Base(dest)+".*.tmp")
 	if err != nil {
 		return err
@@ -241,7 +269,8 @@ func putFile(src, dest, wantSum string, smoke func(string) error) error {
 		tmpFile.Close()
 		return err
 	}
-	_, copyErr := io.Copy(tmpFile, in)
+	h := sha256.New()
+	_, copyErr := copyCore(io.MultiWriter(tmpFile, h), in, gunzip)
 	in.Close()
 	if copyErr == nil {
 		copyErr = tmpFile.Sync()
@@ -252,21 +281,19 @@ func putFile(src, dest, wantSum string, smoke func(string) error) error {
 	if copyErr != nil {
 		return fmt.Errorf("writing %s: %w", tmp, copyErr)
 	}
-	if wantSum != "" {
-		got, err := fileSHA256(tmp)
-		if err != nil {
-			return err
-		}
-		if got != wantSum {
-			return fmt.Errorf("%s reads back as %s, want %s (flash write error?)", tmp, got, wantSum)
-		}
+	got, err := readBack(tmp)
+	if err != nil {
+		return err
+	}
+	if want := hex.EncodeToString(h.Sum(nil)); got != want {
+		return fmt.Errorf("%s reads back as %s, want %s (flash write error?)", tmp, got, want)
 	}
 	if err := os.Chmod(tmp, 0o755); err != nil {
 		return err
 	}
-	if smoke != nil {
-		if err := smoke(tmp); err != nil {
-			return fmt.Errorf("the core written to %s does not run: %w", filepath.Dir(dest), err)
+	if check != nil {
+		if err := check(tmp); err != nil {
+			return err
 		}
 	}
 	if err := os.Rename(tmp, dest); err != nil {
@@ -283,24 +310,6 @@ func syncDir(dir string) {
 		_ = d.Sync()
 		_ = d.Close()
 	}
-}
-
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		os.Remove(dst)
-		return err
-	}
-	return out.Close()
 }
 
 func fileSHA256(path string) (string, error) {

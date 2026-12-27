@@ -41,14 +41,33 @@ export KEENETIC_XRAY_POSTINST=1
 # none: without a link AND without a tty (e.g. driven by cron/CI with
 # stdin/stdout redirected to files), there's nothing to prompt into --
 # leave the daemon idling until `keenetic-xray setup` is run by hand.
-if [ -n "${KEENETIC_XRAY_SETUP_FROM:-}" ]; then
+#
+# broken: the program does not run at all. On a router with 128 MB of RAM the
+# kernel killed it (139, "Segmentation fault"), which passed for a "no" here, and
+# an empty router was told "existing config found" (2026-12-27). There is nothing
+# to be done with it but to say so.
+_needs=0
+/opt/sbin/keenetic-xray internal needs-setup || _needs=$?
+if [ "$_needs" -gt 1 ]; then
+    _mode="broken"
+elif [ -n "${KEENETIC_XRAY_SETUP_FROM:-}" ]; then
     _mode="link"
-elif ! /opt/sbin/keenetic-xray internal needs-setup; then
+elif [ "$_needs" -eq 1 ]; then
     _mode="keep"
 elif [ -e /dev/tty ]; then
     _mode="wizard"
 else
     _mode="none"
+fi
+
+if [ "$_mode" = broken ]; then
+    _free="$(awk '$1 == "MemAvailable:" {print int($2 / 1024)}' /proc/meminfo 2>/dev/null || true)"
+    echo "keenetic-xray: программа установлена, но не запускается (код $_needs), поэтому ничего не настроено."
+    if [ "$_needs" -ge 128 ]; then
+        echo "keenetic-xray: похоже, роутеру не хватает оперативной памяти: свободно ${_free:-?} МБ. Перезагрузите роутер и повторите установку."
+    fi
+    /opt/etc/init.d/S99keenetic-xray start || true # a router that was set up before, if it is a matter of moments
+    exit 0
 fi
 
 # Best-effort: fetch the vendored (or Entware) xray-core. Not fatal -- a

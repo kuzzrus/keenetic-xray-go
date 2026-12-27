@@ -447,6 +447,7 @@ func (a *realActions) StartIsolatedPretest(ctx context.Context) error {
 		Outbound:     *primary,
 		XHTTPMode:    a.cfg.XHTTPMode,
 		SidecarSOCKS: sidecarPort,
+		SmallRAM:     smallRAM(),
 	})
 	if err != nil {
 		return fmt.Errorf("generating pretest config: %w", err)

@@ -39,9 +39,12 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           GOMIPS: ${{ matrix.gomips }}
         run: |
-          go build -trimpath -ldflags "-s -w" \
+          set -eu
+          overlay="$(sh packaging/go-overlay.sh make "$RUNNER_TEMP/go-overlay")"
+          go build -overlay "$overlay" -trimpath -ldflags "-s -w" \
             -o "dist/keenetic-xray-linux-${{ matrix.goarch }}" \
             ./cmd/keenetic-xray
+          sh packaging/go-overlay.sh check "dist/keenetic-xray-linux-${{ matrix.goarch }}"
 
       # Actually executes the cross-compiled binary under QEMU user-mode
       # emulation (not just a format/vet check) -- installed via apt, not

@@ -140,6 +140,21 @@ func CoreTooBig(err error) error {
 	return fmt.Errorf("это ядро сюда не поместится: %s. Возьмите ядро поменьше или освободите место", roomFor(tight))
 }
 
+// CoreTrouble is the Russian text of a core that this router is too small for: the
+// flash has no room for it, or there was not enough RAM to start it. nil for any
+// other error.
+func CoreTrouble(err error) error {
+	var noMemory *xraycore.NoMemoryError
+	if !errors.As(err, &noMemory) {
+		return CoreTooBig(err)
+	}
+	free := ""
+	if noMemory.Free > 0 {
+		free = fmt.Sprintf(" (свободно %d МБ)", noMemory.Free>>20)
+	}
+	return fmt.Errorf("ядро скачалось, но роутеру не хватило оперативной памяти его запустить%s. Перезагрузите роутер и попробуйте ещё раз, а если не поможет, возьмите ядро поменьше", free)
+}
+
 func roomFor(t *xraycore.FlashTightError) string {
 	return fmt.Sprintf("с запасом нужно %.1f МБ, а на %s найдётся %.1f", float64(t.Need)/(1<<20), t.Dir, float64(t.Free)/(1<<20))
 }

@@ -2,8 +2,6 @@ package xraycore
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -26,6 +24,7 @@ type tightEnv struct {
 	flash    int64 // what the flash directory reports free
 	ram      int64 // what the staging directory reports free
 	running  bool  // some process runs the core at dest
+	lowRAM   bool  // the core has to go in unpacked
 	smoked   []string
 	smokeErr func(path string) error
 }
@@ -53,7 +52,8 @@ func (e *tightEnv) opts(base string) Options {
 			}
 			return e.flash, nil
 		},
-		inUse: func(string) bool { return e.running },
+		inUse:  func(string) bool { return e.running },
+		lowRAM: func() bool { return e.lowRAM },
 		smoke: func(p string) error {
 			e.smoked = append(e.smoked, p)
 			if e.smokeErr != nil {
@@ -478,13 +478,15 @@ func TestPutFile_ReadsBackWhatTheFlashHolds(t *testing.T) {
 	if err := os.WriteFile(src, []byte("payload"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	sum := sha256.Sum256([]byte("payload"))
 	dest := filepath.Join(dir, "out", "xray")
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := putFile(src, dest, strings.Repeat("0", 64), nil); err == nil || !strings.Contains(err.Error(), "reads back") {
+	readBack = func(string) (string, error) { return strings.Repeat("0", 64), nil }
+	err := putFile(src, false, dest, nil)
+	readBack = fileSHA256
+	if err == nil || !strings.Contains(err.Error(), "reads back") {
 		t.Errorf("err = %v, want the read-back mismatch", err)
 	}
 	if _, err := os.Stat(dest); !os.IsNotExist(err) {
@@ -494,7 +496,7 @@ func TestPutFile_ReadsBackWhatTheFlashHolds(t *testing.T) {
 		t.Errorf("temp file left behind: %v", m)
 	}
 
-	if err := putFile(src, dest, hex.EncodeToString(sum[:]), func(string) error { return nil }); err != nil {
+	if err := putFile(src, false, dest, func(string) error { return nil }); err != nil {
 		t.Fatalf("putFile: %v", err)
 	}
 	if b, _ := os.ReadFile(dest); string(b) != "payload" {

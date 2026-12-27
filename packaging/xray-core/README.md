@@ -79,8 +79,10 @@ opt-in) checks out `XTLS/Xray-core` at that tag and, per arch
 (`arm64`, `mipsle` softfloat):
 
 ```
+overlay=$(sh packaging/go-overlay.sh make <empty dir>)   # see "Routers with little RAM"
 CGO_ENABLED=0 GOOS=linux GOARCH=<arch> GOMIPS=<gomips> GOFLAGS=-trimpath \
-  go build -ldflags "-s -w -buildid=" -o xray ./main
+  go build -overlay "$overlay" -ldflags "-s -w -buildid=" -o xray ./main
+sh packaging/go-overlay.sh check xray
 upx -9 [--lzma]   # --lzma for arm64; NRV for mipsle, where LZMA takes seconds longer to start
 ```
 
@@ -89,8 +91,9 @@ and uploads to a release tagged `xray-core/<tag>`:
 | asset | what |
 |---|---|
 | `xray-<tag>-linux-<arch>` | UPX-packed, runs directly (decompresses into memory at `exec`) |
-| `xray-<tag>-linux-<arch>.xz` | plain `xz` of the unpacked binary — fallback if the UPX build won't `exec` on a given router |
-| `xray-<tag>-linux-<arch>.sha256` | checksums for both |
+| `xray-<tag>-linux-<arch>.gz` | the unpacked binary, which is what a router with 128 MB of RAM installs |
+| `xray-<tag>-linux-<arch>.xz` | plain `xz` of the same — fallback if the UPX build won't `exec` on a given router |
+| `xray-<tag>-linux-<arch>.sha256` | checksums for all three |
 | `xray-<tag>-linux-<arch>.provenance.txt` | tag, commit, build flags, Go version, UPX version, sizes, both sha256s |
 
 ## Three flavors
@@ -181,7 +184,7 @@ uploaded to one of them, for a change that does not concern the other.
 The releases are tagged **`xray-core-lite/<tag>`** and
 **`xray-core-superlite/<tag>`** — series of their own, so the
 `xray-core/<tag>` releases and the tag listing built from them are untouched.
-Same four assets per arch as above.
+Same five assets per arch as above.
 
 The plans are written against one upstream layout (`planTag` in
 `cmd/xray-slim/plan.go`, kept equal to `version` by a test). When the pin
@@ -246,6 +249,45 @@ A router that has no core and has named no flavor goes down from full to lite to
 superlite (`Options.Smaller`, `botcontrol.SmallerFlavors`) until one leaves 2 MB
 free; the last of them may leave less. The step is not stored as a choice, and a
 small core stays small on updates anyway.
+
+## Routers with little RAM
+
+A Viva KN-1910 (mipsel, 128 MB of RAM, about 45 of them to be had) could start none
+of the cores, and keenetic-xray itself only sometimes: `Segmentation fault`, before
+the first instruction (2026-12-27). Two things ask for more memory than there is.
+
+**A block of zeros nobody uses.** Since Go 1.26 every program that does TLS has a
+32 MiB array in it, a buffer for the entropy source of the FIPS 140-3 mode. The kernel
+sets it aside when the program is started, in one piece, and kills the program when it
+cannot. `packaging/go-overlay.sh` builds with the array allocated on first use
+instead, and its `check` fails the build of a program that has such a block again.
+Entware's core has it.
+
+**UPX.** The unpacker writes all of the program into memory, where it stays, and
+asks for as much again to do it. So below 180 MB of RAM (`internal/meminfo`) a core
+goes in unpacked, from the `.gz`, and an installed packed one of the right version is
+replaced. What it takes at its start, and on a flash with UBIFS, MB:
+
+| mipsle | packed: RAM | unpacked: RAM | packed: flash | unpacked: flash |
+|---|---|---|---|---|
+| full | 35 | 1.2 | 11.0 | 14.6 |
+| lite | 20 | 1.1 | 6.7 | 8.7 |
+| superlite | 16 | 1.1 | 5.2 | 6.6 |
+
+With the array it was 32 MB of RAM more in each case. With nothing to do an
+unpacked core has 2 MB of its own; the rest is pages of the file, which the kernel
+can drop. `fetchCore` tries the flavors unpacked first, then the smallest packed, and
+takes the packed one of a release that has no `.gz`. `opkg`'s core is not a fallback
+there.
+
+Under load it is XHTTP that takes memory: since `v26.12.22` xray announces what
+Chromium does, 15 MB per connection and 6 per stream, and where the processor is the
+bottleneck that fills up. Two dozen downloads at once made the core grow to 76 MB, and
+it was killed. On such a router the config therefore has `h2Params` (4 MB per
+connection, 512 kB per stream; `config.smallH2Params`) and xray runs with
+`GOMEMLIMIT=24MiB` (`coreEnv`). With both, 60 downloads at once left 17 MB available
+or more, whichever flavor it was. Measured on an emulated mipsel router with a 4.9 kernel
+and real Entware, 45 MB to be had; not on a Viva yet.
 
 ## Trust
 

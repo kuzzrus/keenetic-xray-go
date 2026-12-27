@@ -34,6 +34,7 @@ func startQualitySweep(ctx context.Context, cfg *config.Config, logf func(string
 		StatePath:  qualityStatePath(),
 		Port:       port,
 		XHTTPMode:  cfg.XHTTPMode,
+		Env:        coreEnv(),
 		Probe: xrayctl.ProbeOptions{
 			URL:          cfg.Failover.HealthCheckURL,
 			FallbackURLs: cfg.Failover.HealthCheckFallbackURLs,

@@ -1,6 +1,9 @@
 package classifier
 
 import (
+	"encoding/json"
+	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -56,6 +59,60 @@ func TestLoadState_DropsExpiredEntries(t *testing.T) {
 	}
 	if loaded.OK[0].has("1.1.1.1", time.Now()) {
 		t.Error("an already-expired entry should not survive a load")
+	}
+}
+
+// Nobody remembers after a restart why an address was put on probation, so an
+// answer alone does not confirm it.
+func TestLoadState_ProbationIsInDoubt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s := newJudgeSim(t)
+	s.probation(blockedDst)
+	if err := SaveState(path, s.state); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.state = loaded
+	s.wantTier(blockedDst, TierProbation)
+	for i := uint64(0); i < 3; i++ {
+		s.wantNothing(s.tick(answeredFlow(3+i)), "it may be the end of an outage")
+	}
+	s.wantTier(blockedDst, TierProbation)
+	s.now = s.now.Add(s.cfg.TestTTL)
+	if s.tick(); len(s.lapsed) != 1 || !s.lapsed[0].InDoubt {
+		t.Errorf("lapsed = %+v, want the probation, answered but in doubt", s.lapsed)
+	}
+}
+
+// A file from before stateVersion holds addresses confirmed by nothing more
+// than a handshake with our own xray.
+func TestLoadState_OldVersionIsRefused(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	old := `{"Test":[{},{}],"OK":[{"1.1.1.1":"2099-01-01T00:00:00Z"},{}],"Cooldown":[{},{}]}`
+	if err := os.WriteFile(path, []byte(old), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := LoadState(path); !errors.Is(err, ErrOldState) || state != nil {
+		t.Fatalf("LoadState = %v, %v, want ErrOldState", state, err)
+	}
+
+	// Going back to an older version must work too: it knows nothing of the
+	// version and reads the same three sets.
+	s := NewState()
+	s.OK[0].add("2.2.2.2", time.Now(), time.Hour)
+	if err := SaveState(path, s); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v0132 struct{ Test, OK, Cooldown [2]map[string]time.Time }
+	if err := json.Unmarshal(data, &v0132); err != nil || v0132.OK[0]["2.2.2.2"].IsZero() {
+		t.Errorf("an older version would read %+v, %v", v0132, err)
 	}
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -163,12 +164,16 @@ func TestRecordLapsed_CountsUnjudgedProbationsOnly(t *testing.T) {
 		}
 	})
 
+	var log []string
 	recordLapsed(state, []classifier.Lapsed{
-		{Addr: "198.51.100.60", Tier: classifier.TierProbation},
+		{Addr: "198.51.100.60", Tier: classifier.TierProbation, InDoubt: true},
 		{Addr: "198.51.100.61", Tier: classifier.TierProbation},
 		{Addr: "198.51.100.62", Tier: classifier.TierConfirmed},
-	}, now)
+	}, now, func(format string, a ...any) { log = append(log, fmt.Sprintf(format, a...)) })
 
+	if len(log) != 1 || !strings.Contains(log[0], "198.51.100.60 did answer") {
+		t.Errorf("log = %q, want one line, about the address that was in doubt", log)
+	}
 	if d := hourCounts(now).Of(adaptiveroute.EventLapsed) - base.Of(adaptiveroute.EventLapsed); d != 2 {
 		t.Errorf("lapsed moved by %d, want 2 (the two probations; an expired confirmed entry is not a lapse)", d)
 	}

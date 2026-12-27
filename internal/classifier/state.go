@@ -78,11 +78,21 @@ type State struct {
 	// yet just lazily backfills its own the first time judgeOK's refresh
 	// path touches it.
 	OKSince [2]map[string]time.Time
+
+	// What the passes remember between two looks at conntrack: bookkeeping,
+	// not classification. Never saved -- a restart costs a second look.
+	looked time.Time // the latest look
+	direct directWatch
+	tunnel tunnelWatch
+	doubts map[string]doubt // by address, those on probation or lately so
 }
 
 // NewState returns an empty, ready-to-use State.
 func NewState() *State {
-	s := &State{}
+	s := &State{
+		tunnel: tunnelWatch{waits: map[string]tunnelWait{}},
+		doubts: map[string]doubt{},
+	}
 	for i := 0; i < 2; i++ {
 		s.Test[i] = ttlSet{}
 		s.OK[i] = ttlSet{}
@@ -101,6 +111,34 @@ func protoIndex(udp bool) int {
 	return 0
 }
 
+// tierOf returns the tier that holds dst and the index it is under, "" when it
+// is neither on probation nor confirmed. The index only records which protocol
+// put it there: the redirect set has one entry per address, whatever tripped it.
+func (s *State) tierOf(dst string, now time.Time) (i int, tier Tier) {
+	for i := range s.Test {
+		if s.Test[i].has(dst, now) {
+			return i, TierProbation
+		}
+		if s.OK[i].has(dst, now) {
+			return i, TierConfirmed
+		}
+	}
+	return 0, ""
+}
+
+// drop forgets dst in every tier, and how it did in the tunnel. Cooldown stays:
+// that one keeps an address out.
+func (s *State) drop(dst string) {
+	for i := range s.Test {
+		s.Test[i].remove(dst)
+		s.OK[i].remove(dst)
+		s.Watch[i].remove(dst)
+		delete(s.OKSince[i], dst)
+	}
+	delete(s.tunnel.waits, dst)
+	delete(s.doubts, dst)
+}
+
 // Lapsed is one entry State.Expire dropped because its TTL ran out with
 // nothing having moved or removed it first. Tier is where it sat: for
 // TierProbation that is the interesting case -- a provisional redirect that
@@ -109,6 +147,9 @@ type Lapsed struct {
 	Addr string // an address, or the CIDR of a promoted block
 	UDP  bool
 	Tier Tier
+	// InDoubt is set on a probation that did get an answer through the tunnel,
+	// but one that proved too little to confirm it: see State.doubted.
+	InDoubt bool
 }
 
 // Expire prunes every expired entry across all 10 sets. Cheap to call
@@ -123,7 +164,7 @@ func (s *State) Expire(now time.Time) []Lapsed {
 	for i := 0; i < 2; i++ {
 		udp := i == 1
 		for _, addr := range s.Test[i].expire(now) {
-			gone = append(gone, Lapsed{Addr: addr, UDP: udp, Tier: TierProbation})
+			gone = append(gone, Lapsed{Addr: addr, UDP: udp, Tier: TierProbation, InDoubt: s.doubts[addr].helped.After(s.doubts[addr].begun)})
 		}
 		for _, addr := range s.OK[i].expire(now) {
 			gone = append(gone, Lapsed{Addr: addr, UDP: udp, Tier: TierConfirmed})
@@ -137,6 +178,11 @@ func (s *State) Expire(now time.Time) []Lapsed {
 			if !s.OK[i].has(addr, now) {
 				delete(s.OKSince[i], addr)
 			}
+		}
+	}
+	for dst, d := range s.doubts {
+		if _, tier := s.tierOf(dst, now); tier == "" && now.Sub(d.helped) > secondTry {
+			delete(s.doubts, dst)
 		}
 	}
 	return gone

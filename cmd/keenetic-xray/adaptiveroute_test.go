@@ -1,10 +1,81 @@
 package main
 
 import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/classifier"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 )
+
+// TestLoadAdaptiveState: what the classify loop starts from, and when the
+// redirect set has to be emptied along with it.
+func TestLoadAdaptiveState(t *testing.T) {
+	const addr = "198.51.100.10"
+	saved := func(t *testing.T, path string) {
+		s := classifier.NewState()
+		s.OK[0][addr] = time.Now().Add(time.Hour)
+		if err := classifier.SaveState(path, s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(t *testing.T, path, text string) {
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const old = `{"Test":[{},{}],"OK":[{"198.51.100.10":"2099-01-01T00:00:00Z"},{}],"Cooldown":[{},{}]}`
+
+	cases := []struct {
+		name     string
+		setup    func(t *testing.T, state, marker string)
+		flushErr error
+		kept     bool // the saved address survives
+		flushed  bool // the redirect set was emptied
+		log      string
+	}{
+		{name: "first run", setup: func(*testing.T, string, string) {}},
+		{name: "saved by this version", setup: func(t *testing.T, state, _ string) { saved(t, state) }, kept: true},
+		{name: "saved by an older one", setup: func(t *testing.T, state, _ string) { write(t, state, old) }, flushed: true, log: "starting with an empty list"},
+		{name: "the same, and the set cannot be emptied", setup: func(t *testing.T, state, _ string) { write(t, state, old) },
+			flushErr: errors.New("ipset: no such set"), flushed: true, log: "emptying the redirect set judged by an older version: ipset: no such set"},
+		{name: "damaged", setup: func(t *testing.T, state, _ string) { write(t, state, "{") }},
+		{name: "flush asked for", setup: func(t *testing.T, state, marker string) { saved(t, state); write(t, marker, "") }, log: "requested via flush"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			statePath, marker := filepath.Join(dir, "state.json"), filepath.Join(dir, "state.json.reset")
+			c.setup(t, statePath, marker)
+			flushed := false
+			var log strings.Builder
+			state := loadAdaptiveState(statePath, marker,
+				func() error { flushed = true; return c.flushErr },
+				func(format string, a ...any) { fmt.Fprintf(&log, format+"\n", a...) })
+
+			if state == nil {
+				t.Fatal("no state to start from")
+			}
+			if _, ok := state.OK[0][addr]; ok != c.kept {
+				t.Errorf("the saved address kept = %v, want %v", ok, c.kept)
+			}
+			if flushed != c.flushed {
+				t.Errorf("redirect set emptied = %v, want %v", flushed, c.flushed)
+			}
+			if got := log.String(); (c.log == "") != (got == "") || !strings.Contains(got, c.log) {
+				t.Errorf("log = %q, want %q in it", got, c.log)
+			}
+			if _, err := os.Stat(marker); err == nil {
+				t.Error("the flush marker must not survive the start it was meant for")
+			}
+		})
+	}
+}
 
 // TestExclusionLookupFor is the regression test for AR-06: exclusions
 // (in particular DisableRussianExclusion) used to be wired into clsCfg

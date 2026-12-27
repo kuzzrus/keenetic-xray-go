@@ -8,13 +8,18 @@
 // carry out the Actions a classification pass returns.
 //
 // One deliberate divergence from upstream throughout: upstream tells
-// "is this destination currently routed through me" apart via a
-// conntrack mark its own mark+policy-routing dataplane sets. This
-// project's dataplane (internal/adaptiveroute) is plain iptables
-// REDIRECT -- it never marks anything -- so this port answers that
-// question with a State lookup instead (see ClrJudge). Functionally
-// identical, and actually cheaper: a Go map lookup instead of a kernel
-// round-trip upstream only needed because C had no cheaper way to ask.
+// "did this connection go through me" apart via a conntrack mark its own
+// mark+policy-routing dataplane sets. This project's dataplane
+// (internal/adaptiveroute) is plain iptables REDIRECT -- it never marks
+// anything -- but it leaves a trace of its own: the replies to a redirected
+// connection come from xray's port (see viaTunnel in evidence.go). Until
+// 2026-12-27 this port asked State instead ("is the address in the redirect
+// set"), which is not the same question: a connection opened before the
+// address got there is still direct.
+//
+// What counts as an answer differs, too. Upstream routes packets, so a reply
+// it sees is the far end's. Here xray terminates the connection and accepts it
+// no matter what, so ClrJudge goes by the data that came back.
 //
 // A second, additive divergence with no upstream equivalent at all:
 // ClrBlockPromote. Upstream classifies one address at a time with no
@@ -55,7 +60,7 @@ const DefaultConntrackPath = "/proc/net/nf_conntrack"
 // upstream's conntrack_parse_line (src/conntrack.c) field for field:
 //   - only the *first* src=/dst= pair is kept (the original-direction
 //     tuple) -- a NAT'd/bidirectional entry repeats both with the reply
-//     tuple, which this doesn't need;
+//     tuple, of which this only needs the ports;
 //   - sport=/dport=/packets=/bytes= alternate original then reply on
 //     their second occurrence;
 //   - the TCP state is read positionally, the 6th whitespace-separated

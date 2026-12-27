@@ -2,9 +2,21 @@ package classifier
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"time"
 )
+
+// stateVersion says what a saved "confirmed" is worth. 2: data came back
+// through the tunnel. Files without a version (up to v0.32.132) were written
+// when a handshake with our own xray was enough for it -- see ClrJudge.
+const stateVersion = 2
+
+// ErrOldState is LoadState's answer to a file from before stateVersion: its
+// tiers cannot be trusted, start with an empty State. The caller has to empty
+// the redirect set as well, or the addresses in it would stay redirected with
+// nothing keeping track of them.
+var ErrOldState = errors.New("classifier state was judged by an older version")
 
 // persistedState is State's on-disk shape. Only Test/OK/Cooldown carry
 // over a restart -- Watch is short-lived, SOFT-pass-scoped bookkeeping
@@ -17,6 +29,7 @@ import (
 // post-restart pass -- a redundant (but harmless, ipset "-exist" is
 // idempotent) re-add, not a gap.
 type persistedState struct {
+	Version            int
 	Test, OK, Cooldown [2]ttlSet
 }
 
@@ -24,7 +37,7 @@ type persistedState struct {
 // atomically (temp file + rename, same convention as config.Save) so a
 // crash mid-write never leaves a corrupt file.
 func SaveState(path string, state *State) error {
-	ps := persistedState{Test: state.Test, OK: state.OK, Cooldown: state.Cooldown}
+	ps := persistedState{Version: stateVersion, Test: state.Test, OK: state.OK, Cooldown: state.Cooldown}
 	data, err := json.MarshalIndent(ps, "", "  ")
 	if err != nil {
 		return err
@@ -41,7 +54,7 @@ func SaveState(path string, state *State) error {
 // e.g. the router was off a while), same as a live read already treats
 // them as absent; this just avoids carrying obviously-dead entries
 // forward. A missing file returns an empty State, not an error (first
-// run).
+// run); one from before stateVersion returns ErrOldState.
 func LoadState(path string) (*State, error) {
 	state := NewState()
 	data, err := os.ReadFile(path)
@@ -54,6 +67,9 @@ func LoadState(path string) (*State, error) {
 	var ps persistedState
 	if err := json.Unmarshal(data, &ps); err != nil {
 		return nil, err
+	}
+	if ps.Version < stateVersion {
+		return nil, ErrOldState
 	}
 	now := time.Now()
 	for i := 0; i < 2; i++ {

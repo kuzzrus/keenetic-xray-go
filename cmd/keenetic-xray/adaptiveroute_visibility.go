@@ -120,10 +120,13 @@ func noteAdaptiveAction(a classifier.Action, now time.Time) string {
 // number the whole visibility work exists for: on the first real router dump,
 // 36 "redirecting" lines for 29 addresses turned out to be 9 confirmed and 20
 // that simply lapsed -- invisible until something counted them.
-func recordLapsed(state *classifier.State, lapsed []classifier.Lapsed, now time.Time) {
+func recordLapsed(state *classifier.State, lapsed []classifier.Lapsed, now time.Time, logf func(string, ...any)) {
 	for _, l := range lapsed {
 		if l.Tier == classifier.TierProbation {
 			adaptiveroute.RecordEvent(adaptiveroute.EventLapsed, now)
+		}
+		if l.InDoubt {
+			logf("adaptive-route: %s did answer through the tunnel, but after an outage it would have, too: trying it directly once more", l.Addr)
 		}
 		// The same address can still be live under the other protocol or as
 		// a promoted entry; its note belongs to that.

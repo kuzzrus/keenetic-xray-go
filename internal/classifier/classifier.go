@@ -72,6 +72,7 @@ const (
 
 // Why an Action happened, in the words the log and the list screen use.
 const (
+	ReasonFirstSYN      = "first-syn"       // ClrFast: nothing came back to the first SYN, and the router can check why
 	ReasonSilentSYN     = "silent-syn"      // ClrFast: a SYN retried, nothing came back
 	ReasonClosedNoReply = "closed-no-reply" // ClrFast: the request was answered with a reset
 	ReasonTCPStall      = "tcp-stall"       // ClrSoft: an established flow sent data and got ~nothing
@@ -127,6 +128,13 @@ func promoteTest(cfg *Config, state *State, f Flow, now time.Time, reason string
 //     dead QUIC path says nothing about TCP, the only thing the tunnel carries
 //     (see internal/adaptiveroute), and a client whose QUIC goes nowhere is
 //     already trying TCP. If that is blocked too, the TCP rules see it.
+//
+// Where the router can check the direct path itself, it does not wait for the SYN
+// to be repeated: that happens after a second, the next time two seconds later,
+// and only the one after the redirect goes into the tunnel. One SYN is thin
+// evidence -- it may have been lost, or the server be far away -- so such an
+// address is never confirmed on the strength of it (sure is false), the check may
+// clear it as often as it likes, and State.hasty keeps count of the mistakes.
 func ClrFast(cfg *Config, state *State, flows []Flow, now time.Time) []Action {
 	var actions []Action
 	state.look(cfg, flows, now)
@@ -136,20 +144,70 @@ func ClrFast(cfg *Config, state *State, flows []Flow, now time.Time) []Action {
 		}
 		reason, sure := "", false
 		switch {
-		case f.TCPState == "SYN_SENT" && f.OP >= uint64(cfg.FastSynMinOp) && f.RP == 0:
+		case f.TCPState == "SYN_SENT" && f.RP == 0:
 			// The latest SYN has to have had its time as well: this look may
 			// have caught it on its way.
-			if f.due(cfg, now).Equal(f.sent) && !f.abandoned(cfg, now) {
+			if !f.due(cfg, now).Equal(f.sent) || f.abandoned(cfg, now) {
+				continue
+			}
+			if f.OP >= uint64(cfg.FastSynMinOp) {
 				reason, sure = ReasonSilentSYN, state.witnessed(cfg, f)
+			} else if checkable(cfg, f.Flow) && !f.first.Equal(state.resumed) { // or it may be minutes old
+				reason = ReasonFirstSYN
 			}
 		case resetUnanswered(f.Flow):
 			reason, sure = ReasonClosedNoReply, true
 		}
-		if reason != "" && candidateOK(state, f.Dst, now) {
-			actions = append(actions, promoteTest(cfg, state, f.Flow, now, reason, sure)...)
+		if reason == "" || !candidateOK(state, f.Dst, now) || (reason == ReasonFirstSYN && !state.hasty.may(now)) {
+			continue
 		}
+		actions = append(actions, promoteTest(cfg, state, f.Flow, now, reason, sure)...)
 	}
 	return actions
+}
+
+// haste limits how often a single SYN is enough. If that turns out to be wrong
+// several times in a row, the line is slow or loses packets, and the second SYN is
+// waited for again for a while. And a program that calls on hundreds of addresses
+// without waiting for any of them must not put them all into the redirect set.
+type haste struct {
+	booked time.Time // each one takes a place for hastyEvery, and there are maxHasty of them
+	wrong  int       // since the latest one that was right, or for an hour
+	since  time.Time // the first of the wrong ones
+	pause
+}
+
+const (
+	maxHasty   = 30
+	hastyEvery = 2 * time.Second
+	maxWrong   = 3
+)
+
+var pauseHasty = []time.Duration{10 * time.Minute, time.Hour, 6 * time.Hour}
+
+// may reports whether one more address may go on probation for a single SYN, and
+// counts it if so.
+func (h *haste) may(now time.Time) bool {
+	booked := later(h.booked, now).Add(hastyEvery)
+	if now.Before(h.until) || booked.Sub(now) > maxHasty*hastyEvery {
+		return false
+	}
+	h.booked = booked
+	return true
+}
+
+// learn takes in what a check has found out about one of them.
+func (h *haste) learn(right bool, now time.Time) {
+	if right {
+		h.wrong, h.pause = 0, pause{}
+		return
+	}
+	if h.wrong == 0 || now.Sub(h.since) > time.Hour {
+		h.wrong, h.since = 0, now
+	}
+	if h.wrong++; h.wrong >= maxWrong {
+		h.wrong, h.pause = 0, h.longer(pauseHasty, now)
+	}
 }
 
 func flowKey(f Flow) string {

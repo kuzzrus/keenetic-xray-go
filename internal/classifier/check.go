@@ -34,7 +34,8 @@ const (
 	// clearedFor: if an address that a check has cleared is accused again within
 	// this time, there is something about the clients' connections that ours do
 	// not have. No other check clears it then, and the tunnel has to show
-	// whether it helps.
+	// whether it helps. A single SYN is too little to conclude that from, see
+	// ClrFast.
 	clearedFor = 24 * time.Hour
 )
 
@@ -256,6 +257,7 @@ func ClrChecked(cfg *Config, state *State, r CheckResult, now time.Time) []Actio
 		return nil // accused of something else by now, so ClrCheck will ask again
 	}
 	c.name, c.nameSure = r.Got.Name, r.Asked.NameSure
+	hasty := c.reason == ReasonFirstSYN && tier == TierProbation
 	blocked := false
 	switch verdict {
 	case directpath.Frozen:
@@ -268,6 +270,9 @@ func ClrChecked(cfg *Config, state *State, r CheckResult, now time.Time) []Actio
 		// not just those at home, see witnessed.
 		blocked = run.witnessed && state.tunnel.trouble.Before(run.since)
 	}
+	if hasty && (blocked || verdict == directpath.Works) {
+		state.hasty.learn(blocked, now)
+	}
 
 	switch {
 	case blocked && tier == TierConfirmed:
@@ -278,7 +283,7 @@ func ClrChecked(cfg *Config, state *State, r CheckResult, now time.Time) []Actio
 		d := state.doubts[dst]
 		d.proven = true
 		state.doubts[dst] = d
-	case verdict == directpath.Works && c.disproved() && now.Sub(c.cleared) >= clearedFor:
+	case verdict == directpath.Works && c.disproved() && (c.reason == ReasonFirstSYN || now.Sub(c.cleared) >= clearedFor):
 		c.cleared = now
 		state.checks[dst] = c
 		state.drop(dst)
@@ -312,7 +317,7 @@ func ClrChecked(cfg *Config, state *State, r CheckResult, now time.Time) []Actio
 // And of QUIC a TCP connection knows nothing.
 func (c check) disproved() bool {
 	switch c.reason {
-	case ReasonSilentSYN, ReasonFrozen:
+	case ReasonFirstSYN, ReasonSilentSYN, ReasonFrozen:
 		return true
 	}
 	return c.nameSure && c.flow.L4Proto == 6

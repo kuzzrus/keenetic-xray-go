@@ -228,6 +228,44 @@ func TestGenerateXrayConfig_XHTTPBuffersOfASmallRouter(t *testing.T) {
 	}
 }
 
+// A link may send the downloads over a connection of its own, with settings of its
+// own. That is the one whose buffers fill up.
+func TestGenerateXrayConfig_BuffersOfASeparateDownload(t *testing.T) {
+	const ours = `{"MaxReceiveBufferPerConnection":4194304,"MaxReceiveBufferPerStream":524288}`
+	for _, tc := range []struct {
+		name, nested string // the settings of that connection
+		small        bool
+		want         string
+	}{
+		{"128 MB", `"xhttpSettings":{"path":"/d"}`, true, `"xhttpSettings":{"h2Params":` + ours + `,"path":"/d"}`},
+		{"in its extra", `"xhttpSettings":{"extra":{"noSSEHeader":true},"path":"/d"}`, true,
+			`"xhttpSettings":{"extra":{"h2Params":` + ours + `,"noSSEHeader":true},"path":"/d"}`},
+		{"by the old name", `"splithttpSettings":{"path":"/d"}`, true, `"splithttpSettings":{"h2Params":` + ours + `,"path":"/d"}`},
+		{"with its own", `"xhttpSettings":{"h2Params":{"MaxReceiveBufferPerStream":1}}`, true, `"xhttpSettings":{"h2Params":{"MaxReceiveBufferPerStream":1}}`},
+		{"more RAM", `"xhttpSettings":{"path":"/d"}`, false, `"xhttpSettings":{"path":"/d"}`},
+	} {
+		p := validProfile()
+		p.Network, p.Security, p.SNI, p.PublicKey, p.Path = "xhttp", "reality", "cdn.example.com", "pk", "/x"
+		p.XHTTPExtra = json.RawMessage(`{"downloadSettings":{"network":"xhttp",` + tc.nested + `}}`)
+		stream, err := buildStreamSettings(p, "", tc.small)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		settings := stream["xhttpSettings"].(map[string]any)
+		if _, bounded := settings["h2Params"]; bounded != tc.small {
+			t.Errorf("%s: the first connection is bounded: %v", tc.name, bounded)
+		}
+		var got, want any
+		b, _ := json.Marshal(settings["downloadSettings"])
+		if json.Unmarshal(b, &got) != nil || json.Unmarshal([]byte(`{"network":"xhttp",`+tc.want+`}`), &want) != nil {
+			t.Fatal("not JSON")
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: %s, want %s", tc.name, b, tc.want)
+		}
+	}
+}
+
 func TestGenerateXrayConfig_GRPCReality(t *testing.T) {
 	p := validProfile()
 	p.Network = "grpc"

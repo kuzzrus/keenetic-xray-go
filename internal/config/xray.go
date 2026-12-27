@@ -456,6 +456,24 @@ func smallH2Params() map[string]any {
 	}
 }
 
+// boundH2Buffers puts smallH2Params into XHTTP settings that have no h2Params of
+// their own, and into those of a separate connection for the download, if there is
+// one: xray does not hand them down to it.
+func boundH2Buffers(settings map[string]any) {
+	if extra, ok := settings["extra"].(map[string]any); ok { // all but host, path and mode is taken from there
+		settings = extra
+	}
+	if _, own := settings["h2Params"]; !own {
+		settings["h2Params"] = smallH2Params()
+	}
+	download, _ := settings["downloadSettings"].(map[string]any)
+	for _, name := range []string{"xhttpSettings", "splithttpSettings"} { // the second is its old name
+		if nested, ok := download[name].(map[string]any); ok {
+			boundH2Buffers(nested)
+		}
+	}
+}
+
 func buildStreamSettings(p Profile, xhttpMode string, smallRAM bool) (map[string]any, error) {
 	stream := map[string]any{
 		"network": p.Network,
@@ -552,8 +570,8 @@ func buildStreamSettings(p Profile, xhttpMode string, smallRAM bool) (map[string
 		if mode != "" {
 			xhttpSettings["mode"] = mode
 		}
-		if _, own := xhttpSettings["h2Params"]; smallRAM && !own {
-			xhttpSettings["h2Params"] = smallH2Params()
+		if smallRAM {
+			boundH2Buffers(xhttpSettings)
 		}
 		stream["xhttpSettings"] = xhttpSettings
 	default:

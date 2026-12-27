@@ -880,22 +880,22 @@ their next check after half an hour. A run comes to some 75 checks of 1.2 s
 each. With the capture off, the results are the same but for the hello that is
 acknowledged and never answered: that site stays closed.
 
-**On a real router** (aarch64, kernel 4.9-ndm, hardware NAT on, the capture on),
-2026-12-27, as a separate program next to the running v0.32.133:
+**On a real router** (aarch64, KeeneticOS 5.2, the capture on), 2026-12-27, as a
+separate program next to the running v0.32.133:
 
 - 65 addresses that v0.32.133 had confirmed, tried directly: 22 freeze, after
   packet 18 to 27; 10 do not accept a connection; 4 swallow the hello; 14 work;
   15 cannot be told without a name, most of them because the server refuses a
   hello that has none.
-- 15 minutes of deciding what to do, without doing it: 12 checks, of 0.5 s when
-  all was well. Eleven were for connections that had fallen silent, ten of them
-  merely idle. The eleventh was frozen, after 22 replies, and the check had that
+- 15 minutes of deciding what to do, without doing it: 12 checks, of 0.5 to 0.8 s
+  when all was well. Eleven were for connections that had fallen silent, ten of
+  them merely idle. The eleventh was frozen, after 22 replies, and the check had that
   in 2.8 s; v0.32.133 had that same address on probation three times that day and
   let it go again every time, twice because it could not rule out an outage. The
   twelfth cleared an address that had not answered two SYNs; v0.32.133 confirmed
   it for 6 hours.
-- The counters of accelerated connections (`[FASTNAT]` in conntrack) are up to
-  date every second.
+- The counters of connections that the system's NAT acceleration has taken over
+  (`[FASTNAT]` in conntrack) moved every second during a download.
 - A look at 700 connections takes 35 to 40 ms of processor time, more than half
   of it for the kernel to print the table. Choosing what to check adds 0.5 ms.
 

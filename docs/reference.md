@@ -585,7 +585,7 @@ keenetic-xray failover {show|set <key> <value>}
 keenetic-xray routes {list|show [name]|new <name> [entries…]|add <name> <entries…>|scan <domain>… [--add <name>]|del <name> <entries…>|rm <name>|enable <name>|disable <name>|set <name> [--iface=Proxy0|Wireguard4] [--exclusive]|apply}
 keenetic-xray routes preset {list|show <name>|add <name> [--ip] [--iface=…] [--exclusive]|sync [<name>|--all]|update}
 keenetic-xray dns {show|test|list|preset <id>[,<id>…] [--dot|--doh|--both]|set dot <ip> <sni> …|set doh <url> …|off}
-keenetic-xray transport {show|mode auto|packet-up|stream-up|stream-one|mode-clear|mss <1200..1452|auto|off>|wg {show|on|off}|tun {show|on|off|mtu}|adaptive {show|on|off|flush|list|excluded|exclude <ip|cidr>…|include <ip|cidr>…|check {on|off}}|l7sni {show|on|off|quic {off|observe|act}|stats}}
+keenetic-xray transport {show|mode auto|packet-up|stream-up|stream-one|mode-clear|mss <1200..1452|auto|off>|wg {show|on|off}|tun {show|on|off|mtu}|adaptive {show|on|off|flush|list|excluded|exclude <ip|cidr|сайт>…|include <ip|cidr|сайт>…|check {on|off}|names [on|off]}|l7sni {show|on|off|quic {off|observe|act}|stats}}
 keenetic-xray rci {show|probe [url]|enable [url]|disable|token [<токен>|clear]}
 ```
 

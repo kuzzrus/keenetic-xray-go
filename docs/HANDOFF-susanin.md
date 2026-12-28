@@ -774,7 +774,9 @@ say whether the thing was on. It is one switch now, see `🎯 Адаптивна
   switches it on should not have to know what else there is to set. The QUIC mode
   and the exclusions are left as they are. `adrt_show` says whether anything
   differs; the bot then offers `↩️ Вернуть рекомендуемые`, which is `adrt_on` once
-  more. On a router where it is on already, that does not touch xray.
+  more. On a router where it is on already, that does not touch xray, and the
+  redirect is left to the daemon's own repair: it may be missing because the
+  tunnel is dead.
 - Since then `transport adaptive on` and `off` do the same in the CLI, L7 SNI
   included (`SwitchAdaptiveOn` is shared). `transport l7sni` is still there for L7
   SNI alone.

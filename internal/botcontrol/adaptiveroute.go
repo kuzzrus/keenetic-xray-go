@@ -185,6 +185,15 @@ func (h *RouterHandler) adaptiveRouteOn(ctx context.Context) (string, error) {
 	if err := deps.Err(); err != nil {
 		return "", err
 	}
+	if h.Config.AdaptiveRoute.Enabled {
+		// On already, so this is about the settings. A redirect that is missing
+		// may have been taken out on purpose, because the tunnel is dead: put
+		// back from here, it would stay in until the tunnel recovers.
+		if h.ReconcileAdaptive != nil {
+			h.ReconcileAdaptive(ctx)
+		}
+		return h.switchAdaptiveOn(ctx, depsNotes(deps))
+	}
 	iface, _, err := adaptiveRouteLAN(ctx, h.Config)
 	if err != nil {
 		return "", err

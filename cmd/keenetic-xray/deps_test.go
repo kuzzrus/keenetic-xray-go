@@ -274,6 +274,26 @@ func TestAdaptiveRouteOn_MissingToolStopsTheSwitch(t *testing.T) {
 	}
 }
 
+// While the daemon runs, a redirect that is missing from adaptive routing that is
+// on may be missing on purpose.
+func TestRedirectIsUpToDaemon(t *testing.T) {
+	cfg := config.Default()
+	cfg.AdaptiveRoute.Enabled = true
+	depsConfigPath(t) // no daemon
+	if redirectIsUpToDaemon(cfg) {
+		t.Error("left to a daemon that does not run")
+	}
+	writePIDFile(t, os.Getpid())
+	withProcessName(t, func(int) string { return "keenetic-xray" })
+	if !redirectIsUpToDaemon(cfg) {
+		t.Error("on, with the daemon running: want it left to the daemon")
+	}
+	cfg.AdaptiveRoute.Enabled = false
+	if redirectIsUpToDaemon(cfg) {
+		t.Error("nobody else places the redirect when it is switched on")
+	}
+}
+
 // `transport adaptive on` turns on what the bot's button does, and off turns off
 // what on has turned on.
 func TestAdaptiveSwitch_SameAsInTheBot(t *testing.T) {

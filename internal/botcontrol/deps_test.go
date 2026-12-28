@@ -324,6 +324,26 @@ func TestRouterHandler_AdaptiveRouteOn_MissingToolStopsTheSwitch(t *testing.T) {
 	}
 }
 
+// Pressed while it is on already, the switch leaves the redirect to the daemon,
+// which may have taken it out because the tunnel is dead.
+func TestRouterHandler_AdaptiveRouteOn_AgainLeavesTheRedirectAlone(t *testing.T) {
+	availableRouter(t)
+	r := newDepsRig(t)
+	reconciles := 0
+	r.h.ReconcileAdaptive = func(context.Context) { reconciles++ }
+	r.h.Config.L7SNI.Enabled = true
+	r.h.Config.AdaptiveRoute = config.AdaptiveRouteConfig{Enabled: true, OKTTLHours: 24}
+
+	// There is no LAN and no iptables here: placing the rule would be an error.
+	out, err := r.h.Handle(context.Background(), Command{Action: ActionAdaptiveRouteOn})
+	if err != nil || !strings.Contains(out, "было: TTL 24 ч") {
+		t.Fatalf("err = %v, reply:\n%s", err, out)
+	}
+	if reconciles != 1 {
+		t.Errorf("the daemon's repair ran %d times, want once", reconciles)
+	}
+}
+
 // The one button brings the site names and the recommended settings along, and
 // says what it did.
 func TestRouterHandler_AdaptiveSwitchOn_BringsTheNames(t *testing.T) {

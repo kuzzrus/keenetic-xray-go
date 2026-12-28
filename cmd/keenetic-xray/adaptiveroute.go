@@ -232,18 +232,36 @@ func adaptiveRouteOn(cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
-	if err := adaptiveroute.EnsureIPSet(ctx, adaptiveRouteIPSet); err != nil {
-		return fmt.Errorf("создание ipset: %w", err)
-	}
-	if err := adaptiveroute.EnsureRedirect(ctx, adaptiveroute.RedirectOptions{
+	opts := adaptiveroute.RedirectOptions{
 		SetName:       adaptiveRouteIPSet,
 		Port:          cfg.AdaptiveRoute.EffectivePort(),
 		LANInterfaces: []string{iface},
-	}); err != nil {
-		return fmt.Errorf("установка REDIRECT: %w", err)
+	}
+	if redirectIsUpToDaemon(cfg) {
+		if !adaptiveroute.RedirectInPlace(ctx, opts) {
+			fmt.Println("правила перенаправления сейчас нет: демон поставит его сам в течение пары минут, если туннель отвечает")
+		}
+	} else {
+		if err := adaptiveroute.EnsureIPSet(ctx, adaptiveRouteIPSet); err != nil {
+			return fmt.Errorf("создание ipset: %w", err)
+		}
+		if err := adaptiveroute.EnsureRedirect(ctx, opts); err != nil {
+			return fmt.Errorf("установка REDIRECT: %w", err)
+		}
 	}
 
 	return switchAdaptiveOn(cfg, fmt.Sprintf("%s (LAN %s)", iface, subnet), bufio.NewReader(os.Stdin))
+}
+
+// redirectIsUpToDaemon: adaptive routing is on already and the daemon runs. It
+// takes the redirect out while the tunnel is dead (adaptiveRouteFailedOpen, which
+// this process cannot see) and would not take out one that is put back from here.
+func redirectIsUpToDaemon(cfg *config.Config) bool {
+	if !cfg.AdaptiveRoute.Enabled {
+		return false
+	}
+	_, err := runningDaemonPID()
+	return err == nil
 }
 
 // switchAdaptiveOn is the rest of adaptiveRouteOn, once the redirect is in place on

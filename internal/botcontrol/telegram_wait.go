@@ -171,18 +171,28 @@ func (b *TelegramBot) routerLabel(routerID string) string {
 	return routerID
 }
 
+// waitingMessage is a message, and the dialog that was open when it came, or nil.
+type waitingMessage struct {
+	msg    tgMessage
+	dialog *wizState
+}
+
 // inTurn has the messages of one chat handled one after the other, but not in the
 // loop that fetches the updates: a command may have to wait for a router, and the
-// buttons, in this chat and in others, must work meanwhile.
+// buttons, in this chat and in others, must work meanwhile. A button may open
+// another dialog while a message waits, so the one it was written for is noted now.
 func (b *TelegramBot) inTurn(ctx context.Context, msg tgMessage) {
 	chatID := msg.Chat.ID
+	b.wizardMu.Lock()
+	st := b.wizards[chatID]
+	b.wizardMu.Unlock()
 	b.laneMu.Lock()
 	defer b.laneMu.Unlock()
 	waiting, busy := b.lanes[chatID]
 	if b.lanes == nil {
-		b.lanes = map[int64][]tgMessage{}
+		b.lanes = map[int64][]waitingMessage{}
 	}
-	b.lanes[chatID] = append(waiting, msg)
+	b.lanes[chatID] = append(waiting, waitingMessage{msg, st})
 	if busy {
 		return
 	}
@@ -199,7 +209,7 @@ func (b *TelegramBot) inTurn(ctx context.Context, msg tgMessage) {
 			b.laneMu.Unlock()
 			func() {
 				defer b.survive(chatID)
-				b.handleMessage(withOrigin(ctx, origin{chat: chatID}), waiting[0])
+				b.handleMessage(withOrigin(ctx, origin{chat: chatID}), waiting[0].msg, waiting[0].dialog)
 			}()
 		}
 	}()

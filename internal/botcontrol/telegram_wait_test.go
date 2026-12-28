@@ -152,3 +152,35 @@ func TestNames_DashIsTheID(t *testing.T) {
 		t.Errorf("name = %q", got)
 	}
 }
+
+// While messages wait for a slow command, a button opens another dialog. They
+// still answer the one they were written for.
+func TestInTurn_DialogOfAWaitingMessage(t *testing.T) {
+	_, fake, store := waitBot(t, 30*time.Second)
+	mustRegister(t, store, "dacha")
+	polls(t, store, "home")
+	fake.push(1, "/restart home")
+	cmd := fetch(t, store, ActionDaemonRestart)
+	const token = "made-up-token-0123456789"
+	fake.pushCallback(1, 7, "rcitok:home")
+	waitSent(t, fake, 5*time.Second, "Токен RCI")
+	fake.pushMessage(1, 55, token)
+	fake.pushMessage(1, 56, "not for a dialog")
+	fake.pushCallback(1, 7, "rename:dacha")
+	waitSent(t, fake, 5*time.Second, "Новое имя для dacha")
+	fake.pushMessage(1, 57, "Дача")
+
+	store.RecordResult("home", Result{CommandID: cmd.ID, Output: "restarted"})
+	cmd = fetch(t, store, ActionRCIToken)
+	if len(cmd.Args) != 1 || cmd.Args[0] != token {
+		t.Errorf("args = %q", cmd.Args)
+	}
+	store.RecordResult("home", Result{CommandID: cmd.ID, Output: "saved"})
+	waitSent(t, fake, 5*time.Second, "теперь: Дача")
+	if got := store.NameFor("dacha"); got != "Дача" {
+		t.Errorf("dacha is called %q", got)
+	}
+	if got := fake.deletedIDs(); !slices.Equal(got, []int{55}) {
+		t.Errorf("deleted %v, want the message with the token alone", got)
+	}
+}

@@ -75,8 +75,8 @@ type TelegramBot struct {
 
 	notices notices
 	laneMu  sync.Mutex
-	lanes   map[int64][]tgMessage // per chat: messages that wait for the one before, see inTurn
-	screens screenSeq             // which tap each message is on, so a late answer cannot redraw a screen the operator has left
+	lanes   map[int64][]waitingMessage // per chat: messages that wait for the one before, see inTurn
+	screens screenSeq                  // which tap each message is on, so a late answer cannot redraw a screen the operator has left
 
 	routeMenuMu sync.Mutex
 	routeMenus  map[int64]routeMenu // per-chat 📍 Маршруты state: the list snapshot the buttons index into
@@ -861,23 +861,28 @@ func (b *TelegramBot) setMyCommands(ctx context.Context) error {
 	return err
 }
 
-func (b *TelegramBot) handleMessage(ctx context.Context, msg tgMessage) {
+// handleMessage takes a message, which answers dialog st if that is not nil and has
+// not ended meanwhile.
+func (b *TelegramBot) handleMessage(ctx context.Context, msg tgMessage, st *wizState) {
 	if !b.AllowedChats[msg.Chat.ID] {
 		return // silently ignore -- do not reveal that this bot exists to unlisted chats
 	}
+	if !b.wizardOpen(st) {
+		st = nil
+	}
 	if msg.Document != nil {
-		if !b.handleWizardDocument(ctx, msg.Chat.ID, msg.Document) {
+		if !b.handleWizardDocument(ctx, msg.Chat.ID, st, msg.Document) {
 			b.sendMessage(ctx, msg.Chat.ID, "файл принимается только как источник профиля: сначала 🔗 Источники → выбери слот, потом пришли .conf.")
 		}
 		return
 	}
 	text := strings.TrimSpace(msg.Text)
-	if b.wizardStepIs(msg.Chat.ID, wizRCIToken) && !isCommandLine(text) {
+	if st != nil && st.step == wizRCIToken && !isCommandLine(text) {
 		// A router admin token: out of the chat history before anything
 		// else happens to it.
-		b.markSecretDeleted(msg.Chat.ID, b.deleteMessage(ctx, msg.Chat.ID, msg.MessageID))
+		st.secretDeleted = b.deleteMessage(ctx, msg.Chat.ID, msg.MessageID)
 	}
-	if b.handleWizardText(ctx, msg.Chat.ID, text) {
+	if b.handleWizardText(ctx, msg.Chat.ID, st, text) {
 		return
 	}
 	if fields := strings.Fields(text); len(fields) > 0 {

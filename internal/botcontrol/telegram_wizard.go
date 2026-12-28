@@ -23,6 +23,7 @@ type wizState struct {
 	// secretDeleted is whether the message holding a secret (wizRCIToken)
 	// was deleted from the chat -- see handleMessage.
 	secretDeleted bool
+	ended         bool // guarded by wizardMu; see wizardOpen
 }
 
 type wizStep int
@@ -42,22 +43,11 @@ const (
 	wizRCIToken     // the RCI access token for 🔌 RCI -- a secret, deleted from the chat on receipt
 )
 
-// wizardStepIs reports whether chatID's active dialog is at step.
-func (b *TelegramBot) wizardStepIs(chatID int64, step wizStep) bool {
+// wizardOpen reports whether dialog st still waits for an answer.
+func (b *TelegramBot) wizardOpen(st *wizState) bool {
 	b.wizardMu.Lock()
 	defer b.wizardMu.Unlock()
-	st, ok := b.wizards[chatID]
-	return ok && st.step == step
-}
-
-// markSecretDeleted records on chatID's dialog whether the message that
-// carried its secret was deleted.
-func (b *TelegramBot) markSecretDeleted(chatID int64, deleted bool) {
-	b.wizardMu.Lock()
-	defer b.wizardMu.Unlock()
-	if st, ok := b.wizards[chatID]; ok {
-		st.secretDeleted = deleted
-	}
+	return st != nil && !st.ended
 }
 
 func (b *TelegramBot) startAddRouterWizard(ctx context.Context, chatID int64) {
@@ -170,24 +160,22 @@ func (b *TelegramBot) wizardRCIToken(ctx context.Context, chatID int64, st *wizS
 	b.sendMessage(ctx, chatID, reply)
 }
 
-// wizardClear ends dialog st, unless a button has started another one meanwhile.
+// wizardClear ends dialog st, and not another one that a button has started meanwhile.
 func (b *TelegramBot) wizardClear(chatID int64, st *wizState) {
 	b.wizardMu.Lock()
+	st.ended = true
 	if b.wizards[chatID] == st {
 		delete(b.wizards, chatID)
 	}
 	b.wizardMu.Unlock()
 }
 
-// handleWizardText feeds one message line into a chat's active dialog.
+// handleWizardText feeds one message line into dialog st, nil for none.
 // It returns true if the message was consumed by a dialog (so the normal
 // command dispatch should be skipped). Any /command other than /cancel
 // aborts the dialog and is left for dispatch to handle.
-func (b *TelegramBot) handleWizardText(ctx context.Context, chatID int64, text string) bool {
-	b.wizardMu.Lock()
-	st, ok := b.wizards[chatID]
-	b.wizardMu.Unlock()
-	if !ok {
+func (b *TelegramBot) handleWizardText(ctx context.Context, chatID int64, st *wizState, text string) bool {
+	if st == nil {
 		return false
 	}
 
@@ -304,11 +292,8 @@ const maxConfFile = 64 << 10
 // .conf as a file instead of pasting a vpn:// link. Returns false when
 // there's no dialog wanting a document right now, so the caller can
 // reply with a generic hint instead of silently dropping the file.
-func (b *TelegramBot) handleWizardDocument(ctx context.Context, chatID int64, doc *tgDocument) bool {
-	b.wizardMu.Lock()
-	st, ok := b.wizards[chatID]
-	b.wizardMu.Unlock()
-	if !ok || st.step != wizSlotSource {
+func (b *TelegramBot) handleWizardDocument(ctx context.Context, chatID int64, st *wizState, doc *tgDocument) bool {
+	if st == nil || st.step != wizSlotSource {
 		return false
 	}
 

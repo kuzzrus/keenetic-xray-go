@@ -66,12 +66,15 @@ var (
 type steadyStateFn func(context.Context) (failover.State, bool)
 
 // watchPostUpdate runs once at daemon startup. If a self-update marker is
-// present and fresh, it waits for the daemon to reach ActivePrimary/
-// ActiveBackup *and* pass an independent live probe within
-// postUpdateWindow, and emits a single event either way: a confirmation
-// (marker cleared), or a loud "didn't come up -- откат: keenetic-xray
-// internal self-rollback" (marker kept so the command can use it).
-// Closes out when done.
+// present and fresh, it waits for the daemon to be past the pause after a
+// switch *and* pass an independent live probe within postUpdateWindow, and
+// emits a single event either way: a confirmation (marker cleared), or a loud
+// "didn't come up -- откат: keenetic-xray internal self-rollback" (marker
+// kept so the command can use it). Closes out when done.
+//
+// On which server the probe passes makes no difference. This used to wait for
+// ActivePrimary or ActiveBackup only: with primary down just then, a router
+// that worked through its backup was reported as not come up.
 //
 // The probe matters on its own, not just as a slower way to confirm what
 // state already says: State() alone was found (2026-09-20 audit) to be
@@ -118,7 +121,7 @@ func watchPostUpdate(ctx context.Context, state steadyStateFn, probe func(contex
 	logf("post-update: слежу за переходом %s → %s (до %s)", m.PrevVersion, trimV(version.Version), postUpdateWindow)
 	deadline := time.Now().Add(postUpdateWindow)
 	for {
-		if st, ran := state(ctx); ran && (st == failover.StateActivePrimary || st == failover.StateActiveBackup) {
+		if st, ran := state(ctx); ran && st != failover.StateCooldown {
 			perr := probe(ctx)
 			if perr == nil {
 				_ = selfupdate.ClearMarker(markerPath)

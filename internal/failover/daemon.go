@@ -72,7 +72,7 @@ type realActions struct {
 	tunTrippedAt atomic.Int64
 
 	// probes is the recent health-check history, appended by ProbeLive /
-	// ProbeIsolated. Only ever touched on the Run goroutine (Tick calls
+	// ProbeBoth. Only ever touched on the Run goroutine (Tick calls
 	// the probes; Snapshot copies this) so it needs no lock, same as
 	// Daemon.transitions.
 	probes []ProbeResult
@@ -92,8 +92,11 @@ type realActions struct {
 	// been tried as the ephemeral backup this episode, so
 	// RotateBackupCandidate doesn't immediately retry one that just
 	// failed, and can report the pool exhausted once every candidate has
-	// had a turn. Reset alongside backupOverride.
-	backupTried map[string]bool
+	// had a turn. backupExhausted: that has been reported, and once is
+	// enough until backup has answered again. Both reset alongside
+	// backupOverride, see endBackupEpisode.
+	backupTried     map[string]bool
+	backupExhausted bool
 	// OnBackupRotate, if set, is called by RotateBackupCandidate whenever
 	// it changes the backup candidate (from, to both non-nil) or gives up
 	// because the pool is exhausted (to == nil). Wired by Daemon to emit
@@ -125,14 +128,11 @@ func (a *realActions) RotateBackupCandidate() bool {
 	if current != nil {
 		a.backupTried[current.ImportKey()] = true
 	}
-	var primaryKey string
-	if p := a.cfg.Primary(); p != nil {
-		primaryKey = p.ImportKey()
-	}
+	primary := primaryKey(a.cfg)
 	for i := range a.cfg.Profiles {
 		p := &a.cfg.Profiles[i]
 		key := p.ImportKey()
-		if key == primaryKey || a.backupTried[key] {
+		if key == primary || a.backupTried[key] {
 			continue
 		}
 		a.backupOverride = p
@@ -141,10 +141,18 @@ func (a *realActions) RotateBackupCandidate() bool {
 		}
 		return true
 	}
-	if a.OnBackupRotate != nil {
+	if a.OnBackupRotate != nil && !a.backupExhausted {
 		a.OnBackupRotate(current, nil)
 	}
+	a.backupExhausted = true
 	return false
+}
+
+// endBackupEpisode makes the configured backup the one to use again.
+func (a *realActions) endBackupEpisode() {
+	a.backupOverride = nil
+	a.backupTried = nil
+	a.backupExhausted = false
 }
 
 func newRealActions(paths Paths, cfg *config.Config) *realActions {
@@ -162,7 +170,7 @@ func newRealActions(paths Paths, cfg *config.Config) *realActions {
 	}
 }
 
-// ProbeLive and ProbeIsolated cap the *whole* Probe call -- every URL and
+// ProbeLive and ProbeBoth cap the *whole* Probe call -- every URL and
 // retry -- at probeTimeout(), the same duration as Run's tick interval.
 // ProbeOptions.Timeout below is only a per-attempt ceiling: with several
 // fallback URLs and retries all getting their own fresh per-attempt
@@ -178,28 +186,51 @@ func (a *realActions) ProbeLive(ctx context.Context) error {
 	defer cancel()
 	start := time.Now()
 	err := xrayctl.Probe(ctx, a.probeOptions(a.socks))
-	a.recordProbe(true, start, err)
+	a.recordProbe(probeResult(true, start, err))
 	xrayctl.NoteLiveProbe(err)
 	return err
 }
 
-func (a *realActions) ProbeIsolated(ctx context.Context) error {
+// ProbeBoth asks the two at the same time: with both servers down, one after
+// the other would make for a Tick of twice the length.
+func (a *realActions) ProbeBoth(ctx context.Context) (live, isolated error) {
 	ctx, cancel := context.WithTimeout(ctx, a.probeTimeout())
 	defer cancel()
 	start := time.Now()
-	err := xrayctl.Probe(ctx, a.probeOptions(fmt.Sprintf("127.0.0.1:%d", a.cfg.Failover.PretestPort)))
-	a.recordProbe(false, start, err)
-	return err
+	pretest := a.probeOptions(fmt.Sprintf("127.0.0.1:%d", a.cfg.Failover.PretestPort))
+	var isolatedResult ProbeResult
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		isolated = xrayctl.Probe(ctx, pretest)
+		isolatedResult = probeResult(false, start, isolated)
+	}()
+	live = xrayctl.Probe(ctx, a.probeOptions(a.socks))
+	liveResult := probeResult(true, start, live)
+	xrayctl.NoteLiveProbe(live)
+	<-done
+	// The live one last, for lastProbeReason: what it says decides more often.
+	a.recordProbe(isolatedResult)
+	a.recordProbe(liveResult)
+	return live, isolated
 }
 
-func (a *realActions) recordProbe(live bool, start time.Time, err error) {
-	a.probes = append(a.probes, ProbeResult{
+// probeResult is for right after the probe: the time it took ends here.
+func probeResult(live bool, start time.Time, err error) ProbeResult {
+	return ProbeResult{
 		At:      start,
 		Live:    live,
 		OK:      err == nil,
 		Latency: time.Since(start),
 		Reason:  classifyProbeErr(err),
-	})
+	}
+}
+
+func (a *realActions) recordProbe(r ProbeResult) {
+	if r.Live && r.OK {
+		a.backupExhausted = false
+	}
+	a.probes = append(a.probes, r)
 	if len(a.probes) > maxProbes {
 		a.probes = a.probes[len(a.probes)-maxProbes:]
 	}
@@ -207,7 +238,7 @@ func (a *realActions) recordProbe(live bool, start time.Time, err error) {
 
 // lastProbeReason returns the Reason of the most recent probe if it
 // failed, "" otherwise. recordTransition calls this right after a probe
-// failure is what triggered the transition (ProbeLive/ProbeIsolated append
+// failure is what triggered the transition (ProbeLive/ProbeBoth append
 // to probes synchronously, in the same Tick, before the state machine
 // acts on the error) -- so the last entry is always the one responsible.
 func (a *realActions) lastProbeReason() string {
@@ -354,8 +385,7 @@ func (a *realActions) SwitchLiveTo(ctx context.Context, role Role) error {
 		// episode RotateBackupCandidate might have been mid-way through
 		// is over; the next time backup is needed it should start fresh
 		// from the actually-configured one, not a stale substitute.
-		a.backupOverride = nil
-		a.backupTried = nil
+		a.endBackupEpisode()
 	}
 	if profile == nil {
 		return fmt.Errorf("no %s profile configured", role)
@@ -545,9 +575,10 @@ type Daemon struct {
 	// as transitions below, so this needs no lock.
 	ticker *time.Ticker
 
-	startedAt   time.Time
-	transitions []Transition // bounded history, oldest first; appended on the Run goroutine only
-	events      chan Event   // buffered; non-blocking sends, dropped if full
+	startedAt     time.Time
+	transitions   []Transition // bounded history, oldest first; appended on the Run goroutine only
+	leftPrimaryAt time.Time    // when primary was last left, zero while the machine is on it; same goroutine
+	events        chan Event   // buffered; non-blocking sends, dropped if full
 
 	// crash-loop detection; touched only on the production Supervisor's
 	// goroutine (via noteXrayCrash), so no lock.
@@ -561,6 +592,7 @@ type Transition struct {
 	At   time.Time
 	From State
 	To   State
+	Wait time.Duration // how long primary is left alone from here on; 0 = it is tested right away
 }
 
 // EventKind tags a Daemon Event.
@@ -581,8 +613,8 @@ const (
 	// EventBackupRotated: the ephemeral pool fallback (see realActions'
 	// own doc comment) changed which profile plays backup because the
 	// previous one failed its own live health check, or gave up because
-	// every pool candidate has already been tried this episode. Detail
-	// carries a ready Russian description either way, same as
+	// every pool candidate has already been tried this episode (reported
+	// once). Detail carries a ready Russian description either way, same as
 	// EventXrayCrashLoop.
 	EventBackupRotated
 	// EventTunSuspended: production xray crashed right after the TUN
@@ -603,9 +635,10 @@ const (
 type Event struct {
 	At     time.Time
 	Kind   EventKind
-	From   State  // EventFailover
-	To     State  // EventFailover
-	Detail string // EventXrayCrashLoop: e.g. "5 раз за 5 мин"; EventFailover: probe failure reason, see above
+	From   State         // EventFailover
+	To     State         // EventFailover
+	Wait   time.Duration // EventFailover: see Transition
+	Detail string        // EventXrayCrashLoop: e.g. "5 раз за 5 мин"; EventFailover: probe failure reason, see above
 }
 
 // crashLoopCount / crashLoopWindow: this many production-xray crashes
@@ -616,8 +649,9 @@ const (
 )
 
 // maxTransitions bounds the in-memory history: it feeds `status` output
-// and push notifications, it is not an audit log.
-const maxTransitions = 20
+// and push notifications, it is not an audit log. An outage makes for six or
+// seven, and `status` counts those of the last hour.
+const maxTransitions = 60
 
 // maxProbes bounds the recent health-check history kept for `doctor`, so
 // an operator can see *why* primary was judged down (timeout vs refused
@@ -707,7 +741,7 @@ func (d *Daemon) noteBackupRotate(from, to *config.Profile) {
 	}
 	if to == nil {
 		d.emit(Event{At: time.Now(), Kind: EventBackupRotated,
-			Detail: fmt.Sprintf("%s недоступен, весь пул подписки уже испробован — остаюсь на нём", fromName)})
+			Detail: fmt.Sprintf("%s недоступен, других серверов на замену нет — вернусь на primary, как только он ответит", fromName)})
 		return
 	}
 	d.emit(Event{At: time.Now(), Kind: EventBackupRotated,
@@ -722,12 +756,31 @@ func shortWindow(d time.Duration) string {
 }
 
 func (d *Daemon) recordTransition(from, to State) {
-	now := time.Now()
-	d.transitions = append(d.transitions, Transition{At: now, From: from, To: to})
+	now, wait, reason := time.Now(), d.machine.waitLeft(), d.actions.lastProbeReason()
+	if from == StateActivePrimary {
+		d.leftPrimaryAt = now
+	} else if to == StateActivePrimary {
+		d.leftPrimaryAt = time.Time{}
+	}
+	d.transitions = append(d.transitions, Transition{At: now, From: from, To: to, Wait: wait})
 	if len(d.transitions) > maxTransitions {
 		d.transitions = d.transitions[len(d.transitions)-maxTransitions:]
 	}
-	d.emit(Event{At: now, Kind: EventFailover, From: from, To: to, Detail: d.actions.lastProbeReason()})
+	d.emit(Event{At: now, Kind: EventFailover, From: from, To: to, Wait: wait, Detail: reason})
+
+	line := fmt.Sprintf("%s failover: %s -> %s", now.Format("15:04:05"), from, to)
+	if from != StateCooldown { // the way into it has said the rest
+		if reason != "" {
+			line += " (" + reason + ")"
+		}
+		if wait > 0 {
+			line += fmt.Sprintf(", primary is left alone for %s", wait.Round(time.Second))
+		}
+		if n := d.machine.relapses; wait > 0 && n > 0 {
+			line += fmt.Sprintf(" (failed again soon after a return, %d in a row)", n)
+		}
+	}
+	fmt.Println(line)
 }
 
 // emit does a non-blocking send on the events channel -- a full buffer
@@ -760,6 +813,10 @@ type Snapshot struct {
 	StartedAt   time.Time // time.Since(StartedAt) is uptime
 	Transitions []Transition
 	Probes      []ProbeResult // recent health-check history, newest last
+
+	LeftPrimaryAt time.Time     // when primary was last left; zero while the machine is on it
+	Wait          time.Duration // on backup, and primary is left alone for that much longer; 0 = it is live or being tested
+	Relapses      int           // how often in a row primary failed again soon after a return; 0 with a Wait: the operator's own switch
 }
 
 // Snapshot reads State, LiveRole, StartedAt, the transition history and
@@ -776,6 +833,11 @@ func (d *Daemon) Snapshot(ctx context.Context) (Snapshot, bool) {
 		copy(s.Transitions, d.transitions)
 		s.Probes = make([]ProbeResult, len(d.actions.probes))
 		copy(s.Probes, d.actions.probes)
+		s.LeftPrimaryAt = d.leftPrimaryAt
+		s.Relapses = d.machine.relapses
+		if s.State != StateTestingRecovery {
+			s.Wait = d.machine.waitLeft()
+		}
 	})
 	return s, ran
 }
@@ -829,14 +891,13 @@ func (d *Daemon) ForceSwitch(ctx context.Context, role Role) error {
 			// An explicit operator "run on backup now" always means the
 			// actually-configured backup, never a leftover pool
 			// substitute from an earlier automatic episode.
-			d.actions.backupOverride = nil
-			d.actions.backupTried = nil
+			d.actions.endBackupEpisode()
 		}
 		if switchErr = d.actions.SwitchLiveTo(ctx, role); switchErr != nil {
 			return
 		}
+		_ = d.actions.StopIsolatedPretest(ctx) // not needed on primary, nor on backup until the wait is over
 		if role == RolePrimary {
-			_ = d.actions.StopIsolatedPretest(ctx)
 			d.machine.forcePrimary()
 		} else {
 			d.machine.forceBackup()
@@ -859,7 +920,7 @@ func (d *Daemon) ForceSwitch(ctx context.Context, role Role) error {
 // contract didn't need to change, since it was always written to accept
 // an independent fresh in the first place. Two derived fields that are
 // otherwise only computed at startup get refreshed too:
-// realActions.socks (the SOCKS address ProbeLive/ProbeIsolated dial,
+// realActions.socks (the SOCKS address ProbeLive/ProbeBoth dial,
 // cached from Failover.SOCKSPort) and Machine's own copy of the tunable
 // failure/recovery counts. Then, as long as a primary is configured
 // (Run refuses to start at all without one, so this is really just
@@ -881,16 +942,17 @@ func (d *Daemon) ForceSwitch(ctx context.Context, role Role) error {
 // to answer (e.g. a reload signal arrived before Run started, or
 // after it returned).
 //
-// Not handled: a pretest instance already running (StateTestingRecovery
-// or later) keeps probing the pre-reload primary until the state
-// machine's own next cycle rebuilds it (StartIsolatedPretest runs fresh
-// on every tickActiveBackup/tickTestingRecovery) -- bounded, minor
-// staleness rather than a correctness problem, not worth the extra
-// complexity of reaching into an in-progress pretest here too.
+// A pretest instance that is running gets the fresh config as well. It used
+// to keep the server it was started with: when the provider gave a primary
+// that had gone down a new address, the subscription brought it here, and the
+// daemon went on testing the old one, for as long as that stayed down.
 func (d *Daemon) ReloadConfig(ctx context.Context, fresh *config.Config) bool {
 	return d.do(ctx, func(ctx context.Context) {
-		tunBefore := d.cfg.TunTransport
+		tunBefore, primaryBefore := d.cfg.TunTransport, primaryKey(d.cfg)
 		*d.cfg = *fresh
+		if primaryKey(d.cfg) != primaryBefore {
+			d.machine.primaryReplaced()
+		}
 		if d.cfg.TunTransport != tunBefore {
 			d.actions.tunTrippedAt.Store(0) // an operator's change of the transport is a fresh attempt
 		}
@@ -908,12 +970,23 @@ func (d *Daemon) ReloadConfig(ctx context.Context, fresh *config.Config) bool {
 		// if the operator just repointed backup (🔗 Источники, sub_set*),
 		// that new choice should apply immediately, not the profile a
 		// prior "both slots down" episode happened to land on.
-		d.actions.backupOverride = nil
-		d.actions.backupTried = nil
+		d.actions.endBackupEpisode()
 		if d.cfg.Primary() != nil {
 			_ = d.actions.SwitchLiveTo(ctx, d.actions.liveRole)
+			if d.actions.pretest != nil {
+				d.machine.isolatedSuccesses = 0
+				_ = d.actions.StartIsolatedPretest(ctx)
+			}
 		}
 	})
+}
+
+// primaryKey tells which server is primary, "" without one.
+func primaryKey(cfg *config.Config) string {
+	if p := cfg.Primary(); p != nil {
+		return p.ImportKey()
+	}
+	return ""
 }
 
 // SetProxyInUse installs the check that tells whether Keenetic's Proxy

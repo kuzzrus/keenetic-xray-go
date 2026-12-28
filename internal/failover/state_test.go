@@ -38,8 +38,10 @@ type fakeActions struct {
 	rotateCalls  int
 }
 
-func (f *fakeActions) ProbeLive(context.Context) error     { return f.liveErr }
-func (f *fakeActions) ProbeIsolated(context.Context) error { return f.isolatedErr }
+func (f *fakeActions) ProbeLive(context.Context) error { return f.liveErr }
+func (f *fakeActions) ProbeBoth(context.Context) (live, isolated error) {
+	return f.liveErr, f.isolatedErr
+}
 
 func (f *fakeActions) RotateBackupCandidate() bool {
 	f.rotateCalls++
@@ -219,7 +221,7 @@ func TestMachine_TestingRecoveryRotateSwitchFailure_StaysTestingRecovery(t *test
 	m := NewMachine(testConfig(), actions, newFakeClock(), StateTestingRecovery)
 	ctx := context.Background()
 
-	actions.liveErr = errProbe
+	actions.liveErr, actions.isolatedErr = errProbe, errProbe
 	m.Tick(ctx) // failure 1
 	m.Tick(ctx) // failure 2
 	m.Tick(ctx) // failure 3 -> rotates, attempts the switch, which fails
@@ -292,7 +294,7 @@ func TestMachine_TestingRecovery_BackupFailureRotatesCandidate(t *testing.T) {
 	m := NewMachine(testConfig(), actions, newFakeClock(), StateTestingRecovery)
 	ctx := context.Background()
 
-	actions.liveErr = errProbe
+	actions.liveErr, actions.isolatedErr = errProbe, errProbe
 	m.Tick(ctx) // failure 1
 	assertState(t, m, StateTestingRecovery)
 	m.Tick(ctx) // failure 2
@@ -315,17 +317,16 @@ func TestMachine_TestingRecovery_BackupFailureRotatesCandidate(t *testing.T) {
 }
 
 // TestMachine_TestingRecovery_BackupFailureExhaustedPoolJustKeepsRetrying
-// covers the other branch: no untried candidate left in the pool. Nothing
-// dramatic happens -- it just keeps retrying the same (still broken)
-// connection on the normal cadence, exactly like before this feature
-// existed, rather than looping forever calling SwitchLiveTo on a pool
-// that's already exhausted.
+// covers the other branch: no untried candidate left in the pool, and
+// primary down as well. Nothing dramatic happens -- it just keeps asking
+// both on the normal cadence, rather than looping forever calling
+// SwitchLiveTo on a pool that's already exhausted.
 func TestMachine_TestingRecovery_BackupFailureExhaustedPoolJustKeepsRetrying(t *testing.T) {
 	actions := &fakeActions{rotateResult: false}
 	m := NewMachine(testConfig(), actions, newFakeClock(), StateTestingRecovery)
 	ctx := context.Background()
 
-	actions.liveErr = errProbe
+	actions.liveErr, actions.isolatedErr = errProbe, errProbe
 	m.Tick(ctx)
 	m.Tick(ctx)
 	m.Tick(ctx) // 3rd failure -> tries to rotate, pool is exhausted
@@ -355,11 +356,11 @@ func TestMachine_TestingRecovery_BackupFlapResistance(t *testing.T) {
 	ctx := context.Background()
 
 	actions.liveErr = errProbe
-	m.Tick(ctx) // failure 1
-	m.Tick(ctx) // failure 2
-	actions.liveErr = nil
 	actions.isolatedErr = errProbe // stay in TestingRecovery -- don't also trip the isolated-success path
-	m.Tick(ctx)                    // success -> resets backupFailures
+	m.Tick(ctx)                    // failure 1
+	m.Tick(ctx)                    // failure 2
+	actions.liveErr = nil
+	m.Tick(ctx) // success -> resets backupFailures
 	actions.liveErr = errProbe
 	m.Tick(ctx) // failure 1 (again)
 	m.Tick(ctx) // failure 2 (again)

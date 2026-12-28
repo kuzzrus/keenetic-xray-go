@@ -499,7 +499,7 @@ func TestFailoverConfig_CopiesFromConfigPackage(t *testing.T) {
 // times CheckIntervalSeconds. Since Daemon.Run is one goroutine that
 // also services Snapshot/ForceSwitch between ticks (and the bot-control
 // agent's heartbeat reads Snapshot), a slow Tick delayed everything else
-// the daemon does. ProbeLive/ProbeIsolated now wrap the whole call in a
+// the daemon does. ProbeLive/ProbeBoth now wrap the whole call in a
 // context.WithTimeout(ctx, probeTimeout()) -- this proves that actually
 // bounds it, using a retry/fallback config that would take 30+ seconds
 // if that wrap were removed.
@@ -572,7 +572,7 @@ func TestClassifyProbeErr(t *testing.T) {
 func TestRecordProbe_BoundsHistory(t *testing.T) {
 	a := &realActions{}
 	for i := 0; i < maxProbes+15; i++ {
-		a.recordProbe(true, time.Now(), nil)
+		a.recordProbe(probeResult(true, time.Now(), nil))
 	}
 	if len(a.probes) != maxProbes {
 		t.Errorf("probes len = %d, want it capped at %d", len(a.probes), maxProbes)
@@ -581,8 +581,8 @@ func TestRecordProbe_BoundsHistory(t *testing.T) {
 
 func TestRecordTransition_AttachesLastProbeReason(t *testing.T) {
 	a := &realActions{}
-	a.recordProbe(true, time.Now(), errors.New("probe request failed: dial tcp: i/o timeout"))
-	d := &Daemon{actions: a, events: make(chan Event, 1)}
+	a.recordProbe(probeResult(true, time.Now(), errors.New("probe request failed: dial tcp: i/o timeout")))
+	d := &Daemon{actions: a, machine: NewMachine(Config{}, a, nil, StateActivePrimary), events: make(chan Event, 1)}
 
 	d.recordTransition(StateActivePrimary, StateCooldown)
 
@@ -597,7 +597,7 @@ func TestRecordTransition_AttachesLastProbeReason(t *testing.T) {
 
 	// A transition not triggered by a probe failure (the last probe was
 	// OK) carries no Detail.
-	a.recordProbe(true, time.Now(), nil)
+	a.recordProbe(probeResult(true, time.Now(), nil))
 	d.recordTransition(StateConfirmingRecovery, StateCooldown)
 	select {
 	case ev := <-d.events:

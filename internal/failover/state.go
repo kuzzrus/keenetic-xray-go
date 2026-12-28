@@ -1,11 +1,13 @@
 // Package failover implements the primary/backup VLESS failover state
 // machine: fail away from primary on 3 consecutive live-probe failures,
 // and fail back only after 3 consecutive successes against an isolated,
-// zero-risk pretest instance plus a live confirmation check. While
-// backup itself is carrying traffic, its own live health is checked too
-// (not just primary's recovery) -- FailuresRequired consecutive failures
-// there rotate to a different pool candidate instead of just sitting on
-// a dead connection, see realActions.RotateBackupCandidate.
+// zero-risk pretest instance plus a live confirmation check. A primary
+// that keeps failing soon after each return gets its next chance later
+// every time (see Machine.primaryLost). While backup itself is carrying
+// traffic, its own live health is checked too (not just primary's
+// recovery) -- FailuresRequired consecutive failures there rotate to a
+// different pool candidate instead of just sitting on a dead connection,
+// see realActions.RotateBackupCandidate.
 package failover
 
 import (
@@ -34,11 +36,11 @@ type State int
 const (
 	// StateActivePrimary: primary is live; probing it directly.
 	StateActivePrimary State = iota
-	// StateActiveBackup: backup is live, not currently retrying recovery.
-	// Reached either right after a failed recovery confirmation or by an
-	// explicit operator switch to backup; either way a
-	// RollbackBackoffSeconds timer must elapse before recovery testing
-	// (re)starts.
+	// StateActiveBackup: backup is live and primary is left alone until
+	// backoffUntil: it failed again soon after a return, or right in the
+	// confirmation of one, or the operator switched to backup. The wait is
+	// only worth it on a backup that works, so that one is probed here every
+	// tick; once it fails too, recovery testing starts early.
 	StateActiveBackup
 	// StateTestingRecovery: backup is live -- its own health is probed
 	// every tick, same as primary's while ActivePrimary -- and an
@@ -80,8 +82,9 @@ func (s State) String() string {
 type Actions interface {
 	// ProbeLive runs one health check against the currently-live production proxy.
 	ProbeLive(ctx context.Context) error
-	// ProbeIsolated runs one health check against the isolated recovery-pretest instance.
-	ProbeIsolated(ctx context.Context) error
+	// ProbeBoth runs one health check against the live production proxy and,
+	// at the same time, one against the isolated recovery-pretest instance.
+	ProbeBoth(ctx context.Context) (live, isolated error)
 	// SwitchLiveTo points the production proxy at the given profile and restarts it.
 	SwitchLiveTo(ctx context.Context, role Role) error
 	// StartIsolatedPretest brings up the throwaway instance that tests primary.
@@ -121,6 +124,15 @@ type Config struct {
 	RollbackBackoffSeconds    int
 }
 
+// relapseWindow is how soon after coming back to primary the next outage
+// still belongs to the same trouble: a server under attack drops out every
+// few minutes, for hours.
+const relapseWindow = time.Hour
+
+// maxWaitDoublings caps the wait for such a primary at four times
+// RollbackBackoffSeconds: 5, 10, and then 20 minutes every time by default.
+const maxWaitDoublings = 2
+
 // Machine is the failover state machine. It holds no goroutine or timer of
 // its own; a driver (Daemon, in daemon.go) calls Tick once per health-check
 // interval.
@@ -133,11 +145,13 @@ type Machine struct {
 
 	consecutiveFailures int       // ActivePrimary: consecutive live-probe failures
 	isolatedSuccesses   int       // TestingRecovery: consecutive isolated-probe successes
-	backupFailures      int       // TestingRecovery: consecutive live-probe failures against whatever's currently playing backup
+	backupFailures      int       // ActiveBackup, TestingRecovery: consecutive live-probe failures against whatever's currently playing backup
 	confirmFailures     int       // ConfirmingRecovery: consecutive live-probe failures since the recovery switch
 	cooldownRemaining   int       // Cooldown: ticks left
 	cooldownNext        State     // Cooldown: state to enter once it elapses
-	backoffUntil        time.Time // ActiveBackup: don't retry recovery testing before this
+	backoffUntil        time.Time // on backup: leave primary alone until then, as long as backup works
+	returnedAt          time.Time // when production last came back to primary by itself; zero after an operator's switch to it
+	relapses            int       // how often in a row primary failed again within relapseWindow of a return
 
 	onTransition func(from, to State) // nil, or a sink for state changes (Daemon records history + emits events); also used by tests
 }
@@ -196,6 +210,11 @@ func (m *Machine) tickActivePrimary(ctx context.Context) {
 			// below already uses.
 			return
 		}
+		m.primaryLost()
+		if m.waiting() {
+			m.enterCooldown(StateActiveBackup)
+			return
+		}
 		_ = m.actions.StartIsolatedPretest(ctx)
 		m.enterCooldown(StateTestingRecovery)
 		return
@@ -204,8 +223,17 @@ func (m *Machine) tickActivePrimary(ctx context.Context) {
 }
 
 func (m *Machine) tickActiveBackup(ctx context.Context) {
-	if m.clock.Now().Before(m.backoffUntil) {
-		return // still waiting out the post-rollback backoff
+	if m.waiting() {
+		if err := m.actions.ProbeLive(ctx); err == nil {
+			m.backupFailures = 0
+			return
+		}
+		m.backupFailures++
+		if m.backupFailures < m.cfg.FailuresRequired {
+			return
+		}
+		// Backup is down as well. backupFailures stays as it is, so the
+		// next failure in TestingRecovery already looks for another one.
 	}
 	_ = m.actions.StartIsolatedPretest(ctx)
 	m.isolatedSuccesses = 0
@@ -214,59 +242,70 @@ func (m *Machine) tickActiveBackup(ctx context.Context) {
 
 func (m *Machine) tickTestingRecovery(ctx context.Context) {
 	// Backup is what's actually carrying traffic right now -- check it's
-	// still alive before (and independent of) whether primary has
-	// recovered. Unlike ActivePrimary's equivalent check, a failure here
-	// doesn't just count and wait: once it hits FailuresRequired, there's
-	// somewhere useful to go (a different pool candidate, if one hasn't
-	// been tried yet this episode) rather than only ever retrying the
-	// same connection that just failed.
-	if err := m.actions.ProbeLive(ctx); err != nil {
+	// still alive, independent of whether primary has recovered. And the
+	// other way round: a primary that answers is the way out of a dead
+	// backup, so it has to be asked then as well.
+	live, isolated := m.actions.ProbeBoth(ctx)
+
+	if live != nil {
 		m.backupFailures++
-		if m.backupFailures >= m.cfg.FailuresRequired {
-			m.backupFailures = 0
-			if m.actions.RotateBackupCandidate() {
-				if err := m.actions.SwitchLiveTo(ctx, RoleBackup); err != nil {
-					// FAIL-02: RotateBackupCandidate already marked this
-					// candidate tried regardless (its own bookkeeping, a
-					// separate concern), but don't spend a cooldown cycle
-					// on a switch that didn't happen -- stay in
-					// TestingRecovery (already the current state, so
-					// nothing here was misreported) and let backupFailures
-					// (already reset above) accumulate again naturally.
-					return
-				}
-				m.enterCooldown(StateTestingRecovery)
-			}
-			// Pool exhausted (or nothing to rotate to): RotateBackupCandidate
-			// already reported that on its own (see realActions.
-			// OnBackupRotate) -- nothing left to do here but keep retrying
-			// the same still-broken connection on the normal cadence,
-			// exactly like before this rotation existed.
+	} else {
+		m.backupFailures = 0
+		if m.waiting() {
+			// Here before the time only because backup had failed. It works
+			// again, or another one from the pool does.
+			_ = m.actions.StopIsolatedPretest(ctx)
+			m.transitionTo(StateActiveBackup)
+			return
 		}
+	}
+
+	if isolated != nil {
+		m.isolatedSuccesses = 0
+	} else {
+		m.isolatedSuccesses++
+	}
+	if m.isolatedSuccesses >= m.cfg.RecoverySuccessesRequired {
+		m.isolatedSuccesses = 0
+		if err := m.actions.SwitchLiveTo(ctx, RolePrimary); err != nil {
+			return // couldn't even switch; try again next tick
+		}
+		_ = m.actions.StopIsolatedPretest(ctx)
+		m.backoffUntil = time.Time{}
+
+		// Don't probe the live proxy in this same tick: xray was just
+		// restarted onto the primary config and isn't necessarily accepting
+		// connections yet. Confirm over the next few ticks instead.
+		m.confirmFailures = 0
+		m.transitionTo(StateConfirmingRecovery)
+		return
+	}
+
+	// Unlike ActivePrimary's equivalent check, a failure of backup doesn't
+	// just count and wait: once it hits FailuresRequired, there's somewhere
+	// useful to go (a different pool candidate, if one hasn't been tried yet
+	// this episode) rather than only ever retrying the same connection that
+	// just failed.
+	if m.backupFailures < m.cfg.FailuresRequired {
 		return
 	}
 	m.backupFailures = 0
-
-	if err := m.actions.ProbeIsolated(ctx); err != nil {
-		m.isolatedSuccesses = 0
-		return
+	if m.actions.RotateBackupCandidate() {
+		if err := m.actions.SwitchLiveTo(ctx, RoleBackup); err != nil {
+			// FAIL-02: RotateBackupCandidate already marked this
+			// candidate tried regardless (its own bookkeeping, a
+			// separate concern), but don't spend a cooldown cycle
+			// on a switch that didn't happen -- stay in
+			// TestingRecovery (already the current state, so
+			// nothing here was misreported) and let backupFailures
+			// (already reset above) accumulate again naturally.
+			return
+		}
+		m.enterCooldown(StateTestingRecovery)
 	}
-	m.isolatedSuccesses++
-	if m.isolatedSuccesses < m.cfg.RecoverySuccessesRequired {
-		return
-	}
-	m.isolatedSuccesses = 0
-
-	if err := m.actions.SwitchLiveTo(ctx, RolePrimary); err != nil {
-		return // couldn't even switch; try again next tick
-	}
-	_ = m.actions.StopIsolatedPretest(ctx)
-
-	// Don't probe the live proxy in this same tick: xray was just
-	// restarted onto the primary config and isn't necessarily accepting
-	// connections yet. Confirm over the next few ticks instead.
-	m.confirmFailures = 0
-	m.transitionTo(StateConfirmingRecovery)
+	// Pool exhausted (or nothing to rotate to): RotateBackupCandidate
+	// already reported that on its own (see realActions.OnBackupRotate) --
+	// nothing left to do here but keep asking both on the normal cadence.
 }
 
 func (m *Machine) tickConfirmingRecovery(ctx context.Context) {
@@ -286,12 +325,58 @@ func (m *Machine) tickConfirmingRecovery(ctx context.Context) {
 			// retry.
 			return
 		}
-		m.backoffUntil = m.clock.Now().Add(m.rollbackBackoff())
+		m.relapses++
+		m.startWait(m.relapseWait())
 		m.transitionTo(StateActiveBackup)
 		return
 	}
 	m.confirmFailures = 0
+	m.returnedAt = m.clock.Now()
 	m.enterCooldown(StateActivePrimary)
+}
+
+// primaryLost decides how long production stays on backup now that primary
+// has failed. After a first outage it goes back as soon as primary answers
+// again. When that return didn't last, it costs more than it brings: each one
+// is two restarts of xray, which cut every open connection. So the more often
+// that happens in a row, the later the next try.
+func (m *Machine) primaryLost() {
+	if m.justReturned() {
+		m.relapses++
+	} else {
+		m.relapses = 0
+	}
+	m.startWait(m.relapseWait())
+}
+
+// justReturned reports whether production came back to primary within
+// relapseWindow.
+func (m *Machine) justReturned() bool {
+	return !m.returnedAt.IsZero() && m.clock.Now().Sub(m.returnedAt) < relapseWindow
+}
+
+// relapseWait is how long a primary that failed `relapses` times in a row is
+// left alone.
+func (m *Machine) relapseWait() time.Duration {
+	if m.relapses == 0 {
+		return 0
+	}
+	return m.rollbackBackoff() << min(m.relapses-1, maxWaitDoublings)
+}
+
+func (m *Machine) startWait(d time.Duration) {
+	m.backoffUntil = m.clock.Now().Add(d)
+	m.backupFailures = 0
+}
+
+// waiting reports whether primary is to be left alone for now.
+func (m *Machine) waiting() bool { return m.waitLeft() > 0 }
+
+func (m *Machine) waitLeft() time.Duration {
+	if m.backoffUntil.IsZero() {
+		return 0
+	}
+	return max(0, m.backoffUntil.Sub(m.clock.Now()))
 }
 
 func (m *Machine) tickCooldown() {
@@ -327,25 +412,45 @@ func (m *Machine) rollbackBackoff() time.Duration {
 
 // forcePrimary handles an explicit operator command (CLI/bot) to run on
 // primary now, bypassing the failure-counting logic. It clears the
-// failure/success counters and any pending rollback backoff so nothing
-// defers the switch.
+// failure/success counters and any pending wait so nothing defers the
+// switch, and starts the count of its outages anew.
 func (m *Machine) forcePrimary() {
 	m.consecutiveFailures = 0
 	m.isolatedSuccesses = 0
 	m.confirmFailures = 0
+	m.forgetOutages()
 	m.backoffUntil = time.Time{}
 	m.transitionTo(StateActivePrimary)
 }
 
 // forceBackup handles an explicit operator command to run on backup now.
-// Unlike forcePrimary it arms the rollback backoff (RollbackBackoffSeconds
-// from now) rather than clearing it, so the next Tick doesn't immediately
-// start probing primary for automatic recovery and undo a deliberate
-// operator choice. Once the backoff elapses, normal auto-recovery resumes.
+// Unlike forcePrimary it arms the wait (RollbackBackoffSeconds from now, or
+// what is left of a longer one) rather than clearing it, so the next Tick
+// doesn't immediately start probing primary for automatic recovery and undo
+// a deliberate operator choice. Once it is over, normal auto-recovery
+// resumes.
 func (m *Machine) forceBackup() {
 	m.consecutiveFailures = 0
 	m.isolatedSuccesses = 0
 	m.confirmFailures = 0
-	m.backoffUntil = m.clock.Now().Add(m.rollbackBackoff())
+	if !m.waiting() && !m.justReturned() {
+		m.relapses = 0 // primary has long been fine: this is about something else
+	}
+	m.startWait(max(m.rollbackBackoff(), m.waitLeft()))
 	m.transitionTo(StateActiveBackup)
+}
+
+// primaryReplaced is for a config that names another server as primary: the
+// outages were the old one's, and so is a wait because of them. A wait of the
+// operator's own (forceBackup) stays.
+func (m *Machine) primaryReplaced() {
+	if m.relapses > 0 {
+		m.backoffUntil = time.Time{}
+	}
+	m.forgetOutages()
+}
+
+func (m *Machine) forgetOutages() {
+	m.relapses = 0
+	m.returnedAt = time.Time{}
 }

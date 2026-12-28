@@ -262,7 +262,7 @@ func TestRouterHandler_Status_RichFields(t *testing.T) {
 	if err := d.ForceSwitch(context.Background(), failover.RoleBackup); err != nil {
 		t.Fatalf("ForceSwitch: %v", err)
 	}
-	waitStatus(t, h, "в эфире: backup", "последнее переключение:")
+	waitStatus(t, h, "в эфире: backup", "последнее переключение:", "⏳ на backup ещё 5 мин, потом проверю primary")
 }
 
 // waitStatus polls ActionStatus until its output contains every wanted

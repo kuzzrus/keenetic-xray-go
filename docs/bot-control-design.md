@@ -83,8 +83,11 @@ switch back → confirm → cooldown), but only two are forwarded --
 `⚡ primary недоступен — уход на backup` and `✅ primary восстановился
 (был на backup N)`. The churn in between is dropped; the goroutine keeps
 the drop time to compute that "N". A failed recovery forwards
-`⚡ откат на backup — primary не удержался` instead of the recovery
-line.
+`⚡ откат на backup на 5 мин — primary не удержался` instead of the recovery
+line, and a primary that failed again soon after a return
+`⚡ primary снова недоступен — уход на backup на 10 мин`: how long it is left
+alone grows with every time (`Event.Wait`). `status` shows what is left of it:
+`⏳ primary падает раз за разом: на backup ещё 7 мин, потом проверю его снова`.
 
 On the server side `NotifyEvent` then **rate-limits a flapping router**:
 `flapThreshold` (4) `failover` events inside `flapWindowDur` (15 min) →

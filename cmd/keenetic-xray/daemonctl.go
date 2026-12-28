@@ -195,16 +195,16 @@ func otherDaemonPID() int {
 // script, after a Y/n prompt. Called by applyDaemonChange only once a
 // live reload wasn't possible. Where the init script isn't present (dev
 // box, foreground use) it just prints how to start the daemon.
-func offerDaemonRestart(in *bufio.Reader) {
+func offerDaemonRestart(in *bufio.Reader) (restarting bool) {
 	if fi, err := os.Stat(initScript); err != nil || fi.IsDir() {
 		fmt.Println("запусти демон:  keenetic-xray daemon")
-		return
+		return false
 	}
 	fmt.Print("\nПерезапустить демон сейчас, чтобы применить? [Y/n]: ")
 	line, _ := in.ReadString('\n')
 	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "n") {
 		fmt.Printf("не перезапущен — применить позже:  %s restart\n", initScript)
-		return
+		return false
 	}
 	// Detached, after a beat: an rc.func-era init script's stop killed
 	// processes by name (PROCS=keenetic-xray), so a synchronous restart
@@ -217,8 +217,9 @@ func offerDaemonRestart(in *bufio.Reader) {
 	restartDetached(cmd)
 	if err := cmd.Start(); err != nil {
 		fmt.Printf("перезапуск не удался (%v) — сделай сам:  %s restart\n", err, initScript)
-		return
+		return false
 	}
 	_ = cmd.Process.Release()
 	fmt.Println("демон перезапускается…")
+	return true
 }

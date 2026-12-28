@@ -324,11 +324,13 @@ func TestRouterHandler_AdaptiveRouteOn_MissingToolStopsTheSwitch(t *testing.T) {
 	}
 }
 
-// The one button brings the site names along, and says what it did.
+// The one button brings the site names and the recommended settings along, and
+// says what it did.
 func TestRouterHandler_AdaptiveSwitchOn_BringsTheNames(t *testing.T) {
 	r := newDepsRig(t)
 	r.h.InitScript = "/bin/true"
-	r.h.Config.AdaptiveRoute.OKTTLHours, r.h.Config.L7SNI.QUIC = 12, config.L7SNIQUICObserve
+	r.h.Config.AdaptiveRoute = config.AdaptiveRouteConfig{Port: 12099, LANSubnet: "192.168.7.0/24", OKTTLHours: 12, DisableNames: true}
+	r.h.Config.L7SNI.QUIC = config.L7SNIQUICObserve
 	rules := 0
 	r.h.ReconcileL7SNI = func(context.Context) error { rules++; return nil }
 
@@ -346,13 +348,34 @@ func TestRouterHandler_AdaptiveSwitchOn_BringsTheNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !saved.AdaptiveRoute.Enabled || !saved.L7SNI.Enabled {
-		t.Errorf("saved: adaptive routing %v, names %v, want both on", saved.AdaptiveRoute.Enabled, saved.L7SNI.Enabled)
+	if want := (config.AdaptiveRouteConfig{Enabled: true, Port: 12099, LANSubnet: "192.168.7.0/24"}); saved.AdaptiveRoute != want {
+		t.Errorf("saved %+v, want %+v", saved.AdaptiveRoute, want)
 	}
-	if saved.AdaptiveRoute.OKTTLHours != 12 || saved.L7SNI.QUIC != config.L7SNIQUICObserve {
-		t.Errorf("the switch changed settings it should leave alone: %+v %+v", saved.AdaptiveRoute, saved.L7SNI)
+	if want := (config.L7SNIConfig{Enabled: true, QUIC: config.L7SNIQUICObserve}); saved.L7SNI != want {
+		t.Errorf("saved %+v, want %+v", saved.L7SNI, want)
 	}
-	if !strings.Contains(out, "включена") || !strings.Contains(out, "перезапускается") || !strings.Contains(out, "поставил ipset") || strings.Contains(out, "⚠️") {
+	if !strings.Contains(out, "включена") || !strings.Contains(out, "перезапускается") || !strings.Contains(out, "поставил ipset") ||
+		!strings.Contains(out, "было: TTL 12 ч, память на сайты откл") || strings.Contains(out, "⚠️") {
+		t.Errorf("reply:\n%s", out)
+	}
+}
+
+// Pressed on a router where it is on already, the switch only puts the settings
+// back: xray is left alone, and with it the connections through the tunnel. (The
+// rig has no daemon, so an attempt to apply anything would show in the reply.)
+func TestRouterHandler_AdaptiveSwitchOn_OnlyTheSettings(t *testing.T) {
+	r := newDepsRig(t)
+	r.h.InitScript = "/bin/true"
+	r.h.Config.L7SNI.Enabled = true
+	r.h.Config.AdaptiveRoute = config.AdaptiveRouteConfig{Enabled: true, BlockThreshold: -1}
+	out, err := r.h.switchAdaptiveOn(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved, _ := config.Load(r.h.ConfigPath); saved.AdaptiveRoute != (config.AdaptiveRouteConfig{Enabled: true}) {
+		t.Errorf("saved %+v", saved.AdaptiveRoute)
+	}
+	if !strings.Contains(out, "было: блок откл") || strings.Contains(out, "⚠️") || strings.Contains(out, "перезапускается") {
 		t.Errorf("reply:\n%s", out)
 	}
 }
@@ -431,12 +454,13 @@ func TestRouterHandler_AdaptiveSwitch_NotSavedIsNotSwitched(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.h.ConfigPath = filepath.Join(file, "c.json")
+	r.h.Config.AdaptiveRoute.OKTTLHours = 24
 
 	if _, err := r.h.switchAdaptiveOn(context.Background(), ""); err == nil {
 		t.Fatal("want the save error")
 	}
-	if r.h.Config.AdaptiveRoute.Enabled || r.h.Config.L7SNI.Enabled {
-		t.Error("left on in memory after a failed save")
+	if a := r.h.Config.AdaptiveRoute; a.Enabled || a.OKTTLHours != 24 || r.h.Config.L7SNI.Enabled {
+		t.Errorf("left in memory after a failed save: %+v, names %v", a, r.h.Config.L7SNI.Enabled)
 	}
 
 	r.h.Config.AdaptiveRoute.Enabled, r.h.Config.L7SNI.Enabled = true, true

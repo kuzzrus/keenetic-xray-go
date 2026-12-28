@@ -769,8 +769,15 @@ say whether the thing was on. It is one switch now, see `🎯 Адаптивна
 - `adrt_off` turns both off and takes the capture's rules away, but does not
   restart the daemon: failover would start over with the primary. The capture
   stays parked, without packets, until the next start.
-- TTL, block size, width cap, direct check and QUIC mode are left as they are.
-- The CLI keeps `transport adaptive on` and `transport l7sni on` apart.
+- Since v0.32.138 it also puts the settings of `⚙️ Дополнительно` back at the
+  recommended ones, which are the defaults, and says what they were: whoever
+  switches it on should not have to know what else there is to set. The QUIC mode
+  and the exclusions are left as they are. `adrt_show` says whether anything
+  differs; the bot then offers `↩️ Вернуть рекомендуемые`, which is `adrt_on` once
+  more. On a router where it is on already, that does not touch xray.
+- Since then `transport adaptive on` and `off` do the same in the CLI, L7 SNI
+  included (`SwitchAdaptiveOn` is shared). `transport l7sni` is still there for L7
+  SNI alone.
 
 ## 2026-12-27 -- the router tries the direct path itself
 
@@ -1012,7 +1019,12 @@ forgotten. Sites on a list that leads elsewhere are never remembered.
 (`internal/dnswatch`), and the first packets of connections, if the L7 capture
 is on. The first of the two is a packet socket on the LAN bridge with a filter
 in the kernel. It has to be one for all protocols: a socket for IPv4 alone is
-not shown what the router itself sends, and most answers come from there.
+not shown what the router itself sends, and most answers come from there. The
+price is that the kernel copies the header of every packet that leaves through
+the bridge before the filter sees it: 250 ns on a virtual x86 machine (2489
+against 2234 ns for sending 1400 bytes over a veth pair, medians of seven). What
+comes in costs nothing that could be measured. The CPU time of the daemon is the
+same as before.
 
 **Using them.** Once a client is told an address of such a site, every address
 in that answer goes into the redirect set for half an hour. Nothing is claimed

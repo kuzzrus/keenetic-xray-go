@@ -347,9 +347,12 @@ only `✅ Включить` while it is off; `📋 Что в туннеле`, `�
 `⚙️ Дополнительно` (`adxA:`) and `⛔ Выключить` while it is on; both switches when
 the router did not answer, because a queued command runs when it is back. What the
 switch turns on is decided on the router (`RouterHandler.adaptiveRouteOn`): the
-packages it needs, the redirect, and L7 SNI too if the firmware has the NFLOG
-modules -- one command, at most one restart. An agent from before v0.32.136 turns
-on adaptive routing alone. `⚙️ Дополнительно` holds the rest (TTL, block size,
+packages it needs, the redirect, the recommended settings, and L7 SNI too if the
+firmware has the NFLOG modules -- one command, at most one restart. An agent from
+before v0.32.136 turns on adaptive routing alone, one from before v0.32.138 leaves
+the settings as they are. When the answer to `adrt_show` says that they differ from
+the recommended ones, the screen adds `↩️ Вернуть рекомендуемые`, which is `adrt_on`
+again. `⚙️ Дополнительно` holds the rest (TTL, block size,
 width cap, direct check, the memory for sites, the L7/QUIC screen, flush, the SSH
 commands); its buttons answer on the same screen, not on the router card.
 

@@ -82,6 +82,8 @@ const (
 	adaptiveShowNoRule = "REDIRECT: НЕ активен"
 	adaptiveShowCount  = "Сейчас перенаправлено: "
 	adaptiveShowNames  = "🔍 L7 SNI: вкл"
+	adaptiveShowBest   = "Настройки: рекомендуемые"
+	adaptiveShowTuned  = "Настройки отличаются от рекомендуемых: "
 )
 
 // adaptiveRouteShow reports adaptive routing's config plus, when
@@ -111,6 +113,11 @@ func (h *RouterHandler) adaptiveRouteShow(ctx context.Context) (string, error) {
 	}
 	b.WriteString("\n" + a.DirectCheckRU() + "\n" + a.NamesRU())
 	b.WriteString(l7sniLine)
+	if tuned := h.Config.AdaptiveTunedRU(); len(tuned) > 0 {
+		b.WriteString("\n" + adaptiveShowTuned + strings.Join(tuned, ", "))
+	} else {
+		b.WriteString("\n" + adaptiveShowBest)
+	}
 
 	if !keenetic.Available() {
 		return b.String(), nil
@@ -151,10 +158,8 @@ func (h *RouterHandler) adaptiveRouteShow(ctx context.Context) (string, error) {
 	return b.String(), nil
 }
 
-// adaptiveRouteOn is the one button of the bot's screen: adaptive routing and,
-// where the firmware can do it, the site names that go with it (L7 SNI, see
-// switchAdaptiveOn). The CLI keeps the two apart, `transport adaptive on` and
-// `transport l7sni on`; the first half of this function mirrors its own
+// adaptiveRouteOn is the one button of the bot's screen: adaptive routing with
+// everything that belongs to it (SwitchAdaptiveOn). It mirrors the CLI's own
 // adaptiveRouteOn (see cmd/keenetic-xray/adaptiveroute.go) -- the same
 // dependency-check, dependency-install, then dataplane bring-up sequence --
 // plus a guard the CLI only ever printed a warning about: refuse outright if
@@ -197,53 +202,83 @@ func (h *RouterHandler) adaptiveRouteOn(ctx context.Context) (string, error) {
 	return h.switchAdaptiveOn(ctx, depsNotes(deps))
 }
 
-// switchAdaptiveOn is the rest of adaptiveRouteOn, once the redirect is in
-// place: the site names, the config, and making both take effect. notes is what
-// the steps before have to say, for the end of the reply.
+// SwitchAdaptiveOn makes cfg what the one switch stands for, and saves it to path:
+// adaptive routing with the recommended settings and, where the firmware can do
+// it, the site names that go with it (L7 SNI). The bot's button and the CLI's
+// `transport adaptive on` both come here once the redirect is in place. Nobody has
+// to know what else there is to set: whoever wants something else sets it after
+// that, and what had been set before is in notes.
 //
-// The names are part of the button because they make the rest better: a site of
-// the operator's own lists is caught even if its device asks a DNS server of its
-// own, and the direct check can ask for the very name that the device asked for,
-// which is what much of the blocking goes by. They are not a condition, though:
-// a firmware without the NFLOG modules gets adaptive routing without them, and
-// the reply says so. Whatever else somebody has set (TTL, block size, the direct
-// check, the QUIC mode) stays as it is.
-func (h *RouterHandler) switchAdaptiveOn(ctx context.Context, notes string) (string, error) {
-	adaptive, names := h.Config.AdaptiveRoute.Enabled, h.Config.L7SNI.Enabled
-	startNames := false
+// The names make the rest better: a site of the operator's own lists is caught
+// even if its device asks a DNS server of its own, and the direct check can ask
+// for the very name that the device asked for, which is what much of the blocking
+// goes by. They are not a condition, though: a firmware without the NFLOG modules
+// gets adaptive routing without them, and notes says so. The QUIC mode is not among
+// the recommendations and stays as it is.
+//
+// namesDeps installs what the capture of the names cannot run without; namesRules
+// places its rules, and may read the config from disk for it. restart says that the
+// daemon has to start anew for the names. notes are lines for the end of the reply,
+// each after a newline.
+func SwitchAdaptiveOn(ctx context.Context, cfg *config.Config, path string, namesDeps, namesRules func() error) (restart bool, notes string, err error) {
+	adaptive, names := cfg.AdaptiveRoute, cfg.L7SNI.Enabled
 	if !names {
+		if err := namesDeps(); err != nil {
+			notes += namesImpossible(err)
+		} else {
+			restart = true
+		}
+	}
+
+	cfg.AdaptiveRoute = adaptive.Recommended()
+	cfg.AdaptiveRoute.Enabled = true
+	cfg.L7SNI.Enabled = names || restart
+	if err := cfg.Save(path); err != nil {
+		// Not saved, so not switched: left in memory, it would be reported by
+		// the next "show" and written out by the next unrelated save.
+		cfg.AdaptiveRoute, cfg.L7SNI.Enabled = adaptive, names
+		return false, "", err
+	}
+	if tuned := adaptive.TunedRU(); len(tuned) > 0 {
+		notes += "\n↩️ Настройки теперь рекомендуемые, было: " + strings.Join(tuned, ", ")
+	}
+
+	if restart {
+		// Whether the firmware can do it shows only here. namesDeps loads the
+		// kernel modules that it finds as files and takes the others for built in;
+		// without them the rules of the capture do not go in.
+		if err := namesRules(); err != nil {
+			restart, cfg.L7SNI.Enabled = false, false
+			notes += namesImpossible(errors.Join(err, cfg.Save(path))) + clearNameRules(ctx)
+		}
+	}
+	return restart, notes, nil
+}
+
+// switchAdaptiveOn is the rest of adaptiveRouteOn, once the redirect is in
+// place: the settings, and making them take effect. notes is what the steps before
+// have to say, for the end of the reply.
+func (h *RouterHandler) switchAdaptiveOn(ctx context.Context, notes string) (string, error) {
+	wasOn := h.Config.AdaptiveRoute.Enabled
+	restart, more, err := SwitchAdaptiveOn(ctx, h.Config, h.ConfigPath,
 		// Only what the capture cannot run without: the optional conntrack has
 		// just been tried for adaptive routing, and once more would be a second
 		// `opkg update` out of the same time budget.
-		if err := h.ensureRequiredDeps(ctx, featuredeps.L7SNI).Err(); err != nil {
-			notes += namesImpossible(err)
-		} else {
-			startNames = true
-		}
-	}
-
-	h.Config.AdaptiveRoute.Enabled = true
-	h.Config.L7SNI.Enabled = names || startNames
-	if err := h.Config.Save(h.ConfigPath); err != nil {
-		// Not saved, so not switched: left in memory, it would be reported by
-		// the next "show" and written out by the next unrelated save.
-		h.Config.AdaptiveRoute.Enabled, h.Config.L7SNI.Enabled = adaptive, names
+		func() error { return h.ensureRequiredDeps(ctx, featuredeps.L7SNI).Err() },
+		func() error {
+			if h.ReconcileL7SNI == nil {
+				return nil
+			}
+			return h.ReconcileL7SNI(ctx)
+		})
+	if err != nil {
 		return "", err
 	}
-
-	if startNames && h.ReconcileL7SNI != nil {
-		// Whether the firmware can do it shows only here. The step above loads
-		// the kernel modules that it finds as files and takes the others for built
-		// in; without them the rules of the capture do not go in. (The hook reads
-		// the config from disk, hence after the save.)
-		if err := h.ReconcileL7SNI(ctx); err != nil {
-			startNames, h.Config.L7SNI.Enabled = false, false
-			notes += namesImpossible(errors.Join(err, h.Config.Save(h.ConfigPath))) + clearNameRules(ctx)
-		}
-	}
+	notes += more
 
 	const done = "Адаптивная маршрутизация включена"
-	if startNames {
+	switch {
+	case restart:
 		// The capture starts with the daemon and only then. The restart also
 		// has xray come up with the port that the REDIRECT rule points to.
 		err := h.restartDaemonDetached()
@@ -251,6 +286,11 @@ func (h *RouterHandler) switchAdaptiveOn(ctx context.Context, notes string) (str
 			return done + ", программа на роутере перезапускается…" + notes, nil
 		}
 		notes += fmt.Sprintf("\n⚠️ автоматический перезапуск не удался (%v) — нажмите ♻️ Рестарт демона на карточке роутера, без него не заработает распознавание имён", err)
+	case wasOn:
+		// xray listens on that port already, and starting it anew would only cut
+		// the connections that go through it. The settings themselves are read
+		// by every pass of the classifier.
+		return done + notes, nil
 	}
 	if !h.rebindXray(ctx) {
 		// The REDIRECT rule above is already live and will keep sending

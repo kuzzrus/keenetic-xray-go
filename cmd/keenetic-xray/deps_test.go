@@ -274,6 +274,63 @@ func TestAdaptiveRouteOn_MissingToolStopsTheSwitch(t *testing.T) {
 	}
 }
 
+// `transport adaptive on` turns on what the bot's button does, and off turns off
+// what on has turned on.
+func TestAdaptiveSwitch_SameAsInTheBot(t *testing.T) {
+	path := depsConfigPath(t)
+	stub := stubDeps(t, nil, featuredeps.Result{})
+	var rules error
+	orig := reconcileL7SNIHook
+	reconcileL7SNIHook = func(context.Context, *config.Config, func(string, ...any)) error { return rules }
+	t.Cleanup(func() { reconcileL7SNIHook = orig })
+	on := func(cfg *config.Config) string {
+		t.Helper()
+		var err error
+		out := captureStdout(t, func() { err = switchAdaptiveOn(cfg, "br0", bufio.NewReader(strings.NewReader("n\n"))) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	cfg := config.Default()
+	cfg.AdaptiveRoute.OKTTLHours = 24
+	out := on(cfg)
+	saved, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.AdaptiveRoute != (config.AdaptiveRouteConfig{Enabled: true}) || !saved.L7SNI.Enabled {
+		t.Errorf("saved %+v, names %v", saved.AdaptiveRoute, saved.L7SNI.Enabled)
+	}
+	if len(stub.features) != 1 || stub.features[0] != featuredeps.L7SNI {
+		t.Errorf("asked for the needs of %v, want L7 SNI", stub.features)
+	}
+	if !strings.Contains(out, "включена: br0") || !strings.Contains(out, "было: TTL 24 ч") || !strings.Contains(out, "после перезапуска демона") {
+		t.Errorf("output:\n%s", out)
+	}
+
+	// once more: nothing left to do, and nothing to restart for
+	if out := on(cfg); strings.Contains(out, "после перезапуска демона") || strings.Contains(out, "было:") {
+		t.Errorf("a second time:\n%s", out)
+	}
+
+	captureStdout(t, func() { err = adaptiveRouteOff(cfg) })
+	if saved, _ := config.Load(path); err != nil || saved.AdaptiveRoute.Enabled || saved.L7SNI.Enabled {
+		t.Errorf("off: %v, saved %+v, names %v", err, saved.AdaptiveRoute, saved.L7SNI.Enabled)
+	}
+
+	// a firmware that has no NFLOG
+	rules = errors.New("iptables: No chain/target/match by that name.")
+	out = on(cfg)
+	if saved, _ := config.Load(path); !saved.AdaptiveRoute.Enabled || saved.L7SNI.Enabled {
+		t.Errorf("without NFLOG: saved %+v, names %v", saved.AdaptiveRoute, saved.L7SNI.Enabled)
+	}
+	if !strings.Contains(out, "по имени роутер не сможет") || strings.Contains(out, "после перезапуска демона") {
+		t.Errorf("without NFLOG:\n%s", out)
+	}
+}
+
 // The daemon's start-up: a tool that is missing and cannot be installed in time
 // is logged and the feature is not started -- it must not go on to build a
 // dataplane on a router that cannot run it.

@@ -33,8 +33,12 @@ func TestParseAdaptiveShow_ReadsWhatTheRouterWrites(t *testing.T) {
 	}
 	h.Config.AdaptiveRoute.Enabled = true
 	on := show()
-	if st := parseAdaptiveShow(on); !st.known || !st.on || st.noRule || st.count != -1 {
+	if st := parseAdaptiveShow(on); !st.known || !st.on || st.noRule || st.count != -1 || !st.best || st.tuned != "" {
 		t.Errorf("on, off the router: %+v", st)
+	}
+	h.Config.L7SNI.Enabled, h.Config.AdaptiveRoute.OKTTLHours = false, 24
+	if st := parseAdaptiveShow(show()); !st.on || st.best || st.tuned != "TTL 24 ч, узнавание сайтов по имени (L7 SNI) откл" {
+		t.Errorf("on, not as recommended: %+v", st)
 	}
 	// the lines that only a router adds
 	busy := on + "\nLAN: br0 (192.168.1.0/24)\nREDIRECT: активен" +
@@ -77,6 +81,10 @@ func TestAdaptiveScreen_OffersWhatFitsTheState(t *testing.T) {
 			[]string{off, "adxO:home", "adxX:home", "adxA:home", "router:home"}, []string{on}},
 		{"on, nothing yet", adaptiveState{known: true, on: true},
 			[]string{"✅ Работает", "пусто"}, []string{off, "adxO:home"}, []string{on}},
+		{"on, as recommended", adaptiveState{known: true, on: true, count: 79, best: true},
+			[]string{"✅ Работает", "менять ничего не нужно"}, []string{off, "adxA:home"}, []string{on}},
+		{"on, not as recommended", adaptiveState{known: true, on: true, count: 79, tuned: "TTL 24 ч"},
+			[]string{"✅ Работает", "отличаются от рекомендуемых: TTL 24 ч."}, []string{on, off, "adxO:home", "adxA:home"}, nil},
 		{"just switched on", adaptiveState{known: true, on: true, count: -1},
 			[]string{"✅ Включена."}, []string{off, "adxO:home"}, []string{on}},
 		{"on without the rule", adaptiveState{known: true, on: true, noRule: true, count: 5},

@@ -99,7 +99,7 @@ const (
 	// whatever profile is already the live egress. See
 	// cmd/keenetic-xray/adaptiveroute.go and internal/adaptiveroute.
 	ActionAdaptiveRouteShow   = "adrt_show"  // no args
-	ActionAdaptiveRouteOn     = "adrt_on"    // no args -- checks/installs ipset+conntrack, refuses if susanin (Phase 1) is configured; turns L7 SNI on too where the firmware can do it (agents before v0.32.136: adaptive routing alone)
+	ActionAdaptiveRouteOn     = "adrt_on"    // no args -- checks/installs ipset+conntrack, refuses if susanin (Phase 1) is configured; turns L7 SNI on too where the firmware can do it (agents before v0.32.136: adaptive routing alone) and sets everything as recommended (since v0.32.138)
 	ActionAdaptiveRouteOff    = "adrt_off"   // no args -- clears the REDIRECT rule and the redirect ipset, turns L7 SNI off too (same note)
 	ActionAdaptiveRouteFlush  = "adrt_flush" // no args -- clears the ipset + classifier's persisted state, restarts the daemon (see that method's own doc comment for why a bare ipset flush alone made things worse, not better)
 	ActionAdaptiveRouteSetTTL = "adrt_ttl"   // args[0] = whole hours (e.g. "12") -- applies live within one classify tick, no restart

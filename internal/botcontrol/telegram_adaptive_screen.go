@@ -26,9 +26,11 @@ import (
 type adaptiveState struct {
 	known  bool
 	on     bool
-	noRule bool // on, but the redirect rule is not in the firewall right now
-	names  bool // L7 SNI is on
-	count  int  // addresses going through the tunnel, -1: not said
+	noRule bool   // on, but the redirect rule is not in the firewall right now
+	names  bool   // L7 SNI is on
+	count  int    // addresses going through the tunnel, -1: not said
+	best   bool   // everything is set as recommended
+	tuned  string // what is not, in the router's words
 }
 
 // parseAdaptiveShow reads the state out of the router's adrt_show answer. That is
@@ -46,6 +48,10 @@ func parseAdaptiveShow(out string) adaptiveState {
 			st.noRule = true
 		case strings.HasPrefix(line, adaptiveShowNames):
 			st.names = true
+		case strings.HasPrefix(line, adaptiveShowBest):
+			st.best = true
+		case strings.HasPrefix(line, adaptiveShowTuned):
+			st.tuned = strings.TrimPrefix(line, adaptiveShowTuned)
 		case strings.HasPrefix(line, adaptiveShowCount):
 			n, _, _ := strings.Cut(strings.TrimPrefix(line, adaptiveShowCount), " ")
 			st.count = atoiOr(n, -1)
@@ -84,9 +90,15 @@ func adaptiveScreenText(id string, st adaptiveState, head string) string {
 	switch {
 	case !st.known:
 	case st.on:
+		switch {
+		case st.tuned != "":
+			b.WriteString("\n\n⚙️ Настройки отличаются от рекомендуемых: " + st.tuned + ".")
+		case st.best:
+			b.WriteString("\n\nНастройки рекомендуемые, менять ничего не нужно.")
+		}
 		b.WriteString("\n\nЕсли в туннель попало лишнее, откройте «📋 Что в туннеле» и исключите этот адрес.")
 	default:
-		b.WriteString("\n\nВключается одной кнопкой: чего не хватает, роутер скачает и поставит сам. " +
+		b.WriteString("\n\nВключается одной кнопкой: роутер сам поставит рекомендуемые настройки и скачает, чего не хватает. " +
 			"Туннель при этом ненадолго прервётся.")
 	}
 	return withHead(head, b.String())
@@ -104,6 +116,10 @@ func adaptiveScreenKB(id string, st adaptiveState) inlineKeyboard {
 			{{Text: "📋 Что в туннеле", CallbackData: "adxO:" + id}, {Text: "🚫 Исключения", CallbackData: "adxX:" + id}},
 			{{Text: "⚙️ Дополнительно", CallbackData: "adxA:" + id}},
 			{off},
+		}
+		if st.tuned != "" { // switching on once more is what puts them back
+			back := inlineButton{Text: "↩️ Вернуть рекомендуемые", CallbackData: on.CallbackData}
+			rows = append([][]inlineButton{{back}}, rows...)
 		}
 	default:
 		rows = [][]inlineButton{{on}}

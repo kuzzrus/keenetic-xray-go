@@ -23,8 +23,9 @@ const (
 )
 
 // filter lets through only UDP from port 53 that leaves through the interface, so
-// that everything else that passes costs a few instructions in the kernel and
-// never gets here. A packet starts with its IP header.
+// that nothing else gets here. For what comes in, that is all there is to it. Of
+// what leaves, the kernel makes a copy of the header first, whatever the filter
+// says: 250 ns a packet on a PC. A packet starts with its IP header.
 var filter = []syscall.SockFilter{
 	/*  0 */ {Code: syscall.BPF_LD | syscall.BPF_B | syscall.BPF_ABS, K: offPacketType},
 	/*  1 */ {Code: syscall.BPF_JMP | syscall.BPF_JEQ | syscall.BPF_K, K: packetOutgoing, Jf: 14},

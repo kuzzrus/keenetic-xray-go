@@ -829,6 +829,52 @@ const DefaultBlockThreshold = 4
 // reasoning as DefaultOKTTLHours/DefaultBlockThreshold.
 const DefaultKnownRangeMinPrefixBits = 18
 
+// Recommended is a with every setting of the bot's ⚙️ Дополнительно back at its
+// default. What depends on the router (Port, LANSubnet) stays, and so does
+// DisableRussianExclusion, which only somebody who edits config.json can have set.
+func (a AdaptiveRouteConfig) Recommended() AdaptiveRouteConfig {
+	a.OKTTLHours, a.BlockThreshold, a.KnownRangeMaxWidthBits = 0, 0, 0
+	a.DisableDirectCheck, a.DisableNames = false, false
+	return a
+}
+
+// TunedRU says what Recommended would change; nil is nothing. A setting that has
+// been put at its default by hand is no difference, nor is a width cap with
+// nothing to cap.
+func (a AdaptiveRouteConfig) TunedRU() []string {
+	var out []string
+	if ttl := a.EffectiveOKTTL(); ttl != DefaultOKTTLHours*time.Hour {
+		out = append(out, fmt.Sprintf("TTL %d ч", int(ttl.Hours())))
+	}
+	block, bits := a.EffectiveBlockThreshold(), a.EffectiveKnownRangeMinPrefixBits()
+	switch {
+	case block < 0:
+		out = append(out, "блок откл")
+	case block != DefaultBlockThreshold:
+		out = append(out, fmt.Sprintf("блок %d", block))
+	}
+	if block > 0 && bits != DefaultKnownRangeMinPrefixBits {
+		out = append(out, fmt.Sprintf("потолок /%d", bits))
+	}
+	if a.DisableDirectCheck {
+		out = append(out, "проверка напрямую откл")
+	}
+	if a.DisableNames {
+		out = append(out, "память на сайты откл")
+	}
+	return out
+}
+
+// AdaptiveTunedRU is what sets adaptive routing apart from what its switch turns
+// on (botcontrol.SwitchAdaptiveOn): TunedRU, and L7 SNI if that is off.
+func (c *Config) AdaptiveTunedRU() []string {
+	out := c.AdaptiveRoute.TunedRU()
+	if !c.L7SNI.Enabled {
+		out = append(out, "узнавание сайтов по имени (L7 SNI) откл")
+	}
+	return out
+}
+
 // DirectCheckRU says whether the direct checks are on, and what that means.
 func (a AdaptiveRouteConfig) DirectCheckRU() string {
 	if a.DisableDirectCheck {

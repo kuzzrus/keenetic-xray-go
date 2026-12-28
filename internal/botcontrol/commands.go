@@ -170,6 +170,12 @@ type RouterHandler struct {
 	// actions only save, and say the daemon's own reconcile will follow.
 	ReconcileL7SNI func(ctx context.Context) error
 
+	// ReconcileAdaptive is the daemon's own repair of the adaptive redirect
+	// (cmd/keenetic-xray's reconcileAdaptiveRoute). It leaves the rule out while
+	// the tunnel is dead, which nothing in this package knows. nil -> the
+	// periodic repair gets to it.
+	ReconcileAdaptive func(ctx context.Context)
+
 	// EnsureDeps provides what a feature needs before it is switched on
 	// (featuredeps.Ensure). nil -> the real one; a test sets it so the
 	// enabling actions can run without opkg or a router.

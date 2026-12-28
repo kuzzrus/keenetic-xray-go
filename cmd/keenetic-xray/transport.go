@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/knownranges"
@@ -115,6 +116,9 @@ func printTransport(cfg *config.Config) {
 			cfg.AdaptiveRoute.EffectivePort(), cfg.AdaptiveRoute.EffectiveOKTTL(), knownranges.CurrentLen())
 		fmt.Println("  " + cfg.AdaptiveRoute.DirectCheckRU())
 		fmt.Println("  " + cfg.AdaptiveRoute.NamesRU())
+		if tuned := cfg.AdaptiveTunedRU(); len(tuned) > 0 {
+			fmt.Printf("  настройки отличаются от рекомендуемых: %s; вернуть: keenetic-xray transport adaptive on\n", strings.Join(tuned, ", "))
+		}
 	} else {
 		fmt.Println("адаптивная маршрутизация: выкл")
 	}

@@ -11,12 +11,14 @@ import (
 	"time"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/adaptiveroute"
+	"github.com/kuzzrus/keenetic-xray-go/internal/botcontrol"
 	"github.com/kuzzrus/keenetic-xray-go/internal/classifier"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/featuredeps"
 	"github.com/kuzzrus/keenetic-xray-go/internal/georanges"
 	"github.com/kuzzrus/keenetic-xray-go/internal/keenetic"
 	"github.com/kuzzrus/keenetic-xray-go/internal/knownranges"
+	"github.com/kuzzrus/keenetic-xray-go/internal/l7capture"
 	"github.com/kuzzrus/keenetic-xray-go/internal/xrayctl"
 )
 
@@ -230,25 +232,62 @@ func adaptiveRouteOn(cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
-	if err := adaptiveroute.EnsureIPSet(ctx, adaptiveRouteIPSet); err != nil {
-		return fmt.Errorf("создание ipset: %w", err)
-	}
-	if err := adaptiveroute.EnsureRedirect(ctx, adaptiveroute.RedirectOptions{
+	opts := adaptiveroute.RedirectOptions{
 		SetName:       adaptiveRouteIPSet,
 		Port:          cfg.AdaptiveRoute.EffectivePort(),
 		LANInterfaces: []string{iface},
-	}); err != nil {
-		return fmt.Errorf("установка REDIRECT: %w", err)
+	}
+	if redirectIsUpToDaemon(cfg) {
+		if !adaptiveroute.RedirectInPlace(ctx, opts) {
+			fmt.Println("правила перенаправления сейчас нет: демон поставит его сам в течение пары минут, если туннель отвечает")
+		}
+	} else {
+		if err := adaptiveroute.EnsureIPSet(ctx, adaptiveRouteIPSet); err != nil {
+			return fmt.Errorf("создание ipset: %w", err)
+		}
+		if err := adaptiveroute.EnsureRedirect(ctx, opts); err != nil {
+			return fmt.Errorf("установка REDIRECT: %w", err)
+		}
 	}
 
-	cfg.AdaptiveRoute.Enabled = true
-	if err := cfg.Save(configPath()); err != nil {
+	return switchAdaptiveOn(cfg, fmt.Sprintf("%s (LAN %s)", iface, subnet), bufio.NewReader(os.Stdin))
+}
+
+// redirectIsUpToDaemon: adaptive routing is on already and the daemon runs. It
+// takes the redirect out while the tunnel is dead (adaptiveRouteFailedOpen, which
+// this process cannot see) and would not take out one that is put back from here.
+func redirectIsUpToDaemon(cfg *config.Config) bool {
+	if !cfg.AdaptiveRoute.Enabled {
+		return false
+	}
+	_, err := runningDaemonPID()
+	return err == nil
+}
+
+// switchAdaptiveOn is the rest of adaptiveRouteOn, once the redirect is in place on
+// lan. What it turns on is what the bot's button does.
+func switchAdaptiveOn(cfg *config.Config, lan string, in *bufio.Reader) error {
+	ctx := context.Background()
+	restart, notes, err := botcontrol.SwitchAdaptiveOn(ctx, cfg, configPath(),
+		func() error {
+			dctx, cancel := context.WithTimeout(ctx, featuredeps.Timeout)
+			defer cancel()
+			return featureEnsureRequired(dctx, featuredeps.L7SNI).Err()
+		},
+		func() error { return reconcileL7SNIHook(ctx, cfg, func(string, ...any) {}) })
+	if err != nil {
 		return err
 	}
-	fmt.Printf("адаптивная маршрутизация включена: %s (LAN %s), xray слушает :%d\n",
-		iface, subnet, cfg.AdaptiveRoute.EffectivePort())
+	fmt.Printf("адаптивная маршрутизация включена: %s, xray слушает :%d%s\n", lan, cfg.AdaptiveRoute.EffectivePort(), notes)
 	fmt.Println("⚠️ параллельно с аддоном susanin не запускать — тот же смысл, конфликтующий дата-плейн")
-	applyDaemonChange(bufio.NewReader(os.Stdin), true)
+	if restart {
+		fmt.Println("узнавать сайты по имени (L7 SNI) роутер начнёт после перезапуска демона")
+		if !offerDaemonRestart(in) && signalDaemonReload() {
+			fmt.Println("остальное применено на лету")
+		}
+		return nil
+	}
+	applyDaemonChange(in, true)
 	return nil
 }
 
@@ -269,7 +308,17 @@ func adaptiveRouteOn(cfg *config.Config) error {
 // happens either way while off, which is exactly what "off" promises.
 // It only matters again once switched back on, which is what
 // adaptiveRouteFlush is for.
+//
+// The site names go off with it, as they came on with it: with nothing left to
+// redirect, they would only cost the router work. The config is saved first: the
+// classifier and the periodic repair of the rules read it from disk, and would put
+// back what is taken out here.
 func adaptiveRouteOff(cfg *config.Config) error {
+	names := cfg.L7SNI.Enabled
+	cfg.AdaptiveRoute.Enabled, cfg.L7SNI.Enabled = false, false
+	if err := cfg.Save(configPath()); err != nil {
+		return err
+	}
 	if keenetic.Available() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -279,10 +328,11 @@ func adaptiveRouteOff(cfg *config.Config) error {
 		if err := adaptiveroute.Flush(ctx, adaptiveRouteIPSet); err != nil {
 			fmt.Printf("предупреждение: не удалось очистить список адресов: %v\n", err)
 		}
-	}
-	cfg.AdaptiveRoute.Enabled = false
-	if err := cfg.Save(configPath()); err != nil {
-		return err
+		if names {
+			if err := l7capture.ClearRules(ctx); err != nil {
+				fmt.Printf("предупреждение: не удалось убрать NFLOG-правила: %v\n", err)
+			}
+		}
 	}
 	fmt.Println("адаптивная маршрутизация выключена")
 	applyDaemonChange(bufio.NewReader(os.Stdin), true)

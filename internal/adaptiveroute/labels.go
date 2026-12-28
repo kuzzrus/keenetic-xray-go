@@ -44,6 +44,8 @@ func TierIcon(tier string) string {
 // ReasonLabel says in words what tripped an entry.
 func ReasonLabel(reason string) string {
 	switch reason {
+	case classifier.ReasonFirstSYN:
+		return "первый SYN без ответа"
 	case classifier.ReasonSilentSYN:
 		return "SYN ушёл, ответа нет"
 	case classifier.ReasonClosedNoReply:

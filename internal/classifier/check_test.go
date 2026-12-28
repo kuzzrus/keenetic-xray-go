@@ -1,6 +1,7 @@
 package classifier
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -55,8 +56,13 @@ func (s *checkSim) idle(d time.Duration, flows ...Flow) (done, asked []Action) {
 func (s *checkSim) accuse(reason string) (asked Action) {
 	s.t.Helper()
 	flow := accused[reason]
-	if reason == ReasonClosedNoReply {
+	switch reason {
+	case ReasonClosedNoReply:
 		flow = func(int) Flow { return tcpFlow("CLOSE", 4, 1000, 2, 112) }
+	case ReasonFirstSYN:
+		flow = accused[ReasonSilentSYN]
+	case ReasonSilentSYN: // the first one is enough otherwise
+		s.state.hasty.until = s.now.Add(time.Minute)
 	}
 	for i := 0; i < 20; i++ {
 		got := s.tick(leaving(flow(i)), elsewhere(i))
@@ -113,7 +119,7 @@ func frozenDownload(n uint64) Flow {
 // --- what gets checked ---
 
 func TestClrCheck_AskedAsSoonAsAccused(t *testing.T) {
-	for _, reason := range []string{ReasonSilentSYN, ReasonTCPStall, ReasonLateStall, ReasonClosedNoReply} {
+	for _, reason := range []string{ReasonFirstSYN, ReasonSilentSYN, ReasonTCPStall, ReasonLateStall, ReasonClosedNoReply} {
 		s := newCheckSim(t)
 		a := s.accuse(reason)
 		// Late stalls are slow to accuse: by then the connection has been silent
@@ -499,6 +505,7 @@ func TestClrChecked_NoConnectNeedsAWitness(t *testing.T) {
 func TestClrChecked_SecondAnswerInARowCounts(t *testing.T) {
 	s := newCheckSim(t)
 	for round := 1; round <= 2; round++ {
+		s.state.hasty.until = s.now.Add(time.Minute) // or the first SYN would do
 		var a Action
 		for i := 0; i < 20 && a.IP == ""; i++ {
 			s.tick(leaving(accused[ReasonSilentSYN](i)))
@@ -521,12 +528,200 @@ func TestClrChecked_SecondAnswerInARowCounts(t *testing.T) {
 	s.wantTier(blockedDst, TierConfirmed)
 }
 
+// --- a single SYN ---
+
+// firstSYN is a connection that has sent its first SYN and nothing else.
+func firstSYN(dst string, sport uint) Flow {
+	return leaving(toward(tcpFlow("SYN_SENT", 1, 60, 0, 0), dst, sport))
+}
+
+// The client repeats its SYN after a second. By then the address has to be in the
+// redirect set, or that one is lost as well.
+func TestClrFast_TheFirstSYN(t *testing.T) {
+	syn := firstSYN(blockedDst, 40000)
+	other := syn
+	other.RDst = "10.8.0.2"
+	for _, c := range []struct {
+		name   string
+		first  Flow // at the first look
+		second Flow // and half a second later
+		set    func(s *checkSim)
+		want   bool
+	}{
+		{"unanswered", syn, syn, nil, true},
+		{"answered by then", syn, leaving(tcpFlow("ESTABLISHED", 2, 112, 1, 60)), nil, false},
+		{"no checks", syn, syn, func(s *checkSim) { s.cfg.MaxChecks = 0 }, false},
+		{"no way out known", syn, syn, func(s *checkSim) { s.cfg.WANAddr = "" }, false},
+		{"routed elsewhere", other, other, nil, false},
+		{"tried already and out again", syn, syn, func(s *checkSim) { s.state.Cooldown[0].add(blockedDst, s.now, time.Minute) }, false},
+	} {
+		s := newCheckSim(t)
+		if c.set != nil {
+			c.set(s)
+		}
+		s.wantNothing(s.tick(c.first), "a single look")
+		got := s.tick(c.second)
+		if !c.want {
+			s.wantNothing(got, c.name)
+			continue
+		}
+		if len(got) != 2 || got[0].Kind != ActionAddIP || got[0].IP != blockedDst || got[0].TTL != s.cfg.TestTTL ||
+			got[0].Tier != TierProbation || got[0].Reason != ReasonFirstSYN || got[1].Kind != ActionDeleteConntrack || got[1].Flow != c.second {
+			t.Errorf("%s: actions = %+v, want a probation and the connection torn down", c.name, got)
+		}
+		if len(s.asked) != 1 || s.asked[0].IP != blockedDst {
+			t.Errorf("%s: asked %+v, want the direct path checked at once", c.name, s.asked)
+		}
+	}
+}
+
+// After a start, or when the loop has been held up, a connection may be new or
+// one that its client gave up on a minute ago.
+func TestClrFast_TheFirstSYNOfUnknownAge(t *testing.T) {
+	s := &checkSim{judgeSim: &judgeSim{t: t, cfg: testConfig(), state: NewState(), now: time.Now()}, names: map[uint]string{}}
+	s.cfg.MaxChecks, s.cfg.WANAddr = 2, wanAddr
+	for i := 0; i < 5; i++ {
+		s.wantNothing(s.tick(firstSYN(blockedDst, 40000)), "there from the start")
+	}
+	fresh := firstSYN("198.51.100.7", 40001)
+	s.tick(fresh)
+	if got := s.tick(fresh); len(got) != 2 {
+		t.Errorf("actions = %+v, want a probation for the one that came later", got)
+	}
+}
+
+// A lost SYN looks the same, so an answer through the tunnel never confirms the
+// address on its own: the check has to say that the direct path is no good.
+func TestClrChecked_TheFirstSYN(t *testing.T) {
+	s := newCheckSim(t)
+	for i := 0; i < 3; i++ { // and it is cleared as often as it takes
+		a := s.accuse(ReasonFirstSYN)
+		s.wantNothing(s.tick(toward(answeredFlow(3), blockedDst, 41000)), "the check has the last word")
+		s.wantOne(s.answer(a, directpath.Works, "", false), ActionRemoveIP, "", ReasonWorksDirectly, 0)
+		s.wantTier(blockedDst, "")
+		s.now = s.now.Add(2 * time.Hour)
+		s.tick()
+	}
+
+	a := s.accuse(ReasonFirstSYN)
+	s.idle(holdVerdict+time.Second, toward(answeredFlow(3), blockedDst, 41000))
+	s.wantNothing(s.tick(toward(answeredFlow(5), blockedDst, 41000)), "not without the check, however long it takes")
+	s.state.checking[blockedDst] = checkRun{since: s.now}
+	s.othersAnswered(0, 4*time.Second)
+	s.wantOne(s.answer(a, directpath.NoConnect, "", false), ActionAddIP, TierConfirmed, ReasonJudgedGood, s.cfg.OKTTL)
+}
+
+// Nor do two of them, when the check could not tell either time.
+func TestClrChecked_TheFirstSYNTwice(t *testing.T) {
+	s := newCheckSim(t)
+	for i := 0; i < 2; i++ {
+		s.answer(s.accuse(ReasonFirstSYN), directpath.Unknown, "", false)
+		s.wantNothing(s.tick(toward(answeredFlow(3), blockedDst, 41000)), "the check could not tell")
+		s.wantTier(blockedDst, TierProbation)
+		s.idle(s.cfg.TestTTL)
+		s.wantTier(blockedDst, "")
+		clear(s.state.checking) // the second check of that probation, which nobody has answered
+	}
+}
+
+// A site that a SYN to got lost can still be cleared of the next accusation.
+func TestClrChecked_TheFirstSYNLeavesTheClearance(t *testing.T) {
+	s := newCheckSim(t)
+	s.wantOne(s.answer(s.accuse(ReasonFirstSYN), directpath.Works, "", false), ActionRemoveIP, "", ReasonWorksDirectly, 0)
+	s.idle(5 * time.Second)
+	s.wantOne(s.answer(s.accuse(ReasonTCPStall), directpath.Works, "site.example", true), ActionRemoveIP, "", ReasonWorksDirectly, 0)
+}
+
+// On a line where a single SYN often means nothing, it takes two again.
+func TestClrFast_TheFirstSYNWrongTooOften(t *testing.T) {
+	s := newCheckSim(t)
+	wrong := func(n int) {
+		t.Helper()
+		for i := 0; i < n; i++ {
+			s.wantOne(s.answer(s.accuse(ReasonFirstSYN), directpath.Works, "", false), ActionRemoveIP, "", ReasonWorksDirectly, 0)
+			s.idle(5 * time.Second)
+		}
+	}
+	enough := func() bool {
+		syn := firstSYN("198.51.100.7", 40001)
+		s.tick(syn)
+		got := s.tick(syn)
+		s.state.drop(syn.Dst)
+		delete(s.state.checking, syn.Dst)
+		return len(got) == 2
+	}
+	wrong(maxWrong - 1)
+	if !enough() {
+		t.Fatal("not often enough to give up on it")
+	}
+	wrong(1)
+	if enough() {
+		t.Fatalf("still enough after %d mistakes in a row", maxWrong)
+	}
+	s.now = s.now.Add(pauseHasty[0])
+	s.tick()
+	wrong(maxWrong)
+	s.now = s.now.Add(pauseHasty[0])
+	s.tick()
+	if enough() {
+		t.Error("the second pause should be longer than the first")
+	}
+	s.now = s.now.Add(pauseHasty[1])
+	s.tick()
+
+	// One that was right makes up for the ones before.
+	wrong(maxWrong - 1)
+	a := s.accuse(ReasonFirstSYN)
+	s.othersAnswered(0, 4*time.Second)
+	s.answer(a, directpath.NoConnect, "", false)
+	s.state.drop(blockedDst)
+	wrong(maxWrong - 1)
+	if !enough() {
+		t.Error("the mistakes should have been counted from the one that was right")
+	}
+
+	// And so does time.
+	s.now = s.now.Add(time.Hour)
+	s.tick()
+	wrong(maxWrong - 1)
+	if !enough() {
+		t.Error("mistakes of an hour ago should be forgotten")
+	}
+}
+
+// Something on the network calls on one address after the other.
+func TestClrFast_FirstSYNsByTheHundred(t *testing.T) {
+	s := newCheckSim(t)
+	scan := func(op uint64) (flows []Flow) {
+		for i := uint(0); i < 100; i++ {
+			f := firstSYN(fmt.Sprintf("198.51.100.%d", i), 40000+i)
+			f.OP, f.OB = op, 60*op
+			flows = append(flows, f)
+		}
+		return flows
+	}
+	s.tick(scan(1)...)
+	if got := s.tick(scan(1)...); len(got) != 2*maxHasty {
+		t.Errorf("%d put on probation at once, want %d", len(got)/2, maxHasty)
+	}
+	s.wantNothing(s.tick(scan(1)...), "no room yet")
+	s.tick(scan(1)...)
+	if got := s.tick(scan(1)...); len(got) > 2 {
+		t.Errorf("%d more after a second and a half, want one at the most", len(got)/2)
+	}
+	s.tick(scan(2)...)
+	if got := s.tick(scan(2)...); len(got) < 2*60 {
+		t.Errorf("only %d more after the second SYN: that one does not have to wait", len(got)/2)
+	}
+}
+
 func TestClrChecked_WorksDirectly(t *testing.T) {
 	for _, c := range []struct {
 		reason, name string
 		sure, want   bool
 	}{
-		{ReasonSilentSYN, "", false, true}, // it was the address that would not answer
+		{ReasonFirstSYN, "", false, true}, // it was the address that would not answer
+		{ReasonSilentSYN, "", false, true},
 		{ReasonTCPStall, "site.example", true, true},
 		{ReasonClosedNoReply, "site.example", true, true},
 		{ReasonLateStall, "site.example", true, true},

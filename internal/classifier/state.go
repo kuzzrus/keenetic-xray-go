@@ -86,6 +86,7 @@ type State struct {
 	direct  directWatch
 	tunnel  tunnelWatch
 	doubts  map[string]doubt // by address, those on probation or lately so
+	hasty   haste
 
 	checks   map[string]check    // by address, those accused of something: see ClrCheck
 	idle     map[site]pause      // these work, though connections to them may look stuck

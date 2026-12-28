@@ -1021,10 +1021,9 @@ with the check of the direct path under that name first, so an address that
 works is given back. Connections that were quicker than that are torn down as
 soon as they get stuck, or right away if the L7 capture sees the name in them.
 
-**Is there enough time?** 40 minutes on a real router (aarch64, KeeneticOS 5.2,
-the clients mostly on Wi-Fi): 4173 answers over IPv4, none over IPv6; 1222 of
-1300 new connections to ports 80 and 443 went to an address that an answer had
-named.
+**Is there enough time?** 40 minutes on a real router (aarch64, KeeneticOS 5.2):
+4173 answers over IPv4, none over IPv6; 1222 of 1300 new connections to ports 80
+and 443 went to an address that an answer had named.
 
 | from the answer to the SYN | |
 |---|---|

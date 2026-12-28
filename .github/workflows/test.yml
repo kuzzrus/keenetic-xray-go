@@ -55,5 +55,28 @@ jobs:
             packaging/ndm/ifipchanged.d/50-keenetic-xray.sh \
             packaging/ndm/ifstatechanged.d/50-keenetic-xray.sh \
             packaging/server/control-server-self-update.sh \
+            packaging/server/test-install.sh \
             packaging/xray-core/build-lite.sh \
             packaging/xray-core/check-superseded.sh
+
+  # server-install.sh takes effect on every server as soon as it is merged, so it
+  # is run for real here, with the runner's own systemd.
+  server-install:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+
+      - name: Install, update and roll back
+        env:
+          CGO_ENABLED: 0
+        run: |
+          set -eu
+          for v in 0.0.1 0.0.2; do
+            go build -ldflags "-X github.com/kuzzrus/keenetic-xray-go/internal/version.Version=$v" \
+              -o "$RUNNER_TEMP/server-$v" ./cmd/keenetic-xray-control-server
+          done
+          sudo sh packaging/server/test-install.sh "$RUNNER_TEMP/server-0.0.1" "$RUNNER_TEMP/server-0.0.2"

@@ -28,6 +28,7 @@ func TestTelegramBot_ServerSelfUpdate(t *testing.T) {
 	bot := &TelegramBot{
 		Token: "t", AllowedChats: map[int64]bool{1: true},
 		Store: newBotStore(t), APIBase: srv.URL, SelfUpdatePath: trigger,
+		updateWait: 200 * time.Millisecond,
 	}
 	runBotInBackground(t, bot)
 
@@ -42,6 +43,23 @@ func TestTelegramBot_ServerSelfUpdate(t *testing.T) {
 
 	if _, err := os.Stat(trigger); err != nil {
 		t.Errorf("trigger file not written: %v", err)
+	}
+	waitSent(t, fake, 3*time.Second, "Обновление сервера не началось") // nobody has taken it
+	if _, err := os.Stat(trigger); !os.IsNotExist(err) {
+		t.Errorf("the request is still there: %v", err)
+	}
+
+	sent := len(fake.sentTexts())
+	fake.pushCallback(1, msgID, "svupyes")
+	fake.waitFor(t, 3*time.Second, "the second request", func() string {
+		if os.Remove(trigger) != nil { // systemd takes this one
+			return ""
+		}
+		return "taken"
+	})
+	time.Sleep(300 * time.Millisecond)
+	if got := len(fake.sentTexts()); got != sent {
+		t.Errorf("%d more messages after a request that was taken", got-sent)
 	}
 }
 

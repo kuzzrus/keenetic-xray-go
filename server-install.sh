@@ -17,13 +17,12 @@
 set -eu
 
 REPO="kuzzrus/keenetic-xray-go"
-RAW="https://raw.githubusercontent.com/${REPO}/main/packaging/server"
+# The two overrides are for test-install.sh, which installs from local files.
+RAW="${KEENETIC_XRAY_CS_RAW:-https://raw.githubusercontent.com/${REPO}/main/packaging/server}"
 BIN_PATH="/usr/local/bin/keenetic-xray-control-server"
-UNIT_PATH="/etc/systemd/system/keenetic-xray-control-server.service"
-UNIT_URL="${RAW}/keenetic-xray-control-server.service"
-UPDATE_SVC_PATH="/etc/systemd/system/keenetic-xray-control-server-update.service"
-UPDATE_PATH_PATH="/etc/systemd/system/keenetic-xray-control-server-update.path"
-SELF_UPDATE_SCRIPT="/usr/local/lib/keenetic-xray/control-server-self-update.sh"
+SERVICE="keenetic-xray-control-server"
+UNIT_DIR="/etc/systemd/system"
+SCRIPT_DIR="/usr/local/lib/keenetic-xray"
 CONFIG_DIR="/etc/keenetic-xray-control-server"
 STATE_DIR="/var/lib/keenetic-xray-control-server"
 SVC_USER="keenetic-xray"
@@ -33,6 +32,16 @@ die() { echo "server-install: $*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die "run as root (pipe into 'sudo sh', or run 'sudo sh server-install.sh')"
 [ -d /run/systemd/system ] || die "this installer targets systemd only; /run/systemd/system is not present"
 command -v useradd >/dev/null 2>&1 || die "useradd not found; create the '${SVC_USER}' user manually and re-run"
+
+# One at a time: of two, each would take the restart by the other for a crash, and
+# roll back.
+if command -v flock >/dev/null 2>&1; then
+    exec 9>/run/keenetic-xray-server-install.lock
+    flock -n 9 || {
+        echo "server-install: another installation is running, waiting for it"
+        flock -w 600 9 || die "the other installation does not end"
+    }
+fi
 
 # fetch <url> [outfile] -- prints to stdout when no outfile is given.
 # Prefers curl; falls back to wget. Mirrors install.sh: some minimal
@@ -66,11 +75,11 @@ case "$(uname -m)" in
 esac
 echo "server-install: architecture ${ARCH}"
 
-API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+API_URL="${KEENETIC_XRAY_CS_RELEASE:-https://api.github.com/repos/${REPO}/releases/latest}"
 RELEASE_JSON="$(fetch "$API_URL")"
 ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" \
     | grep -o "\"browser_download_url\": *\"[^\"]*keenetic-xray-control-server-linux-${ARCH}\"" \
-    | sed -e 's/.*"\(https[^"]*\)"/\1/' \
+    | sed -e 's/.*"\([^"]*\)"/\1/' \
     | head -n 1)"
 [ -n "$ASSET_URL" ] || die "no keenetic-xray-control-server-linux-${ARCH} asset in the latest release (${API_URL})"
 # goreleaser publishes a single sha256 checksums.txt alongside every
@@ -78,7 +87,7 @@ ASSET_URL="$(printf '%s\n' "$RELEASE_JSON" \
 # release response, so it can't disagree with $ASSET_URL on version.
 CHECKSUMS_URL="$(printf '%s\n' "$RELEASE_JSON" \
     | grep -o '"browser_download_url": *"[^"]*checksums\.txt"' \
-    | sed -e 's/.*"\(https[^"]*\)"/\1/' \
+    | sed -e 's/.*"\([^"]*\)"/\1/' \
     | head -n 1)"
 [ -n "$CHECKSUMS_URL" ] || die "no checksums.txt asset in the latest release (${API_URL})"
 
@@ -92,12 +101,10 @@ echo "server-install: downloading ${ASSET_URL}"
 install -d -m 0755 "$(dirname "$BIN_PATH")"
 TMP_BIN="$(mktemp "${BIN_PATH}.new.XXXXXX")"
 PREV_BIN=""
-# A no-op once mv below succeeds (nothing left at $TMP_BIN to remove);
-# guards the case where fetch/checksum/smoke fails first and set -e exits
-# early. $PREV_BIN only exists once the backup below is actually made
-# (empty until then; `rm -f ""` is a silent no-op), and is cleared again
-# once a rollback consumes it.
-trap 'rm -f "$TMP_BIN" "$PREV_BIN"' EXIT
+STAGE="$(mktemp -d)" # the other files: new/ as downloaded, prev/ as they were
+# Whatever is left of these: nothing at $TMP_BIN once it is in place, and
+# $PREV_BIN is empty until the backup is made (`rm -f ""` is a silent no-op).
+trap 'rm -f "$TMP_BIN" "$PREV_BIN"; rm -rf "$STAGE"' EXIT
 fetch "$ASSET_URL" "$TMP_BIN"
 
 # INST-03: the old version of this script went straight from download to
@@ -115,36 +122,74 @@ chmod 0755 "$TMP_BIN"
 "$TMP_BIN" version >/dev/null 2>&1 \
     || die "downloaded binary does not run ('$TMP_BIN version' failed its smoke test) -- not installing it"
 
-# Keep the previous binary around so a new version that passes its own
-# smoke test but still fails to actually run as the service (bad config
-# migration, a runtime-only crash) can be rolled back automatically below,
-# instead of leaving the server on a broken binary with no way back short
-# of a manual reinstall.
+# Everything is downloaded before anything is changed: a connection that breaks
+# half way must not leave a new binary next to old units, not even started.
+#
+# Self-update path: the control-server runs unprivileged and can't swap
+# its own binary or restart itself. The .path unit watches a trigger file
+# the service *can* create (the Telegram "Обновить сервер" button), and
+# fires a root oneshot that re-runs this installer.
+FILES="${SERVICE}.service ${SERVICE}-update.service ${SERVICE}-update.path control-server-self-update.sh"
+mkdir "$STAGE/new" "$STAGE/prev"
+for _f in $FILES; do
+    fetch "${RAW}/${_f}" "$STAGE/new/$_f"
+    [ -s "$STAGE/new/$_f" ] || die "${RAW}/${_f} is empty"
+done
+
+# place <from-dir> <file> -- puts one of $FILES where it belongs, by a rename: an
+# update runs from control-server-self-update.sh itself, and a shell reads its
+# script as it goes.
+place() {
+    case "$2" in
+        *.sh) _dst="$SCRIPT_DIR/$2" _mode=0755 ;;
+        *) _dst="$UNIT_DIR/$2" _mode=0644 ;;
+    esac
+    install -m "$_mode" "$1/$2" "$_dst.new"
+    mv "$_dst.new" "$_dst"
+}
+
+# healthy -- has the service been up, as one and the same process, for some seconds?
+# Right after a restart systemd calls everything active, a program that is about to
+# crash as well.
+healthy() {
+    _pid=""
+    _n=0
+    while [ "$_n" -lt 10 ]; do
+        sleep 1
+        systemctl is-active --quiet "$SERVICE" || return 1
+        _now="$(systemctl show -p MainPID "$SERVICE")"
+        [ -z "$_pid" ] || [ "$_now" = "$_pid" ] || return 1
+        _pid="$_now"
+        _n=$((_n + 1))
+    done
+}
+
+# Keep what is there now, so a new version that passes its own smoke test but
+# still fails to actually run as the service (bad config migration, a
+# runtime-only crash) can be rolled back automatically below, instead of
+# leaving the server on a broken binary with no way back short of a manual
+# reinstall.
 if [ -e "$BIN_PATH" ]; then
     PREV_BIN="$(mktemp "${BIN_PATH}.prev.XXXXXX")"
     cp -p "$BIN_PATH" "$PREV_BIN"
+    for _f in $FILES; do
+        for _d in "$UNIT_DIR" "$SCRIPT_DIR"; do
+            [ ! -e "$_d/$_f" ] || cp -p "$_d/$_f" "$STAGE/prev/$_f"
+        done
+    done
 fi
-mv "$TMP_BIN" "$BIN_PATH"
 
 id "$SVC_USER" >/dev/null 2>&1 \
     || useradd --system --home-dir "$STATE_DIR" --shell /usr/sbin/nologin "$SVC_USER"
 install -d -o "$SVC_USER" -g "$SVC_USER" -m 0700 "$CONFIG_DIR" "$STATE_DIR"
 
-echo "server-install: installing the systemd unit"
-fetch "$UNIT_URL" "$UNIT_PATH"
-
-# Self-update path: the control-server runs unprivileged and can't swap
-# its own binary or restart itself. The .path unit watches a trigger file
-# the service *can* create (the Telegram "Обновить сервер" button), and
-# fires a root oneshot that re-runs this installer.
-echo "server-install: installing the self-update units"
-install -d -m 0755 /usr/local/lib/keenetic-xray
-fetch "${RAW}/control-server-self-update.sh" "$SELF_UPDATE_SCRIPT"
-chmod 0755 "$SELF_UPDATE_SCRIPT"
-fetch "${RAW}/keenetic-xray-control-server-update.service" "$UPDATE_SVC_PATH"
-fetch "${RAW}/keenetic-xray-control-server-update.path" "$UPDATE_PATH_PATH"
+echo "server-install: installing the program and its systemd units"
+install -d -m 0755 "$SCRIPT_DIR"
+for _f in $FILES; do place "$STAGE/new" "$_f"; done
+mv "$TMP_BIN" "$BIN_PATH"
 systemctl daemon-reload
-systemctl enable --now keenetic-xray-control-server-update.path >/dev/null 2>&1 || true
+rm -f "$STATE_DIR/update.request" # this is the update; the unit would start another
+systemctl enable --now "${SERVICE}-update.path" >/dev/null 2>&1 || true
 
 # Re-running the installer is the update path: the new binary is already
 # in place above. Only run the wizard on a first install (no config yet);
@@ -161,18 +206,19 @@ elif [ -e /dev/tty ]; then
     # so that case fails into the same "finish manually" guidance the
     # no-tty branch below already gives, instead of hanging indefinitely
     # -- and, since this runs under `set -eu`, an unguarded failure here
-    # would otherwise abort the whole script before the chown/
-    # systemctl-enable steps below ever run.
+    # would otherwise abort the whole script without that guidance.
     _setup_ok=1
     if command -v timeout >/dev/null 2>&1; then
         KEENETIC_XRAY_CS_CONFIG="${CONFIG_DIR}/config.json" timeout 300 "$BIN_PATH" setup </dev/tty || _setup_ok=0
     else
         KEENETIC_XRAY_CS_CONFIG="${CONFIG_DIR}/config.json" "$BIN_PATH" setup </dev/tty || _setup_ok=0
     fi
+    chown -R "${SVC_USER}:${SVC_USER}" "$CONFIG_DIR" "$STATE_DIR" # what root has just written
     if [ "$_setup_ok" = 0 ]; then
         echo "server-install: setup wizard failed, was cancelled, or timed out -- finish manually:" >&2
         echo "  KEENETIC_XRAY_CS_CONFIG=${CONFIG_DIR}/config.json ${BIN_PATH} setup" >&2
         echo "  systemctl enable --now keenetic-xray-control-server" >&2
+        exit 1
     fi
 else
     echo "server-install: no controlling terminal -- finish manually:" >&2
@@ -187,31 +233,35 @@ chown -R "${SVC_USER}:${SVC_USER}" "$CONFIG_DIR" "$STATE_DIR"
 # process if not) -- `enable --now` alone would leave an already-running
 # old binary in place on an update.
 echo "server-install: (re)starting the service"
-systemctl enable keenetic-xray-control-server >/dev/null 2>&1 || true
-systemctl restart keenetic-xray-control-server
+systemctl enable "$SERVICE" >/dev/null 2>&1 || true
+systemctl restart "$SERVICE" || true # healthy has the last word
 
-if systemctl is-active --quiet keenetic-xray-control-server; then
+if healthy; then
     VERSION="$("$BIN_PATH" version 2>/dev/null || echo '?')"
-    echo "server-install: keenetic-xray-control-server $VERSION is running"
+    echo "server-install: ${SERVICE} $VERSION is running"
     exit 0
 fi
 
-echo "server-install: the service did not come up; recent logs:" >&2
-journalctl -u keenetic-xray-control-server -n 20 --no-pager >&2 || true
+echo "server-install: the service did not come up, or did not stay up; recent logs:" >&2
+journalctl -u "$SERVICE" -n 20 --no-pager >&2 || true
 
 # The new binary smoke-tested fine standalone but still failed as the
 # actual service (bad config migration, a runtime-only crash) -- roll
 # back to whatever was running before this install/update, if anything.
 [ -n "$PREV_BIN" ] || die "the service failed to start and there is no previous binary to roll back to"
 
-echo "server-install: rolling back to the previously installed binary" >&2
+echo "server-install: rolling back to the previous version" >&2
 mv "$PREV_BIN" "$BIN_PATH"
 PREV_BIN=""
-systemctl restart keenetic-xray-control-server || true
-if systemctl is-active --quiet keenetic-xray-control-server; then
-    echo "server-install: rolled back -- the previous binary is running again" >&2
+for _f in $FILES; do
+    [ ! -e "$STAGE/prev/$_f" ] || place "$STAGE/prev" "$_f"
+done
+systemctl daemon-reload
+systemctl restart "$SERVICE" || true
+if healthy; then
+    echo "server-install: rolled back -- the previous version is running again" >&2
 else
-    echo "server-install: rollback restart also failed; recent logs:" >&2
-    journalctl -u keenetic-xray-control-server -n 20 --no-pager >&2 || true
+    echo "server-install: the previous version does not stay up either; recent logs:" >&2
+    journalctl -u "$SERVICE" -n 20 --no-pager >&2 || true
 fi
 exit 1

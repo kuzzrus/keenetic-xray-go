@@ -193,5 +193,8 @@ func saveSettings(s settings, configPath string, out io.Writer) error {
 	if _, err := botcontrol.LoadOrGenerateCert(s.CertPath, s.KeyPath, "keenetic-xray-control-server"); err != nil {
 		fmt.Fprintln(out, "  предупреждение: TLS-сертификат не проверен/не создан:", err)
 	}
+	for _, path := range []string{configPath, s.CertPath, s.KeyPath} {
+		giveToDirOwner(path)
+	}
 	return nil
 }

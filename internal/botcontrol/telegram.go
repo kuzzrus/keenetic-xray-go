@@ -55,6 +55,7 @@ type TelegramBot struct {
 	// button touches -- a systemd .path unit watches it and runs the
 	// root self-update. Empty -> the button isn't configured.
 	SelfUpdatePath string
+	updateWait     time.Duration // see serverUpdateWait; tests shorten it
 
 	// CurrentVersion is this server's own version: the one that "update the
 	// agents on all routers" is about (see telegram_fleet.go).

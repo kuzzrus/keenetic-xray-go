@@ -95,13 +95,14 @@ type screenKey struct {
 	msg  int
 }
 
-func (s *screenSeq) touch(chat int64, msg int) {
+func (s *screenSeq) touch(chat int64, msg int) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.n == nil || len(s.n) > 1024 {
 		s.n = map[screenKey]uint64{}
 	}
 	s.n[screenKey{chat, msg}]++
+	return s.n[screenKey{chat, msg}]
 }
 
 func (s *screenSeq) current(chat int64, msg int) uint64 {
@@ -114,14 +115,14 @@ func (s *screenSeq) current(chat int64, msg int) uint64 {
 // of message msgID.
 func (b *TelegramBot) showL7SNIStats(ctx context.Context, chatID int64, msgID int, id string) {
 	title := "📈 L7-счётчики — " + id
-	cmdID, err := b.Store.Enqueue(id, ActionL7SNIStats, nil)
+	cmdID, err := b.enqueue(id, ActionL7SNIStats, nil)
 	if err != nil {
 		b.editMessageText(ctx, chatID, msgID, title+"\n\nне поставлено в очередь: "+err.Error(), l7sniStatsKB(id))
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, title+"\n\n⏳ загружаю…", l7sniStatsKB(id))
 	b.inBackground(chatID, func() {
-		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
+		res, ok := b.await(ctx, cmdID, b.resultTimeout())
 		switch {
 		case !ok:
 			b.editMessageText(ctx, chatID, msgID, title+"\n\n⌛ роутер не ответил", l7sniStatsKB(id))

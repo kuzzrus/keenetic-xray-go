@@ -128,6 +128,7 @@ func TestTelegramBot_LateL7SNIStateDoesNotRedrawAScreenTheOperatorLeft(t *testin
 	fake.waitForReply(t, 3*time.Second)
 	msgID := fake.lastSent(t).MessageID
 
+	polls(t, store, "home")
 	fake.pushCallback(1, msgID, "adxQ:home")
 	fake.waitForEditContaining(t, 3*time.Second, "🔍 L7 SNI и QUIC — home")
 	// the operator does not wait for the router and goes Back

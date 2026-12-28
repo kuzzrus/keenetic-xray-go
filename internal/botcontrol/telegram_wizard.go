@@ -23,6 +23,7 @@ type wizState struct {
 	// secretDeleted is whether the message holding a secret (wizRCIToken)
 	// was deleted from the chat -- see handleMessage.
 	secretDeleted bool
+	ended         bool // guarded by wizardMu; see wizardOpen
 }
 
 type wizStep int
@@ -42,22 +43,11 @@ const (
 	wizRCIToken     // the RCI access token for 🔌 RCI -- a secret, deleted from the chat on receipt
 )
 
-// wizardStepIs reports whether chatID's active dialog is at step.
-func (b *TelegramBot) wizardStepIs(chatID int64, step wizStep) bool {
+// wizardOpen reports whether dialog st still waits for an answer.
+func (b *TelegramBot) wizardOpen(st *wizState) bool {
 	b.wizardMu.Lock()
 	defer b.wizardMu.Unlock()
-	st, ok := b.wizards[chatID]
-	return ok && st.step == step
-}
-
-// markSecretDeleted records on chatID's dialog whether the message that
-// carried its secret was deleted.
-func (b *TelegramBot) markSecretDeleted(chatID int64, deleted bool) {
-	b.wizardMu.Lock()
-	defer b.wizardMu.Unlock()
-	if st, ok := b.wizards[chatID]; ok {
-		st.secretDeleted = deleted
-	}
+	return st != nil && !st.ended
 }
 
 func (b *TelegramBot) startAddRouterWizard(ctx context.Context, chatID int64) {
@@ -75,7 +65,7 @@ func (b *TelegramBot) startRenameWizard(ctx context.Context, chatID int64, route
 	b.wizardMu.Lock()
 	b.wizards[chatID] = &wizState{step: wizRenameName, routerID: routerID}
 	b.wizardMu.Unlock()
-	b.sendMessage(ctx, chatID, "Новое имя для "+routerID+" (пустая строка — совпадёт с id).\nОтмена: /cancel")
+	b.sendMessage(ctx, chatID, "Новое имя для "+routerID+" («-» — как id).\nОтмена: /cancel")
 }
 
 // startSlotSourceWizard prompts for one slot's source -- a vless://,
@@ -161,35 +151,36 @@ func (b *TelegramBot) wizardRCIToken(ctx context.Context, chatID int64, st *wizS
 		b.sendMessage(ctx, chatID, "это не похоже на токен: одна строка из латиницы, цифр и +/=_.- от 16 символов. Ещё раз или /cancel") // stays armed
 		return
 	}
-	b.wizardClear(chatID)
+	b.wizardClear(chatID, st)
 	out, answered, errText := b.enqueueAndWait(ctx, st.routerID, ActionRCIToken, []string{token})
-	reply := b.stepResult(st.routerID, answered, errText, strings.TrimSpace(out))
+	reply := b.stepResult(answered, errText, strings.TrimSpace(out))
 	if !st.secretDeleted {
 		reply += "\n\n⚠️ Удалить сообщение с токеном не получилось — удали его сам: токен даёт права администратора на роутере."
 	}
 	b.sendMessage(ctx, chatID, reply)
 }
 
-func (b *TelegramBot) wizardClear(chatID int64) {
+// wizardClear ends dialog st, and not another one that a button has started meanwhile.
+func (b *TelegramBot) wizardClear(chatID int64, st *wizState) {
 	b.wizardMu.Lock()
-	delete(b.wizards, chatID)
+	st.ended = true
+	if b.wizards[chatID] == st {
+		delete(b.wizards, chatID)
+	}
 	b.wizardMu.Unlock()
 }
 
-// handleWizardText feeds one message line into a chat's active dialog.
+// handleWizardText feeds one message line into dialog st, nil for none.
 // It returns true if the message was consumed by a dialog (so the normal
 // command dispatch should be skipped). Any /command other than /cancel
 // aborts the dialog and is left for dispatch to handle.
-func (b *TelegramBot) handleWizardText(ctx context.Context, chatID int64, text string) bool {
-	b.wizardMu.Lock()
-	st, ok := b.wizards[chatID]
-	b.wizardMu.Unlock()
-	if !ok {
+func (b *TelegramBot) handleWizardText(ctx context.Context, chatID int64, st *wizState, text string) bool {
+	if st == nil {
 		return false
 	}
 
-	if strings.HasPrefix(text, "/") {
-		b.wizardClear(chatID)
+	if strings.HasPrefix(text, "/") && (st.step != wizRCIToken || isCommandLine(text)) {
+		b.wizardClear(chatID, st)
 		if text == "/cancel" {
 			b.sendMessage(ctx, chatID, "Отменено.")
 			return true
@@ -200,7 +191,7 @@ func (b *TelegramBot) handleWizardText(ctx context.Context, chatID int64, text s
 	switch st.step {
 	case wizRouterID:
 		if !ValidRouterID(text) {
-			b.sendMessage(ctx, chatID, "id: латиница, цифры, _ или -, до 64 символов. Ещё раз или /cancel")
+			b.sendMessage(ctx, chatID, "id: латиница, цифры, _ или -, до 32 символов. Ещё раз или /cancel")
 			return true
 		}
 		if b.Store.HasRouter(text) {
@@ -209,16 +200,16 @@ func (b *TelegramBot) handleWizardText(ctx context.Context, chatID int64, text s
 		}
 		st.routerID = text
 		st.step = wizRouterName
-		b.sendMessage(ctx, chatID, "Имя для отображения (например: Дом). Пустая строка — совпадёт с id.")
+		b.sendMessage(ctx, chatID, "Имя для отображения (например: Дом). «-» — как id.")
 		return true
 
 	case wizRouterName:
 		name := strings.TrimSpace(text)
-		if name == "" {
+		if name == "" || name == "-" {
 			name = st.routerID
 		}
 		token, err := b.Store.AddRouter(st.routerID, name)
-		b.wizardClear(chatID)
+		b.wizardClear(chatID, st)
 		if err != nil {
 			b.sendMessage(ctx, chatID, fmt.Sprintf("не добавлено: %v", err))
 			return true
@@ -228,11 +219,11 @@ func (b *TelegramBot) handleWizardText(ctx context.Context, chatID int64, text s
 
 	case wizRenameName:
 		name := strings.TrimSpace(text)
-		if name == "" {
+		if name == "" || name == "-" {
 			name = st.routerID
 		}
 		err := b.Store.RenameRouter(st.routerID, name)
-		b.wizardClear(chatID)
+		b.wizardClear(chatID, st)
 		if err != nil {
 			b.sendMessage(ctx, chatID, fmt.Sprintf("не переименовано: %v", err))
 			return true
@@ -288,9 +279,12 @@ func (b *TelegramBot) handleWizardText(ctx context.Context, chatID int64, text s
 		return true
 	}
 
-	b.wizardClear(chatID)
+	b.wizardClear(chatID, st)
 	return true
 }
+
+// maxConfFile is far more than any WireGuard configuration has.
+const maxConfFile = 64 << 10
 
 // handleWizardDocument feeds one uploaded file into a chat's active
 // dialog when that dialog is waiting for a slot source (wizSlotSource,
@@ -298,11 +292,8 @@ func (b *TelegramBot) handleWizardText(ctx context.Context, chatID int64, text s
 // .conf as a file instead of pasting a vpn:// link. Returns false when
 // there's no dialog wanting a document right now, so the caller can
 // reply with a generic hint instead of silently dropping the file.
-func (b *TelegramBot) handleWizardDocument(ctx context.Context, chatID int64, doc *tgDocument) bool {
-	b.wizardMu.Lock()
-	st, ok := b.wizards[chatID]
-	b.wizardMu.Unlock()
-	if !ok || st.step != wizSlotSource {
+func (b *TelegramBot) handleWizardDocument(ctx context.Context, chatID int64, st *wizState, doc *tgDocument) bool {
+	if st == nil || st.step != wizSlotSource {
 		return false
 	}
 
@@ -310,6 +301,11 @@ func (b *TelegramBot) handleWizardDocument(ctx context.Context, chatID int64, do
 	if err != nil {
 		b.sendMessage(ctx, chatID, fmt.Sprintf("не удалось скачать файл %q: %s", doc.FileName, b.scrubToken(err)))
 		return true // consumed -- wizard stays armed, same as a bad pasted link
+	}
+
+	if len(data) > maxConfFile {
+		b.sendMessage(ctx, chatID, "это не похоже на .conf AmneziaWG: файл слишком большой. Ещё раз или /cancel")
+		return true
 	}
 
 	// A vpn:// link is exactly "vpn://" + base64(.conf text) -- see
@@ -345,13 +341,13 @@ func (b *TelegramBot) wizardSetSlotSource(ctx context.Context, chatID int64, st 
 		args = append(args, strings.Join(fields[1:], " "))
 	}
 
-	b.wizardClear(chatID)
+	b.wizardClear(chatID, st)
 	action := ActionSetBackupSource
 	if st.primary {
 		action = ActionSetPrimarySource
 	}
 	out, answered, errText := b.enqueueAndWait(ctx, st.routerID, action, args)
-	b.sendMessage(ctx, chatID, b.stepResult(st.routerID, answered, errText, "✅ "+strings.TrimSpace(out)))
+	b.sendMessage(ctx, chatID, b.stepResult(answered, errText, "✅ "+strings.TrimSpace(out)))
 }
 
 func (b *TelegramBot) wizardSetPorts(ctx context.Context, chatID int64, st *wizState, line string) {
@@ -361,9 +357,9 @@ func (b *TelegramBot) wizardSetPorts(ctx context.Context, chatID int64, st *wizS
 		return
 	}
 
-	b.wizardClear(chatID)
+	b.wizardClear(chatID, st)
 	out, answered, errText := b.enqueueAndWait(ctx, st.routerID, ActionSetPorts, fields)
-	b.sendMessage(ctx, chatID, b.stepResult(st.routerID, answered, errText, "✅ "+strings.TrimSpace(out)))
+	b.sendMessage(ctx, chatID, b.stepResult(answered, errText, "✅ "+strings.TrimSpace(out)))
 }
 
 func (b *TelegramBot) wizardSetProxyIface(ctx context.Context, chatID int64, st *wizState, line string) {
@@ -373,9 +369,9 @@ func (b *TelegramBot) wizardSetProxyIface(ctx context.Context, chatID int64, st 
 		return
 	}
 
-	b.wizardClear(chatID)
+	b.wizardClear(chatID, st)
 	out, answered, errText := b.enqueueAndWait(ctx, st.routerID, ActionProxy0Config, []string{"", iface[0]})
-	b.sendMessage(ctx, chatID, b.stepResult(st.routerID, answered, errText, "✅ "+strings.TrimSpace(out)))
+	b.sendMessage(ctx, chatID, b.stepResult(answered, errText, "✅ "+strings.TrimSpace(out)))
 }
 
 // startRouteEntriesWizard begins the two-step "add/remove entries in a
@@ -402,13 +398,13 @@ func (b *TelegramBot) wizardRouteEntries(ctx context.Context, chatID int64, st *
 		b.sendMessage(ctx, chatID, "пусто — вставь домены/IP/подсети, или /cancel") // stays armed
 		return
 	}
-	b.wizardClear(chatID)
+	b.wizardClear(chatID, st)
 	action := ActionRoutesAdd
 	if st.del {
 		action = ActionRoutesDel
 	}
 	out, answered, errText := b.enqueueAndWait(ctx, st.routerID, action, []string{st.listName, strings.Join(entries, " ")})
-	msg := b.stepResult(st.routerID, answered, errText, "✅ "+strings.TrimSpace(out))
+	msg := b.stepResult(answered, errText, "✅ "+strings.TrimSpace(out))
 	if !st.del && answered && errText == "" {
 		// Added: offer to find the other domains the new sites' pages load from.
 		b.offerScan(ctx, chatID, st.routerID, st.listName, entries, msg)
@@ -417,16 +413,11 @@ func (b *TelegramBot) wizardRouteEntries(ctx context.Context, chatID int64, st *
 	b.sendMessage(ctx, chatID, msg)
 }
 
-// stepResult phrases the outcome of one enqueueAndWait wizard step. The
-// "no answer" case is split by whether the router looks online -- a
-// command queued for an offline router will run on reconnect, so
-// "попробуйте ещё раз" would be misleading.
-func (b *TelegramBot) stepResult(routerID string, answered bool, errText, ok string) string {
+// stepResult phrases the outcome of one enqueueAndWait wizard step.
+func (b *TelegramBot) stepResult(answered bool, errText, ok string) string {
 	switch {
-	case !answered && errText != "":
-		return errText
 	case !answered:
-		return queuedNote(b.Store.LastPollAt(routerID))
+		return errText
 	case errText != "":
 		return "ошибка: " + errText
 	default:

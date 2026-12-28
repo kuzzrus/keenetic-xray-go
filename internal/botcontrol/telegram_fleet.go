@@ -57,19 +57,13 @@ type fleetView struct {
 // It returns the version it has offered to each router, for AppUpdateWatcher not to
 // say the same again.
 func (b *TelegramBot) ServerStarted(updated bool) map[string]string {
-	b.initClient()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
 	by := b.takeServerUpdateRequest()
 	var chats []int64
 	switch {
 	case updated:
-		for chat := range b.AllowedChats {
-			chats = append(chats, chat)
-		}
+		chats = b.everyChat()
 	case by != 0:
-		b.sendMessage(ctx, by, "🔄 Сервер перезапущен, версия та же: "+bareVersion(b.CurrentVersion))
+		b.announce("🔄 Сервер перезапущен, версия та же: "+bareVersion(b.CurrentVersion), inlineKeyboard{}, by)
 		chats = []int64{by}
 	default:
 		return nil
@@ -78,20 +72,14 @@ func (b *TelegramBot) ServerStarted(updated bool) map[string]string {
 	behind, current := b.agentsBehind()
 	if len(behind) == 0 {
 		if len(current) > 0 {
-			for _, chat := range chats {
-				b.sendMessage(ctx, chat, b.nothingToUpdate())
-			}
+			b.announce(b.nothingToUpdate(), inlineKeyboard{}, chats...)
 		}
 		return nil
 	}
 	offered := map[string]string{}
-	for _, chat := range chats {
-		if b.sendMessageKB(ctx, chat, b.updateAllText(behind, current), updateAllKB()) == 0 {
-			continue // not delivered
-		}
-		for _, r := range behind {
-			offered[r.ID] = b.CurrentVersion
-		}
+	b.announce(b.updateAllText(behind, current), updateAllKB(), chats...)
+	for _, r := range behind {
+		offered[r.ID] = b.CurrentVersion
 	}
 	return offered
 }
@@ -204,7 +192,7 @@ func (b *TelegramBot) updateAllYes(ctx context.Context, cb tgCallbackQuery) {
 	b.fleetMu.Lock()
 	b.fleet = f
 	b.fleetMu.Unlock()
-	b.inBackground(cb.Message.Chat.ID, func() { b.followFleet(ctx, f) })
+	b.inBackground(cb.Message.Chat.ID, func() { b.followFleet(stay(ctx), f) })
 }
 
 // updateAllNo leaves the agents alone, unless another chat has said yes already.

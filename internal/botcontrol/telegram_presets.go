@@ -160,14 +160,14 @@ func (b *TelegramBot) openPresetCategoriesScreen(ctx context.Context, cb tgCallb
 		return
 	}
 	chatID, msgID := cb.Message.Chat.ID, cb.Message.MessageID
-	cmdID, err := b.Store.Enqueue(id, ActionRoutesPresetList, nil)
+	cmdID, err := b.enqueue(id, ActionRoutesPresetList, nil)
 	if err != nil {
-		b.editCB(ctx, cb, "не поставлено в очередь: "+err.Error(), routesBackKB(id))
+		b.editCB(ctx, cb, notQueued(err), routesBackKB(id))
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "📦 Готовые списки "+id+"\n\n⏳ загружаю…", routesBackKB(id))
 	b.inBackground(chatID, func() {
-		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
+		res, ok := b.await(ctx, cmdID, b.resultTimeout())
 		if !ok {
 			b.editMessageText(ctx, chatID, msgID, "📦 Готовые списки "+id+"\n\n⌛ роутер не ответил", routesBackKB(id))
 			return
@@ -307,29 +307,29 @@ func presetScreenText(it presetItem, hasIP bool, ipResolvers []string) string {
 // update.
 func (b *TelegramBot) enqueuePresetAction(ctx context.Context, cb tgCallbackQuery, id string, catIdx int, action string, args []string) {
 	chatID, msgID := cb.Message.Chat.ID, cb.Message.MessageID
-	cmdID, err := b.Store.Enqueue(id, action, args)
+	cmdID, err := b.enqueue(id, action, args)
 	if err != nil {
-		b.editCB(ctx, cb, "не поставлено в очередь: "+err.Error(), routesBackKB(id))
+		b.editCB(ctx, cb, notQueued(err), routesBackKB(id))
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "📦 Готовые списки "+id+"\n\n⏳ …", routesBackKB(id))
 	b.inBackground(chatID, func() {
-		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
+		res, ok := b.await(ctx, cmdID, b.resultTimeout())
 		head := "✅ готово"
 		switch {
 		case !ok:
-			head = "⌛ роутер не ответил"
+			head = cmdID.unanswered()
 		case res.Err != "":
 			head = "⚠️ " + res.Err
 		case strings.TrimSpace(res.Output) != "":
 			head = strings.TrimSpace(res.Output)
 		}
-		nCmd, e := b.Store.Enqueue(id, ActionRoutesPresetList, nil)
+		nCmd, e := b.enqueue(id, ActionRoutesPresetList, nil)
 		if e != nil {
 			b.editMessageText(ctx, chatID, msgID, head, routesBackKB(id))
 			return
 		}
-		nr, nok := b.Store.AwaitResult(ctx, id, nCmd, b.resultTimeout())
+		nr, nok := b.await(ctx, nCmd, b.resultTimeout())
 		if !nok || nr.Err != "" {
 			b.editMessageText(ctx, chatID, msgID, head, routesBackKB(id))
 			return

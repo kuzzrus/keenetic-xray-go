@@ -256,7 +256,7 @@ func TestTelegramBot_AdaptiveScreenWithoutAnAnswer(t *testing.T) {
 	}
 
 	fake.pushCallback(1, msgID, "act:adrt_off:home")
-	text = fake.waitForEditContaining(t, 3*time.Second, "роутер не ответил")
+	text = fake.waitForEditContaining(t, 3*time.Second, "роутер ещё не ответил")
 	if strings.Contains(text, "Выключена") {
 		t.Errorf("claims that it is off already:\n%s", text)
 	}
@@ -303,6 +303,7 @@ func TestTelegramBot_AdaptiveSettingsStayOnTheirScreen(t *testing.T) {
 // keeps the screen they are on.
 func TestTelegramBot_LateAdaptiveStateDoesNotRedrawAScreenTheOperatorLeft(t *testing.T) {
 	fake, store, msgID := adaptiveBot(t, 5*time.Second)
+	polls(t, store, "home")
 	fake.pushCallback(1, msgID, "adrt:home")
 	fake.waitForEditContaining(t, 3*time.Second, "спрашиваю роутер")
 	fake.pushCallback(1, msgID, "routers")

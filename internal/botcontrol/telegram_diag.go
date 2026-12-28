@@ -21,13 +21,9 @@ func (b *TelegramBot) sendDiagFile(ctx context.Context, chatID int64, routerID s
 		b.sendMessage(ctx, chatID, fmt.Sprintf("нет такого роутера %q. Список: /routers", routerID))
 		return
 	}
-	cmdID, err := b.Store.Enqueue(routerID, ActionDiag, nil)
+	cmdID, err := b.enqueue(routerID, ActionDiag, nil)
 	if err != nil {
-		b.sendMessage(ctx, chatID, "не удалось поставить команду в очередь: "+err.Error())
-		return
-	}
-	if !routerOnline(b.Store.LastPollAt(routerID)) {
-		b.sendMessage(ctx, chatID, routerID+": "+queuedNote(b.Store.LastPollAt(routerID)))
+		b.sendMessage(ctx, chatID, routerID+": "+err.Error())
 		return
 	}
 	b.sendMessage(ctx, chatID, "🧾 собираю диагностику "+routerID+" — это до минуты…")
@@ -35,7 +31,7 @@ func (b *TelegramBot) sendDiagFile(ctx context.Context, chatID int64, routerID s
 	if timeout <= 0 {
 		timeout = DefaultDiagTimeout
 	}
-	result, ok := b.Store.AwaitResult(ctx, routerID, cmdID, timeout)
+	result, ok := b.await(ctx, cmdID, timeout)
 	switch {
 	case !ok:
 		b.sendMessage(ctx, chatID, routerID+": ⌛ отчёт не пришёл вовремя — повтори 🧾 Диагностика чуть позже")

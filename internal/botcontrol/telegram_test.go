@@ -38,6 +38,9 @@ type fakeTelegram struct {
 	gone map[int]bool
 	// busy is how many more edits are turned away with a 429.
 	busy int
+	// refuse, when set, is the status (0 for none) and the pause in seconds that
+	// sendMessage to a chat is answered with.
+	refuse func(chatID int64) (status, retryAfter int)
 }
 
 // sentDocument is one sendDocument upload.
@@ -143,6 +146,14 @@ func newFakeTelegram(t *testing.T) (*httptest.Server, *fakeTelegram) {
 			}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			f.mu.Lock()
+			if f.refuse != nil {
+				if status, pause := f.refuse(body.ChatID); status != 0 {
+					f.mu.Unlock()
+					w.WriteHeader(status)
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error_code": status, "description": "no", "parameters": map[string]any{"retry_after": pause}})
+					return
+				}
+			}
 			f.nextMsg++
 			id := f.nextMsg
 			f.sent = append(f.sent, sentMessage{ChatID: body.ChatID, MessageID: id, Text: body.Text, Buttons: flattenKB(body.ReplyMarkup), ParseMode: body.ParseMode})
@@ -334,6 +345,7 @@ func TestTelegramBot_NotifyServer_ReachesEveryAllowedChat(t *testing.T) {
 	b := &TelegramBot{Token: "t", AllowedChats: map[int64]bool{1: true, 2: true}, APIBase: srv.URL}
 
 	b.NotifyServer("✅ Сервер обновлён: 0.6.1 → 0.6.2")
+	settle(t, b)
 
 	texts := fake.sentTexts()
 	got := 0
@@ -760,9 +772,9 @@ func TestTelegramBot_TimesOutWhenRouterNeverAnswers(t *testing.T) {
 	}
 	runBotInBackground(t, bot)
 
-	fake.push(1, "/status router-1")
+	fake.push(1, "/restart router-1")
 	reply := fake.waitForReply(t, 3*time.Second)
-	if !strings.Contains(reply, "ещё не ответил") {
+	if !strings.Contains(reply, "в очереди") || strings.Contains(reply, "офлайн") {
 		t.Errorf("reply = %q, want a not-answered-yet message", reply)
 	}
 }

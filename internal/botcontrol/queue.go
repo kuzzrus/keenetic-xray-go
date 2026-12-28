@@ -196,6 +196,17 @@ func (s *Store) Queued(routerID, commandID string) bool {
 	return ok && slices.ContainsFunc(rs.Pending, func(cmd Command) bool { return cmd.ID == commandID })
 }
 
+// Withdraw takes a command back that routerID has not fetched yet. It is not worth an
+// error: at worst the router answers a question that nobody asks any more.
+func (s *Store) Withdraw(routerID, commandID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rs, ok := s.state.Routers[routerID]; ok {
+		rs.Pending = slices.DeleteFunc(slices.Clone(rs.Pending), func(cmd Command) bool { return cmd.ID == commandID })
+		s.dirty = true
+	}
+}
+
 // enqueueLocked is Enqueue; caller must hold s.mu.
 func (s *Store) enqueueLocked(routerID, action string, args []string) (string, error) {
 	if _, ok := s.state.Registry[routerID]; !ok {

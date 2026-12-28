@@ -432,14 +432,14 @@ func adaptiveExcludedKB(id string, entries []string, page int) inlineKeyboard {
 // place of message msgID. head, when set, goes on top.
 func (b *TelegramBot) showAdaptiveList(ctx context.Context, chatID int64, msgID int, id, head string) {
 	title := "📋 Что в туннеле — " + id
-	cmdID, err := b.Store.Enqueue(id, ActionAdaptiveRouteList, nil)
+	cmdID, err := b.enqueue(id, ActionAdaptiveRouteList, nil)
 	if err != nil {
 		b.editMessageText(ctx, chatID, msgID, title+"\n\nне поставлено в очередь: "+err.Error(), adaptiveBackKB(id))
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, title+"\n\n⏳ загружаю…", adaptiveBackKB(id))
 	b.inBackground(chatID, func() {
-		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
+		res, ok := b.await(ctx, cmdID, b.resultTimeout())
 		switch {
 		case !ok:
 			b.editMessageText(ctx, chatID, msgID, withHead(head, title+"\n\n⌛ роутер не ответил"), adaptiveBackKB(id))
@@ -456,14 +456,14 @@ func (b *TelegramBot) showAdaptiveList(ctx context.Context, chatID int64, msgID 
 // showAdaptiveExcluded is showAdaptiveList for the exclusions screen.
 func (b *TelegramBot) showAdaptiveExcluded(ctx context.Context, chatID int64, msgID int, id, head string) {
 	title := "🚫 Исключения — " + id
-	cmdID, err := b.Store.Enqueue(id, ActionAdaptiveRouteExcluded, nil)
+	cmdID, err := b.enqueue(id, ActionAdaptiveRouteExcluded, nil)
 	if err != nil {
 		b.editMessageText(ctx, chatID, msgID, title+"\n\nне поставлено в очередь: "+err.Error(), adaptiveBackKB(id))
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, title+"\n\n⏳ загружаю…", adaptiveBackKB(id))
 	b.inBackground(chatID, func() {
-		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
+		res, ok := b.await(ctx, cmdID, b.resultTimeout())
 		switch {
 		case !ok:
 			b.editMessageText(ctx, chatID, msgID, withHead(head, title+"\n\n⌛ роутер не ответил"), adaptiveBackKB(id))
@@ -490,17 +490,17 @@ func withHead(head, text string) string {
 // show, only the reason.
 func (b *TelegramBot) adaptiveMutate(ctx context.Context, chatID int64, msgID int, id, action string, args []string,
 	refresh func(ctx context.Context, chatID int64, msgID int, id, head string)) {
-	cmdID, err := b.Store.Enqueue(id, action, args)
+	cmdID, err := b.enqueue(id, action, args)
 	if err != nil {
-		b.editMessageText(ctx, chatID, msgID, "не поставлено в очередь: "+err.Error(), adaptiveBackKB(id))
+		b.editMessageText(ctx, chatID, msgID, notQueued(err), adaptiveBackKB(id))
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "🎯 Адаптивная маршрутизация "+id+"\n\n⏳ …", adaptiveBackKB(id))
 	b.inBackground(chatID, func() {
-		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
+		res, ok := b.await(ctx, cmdID, b.resultTimeout())
 		switch {
 		case !ok:
-			b.editMessageText(ctx, chatID, msgID, "⌛ роутер не ответил — изменение выполнится при следующем poll", adaptiveBackKB(id))
+			b.editMessageText(ctx, chatID, msgID, cmdID.unanswered(), adaptiveBackKB(id))
 		case res.Err != "":
 			b.editMessageText(ctx, chatID, msgID, "⚠️ "+res.Err, adaptiveBackKB(id))
 		default:
@@ -520,6 +520,9 @@ func (b *TelegramBot) showAdaptiveNames(ctx context.Context, chatID int64, msgID
 	}}
 	title := "🔖 Сайты в памяти — " + id + "\n\n"
 	b.runAndRedraw(ctx, chatID, msgID, id, ActionAdaptiveRouteNames, nil, title+"⏳ загружаю…", kb, func(res *Result) {
+		if res == nil {
+			res = &Result{Err: "роутер не ответил"}
+		}
 		b.editMessageText(ctx, chatID, msgID, title+answerHead(res), kb)
 	})
 }

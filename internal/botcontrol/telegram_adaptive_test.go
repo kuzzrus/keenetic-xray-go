@@ -110,6 +110,68 @@ func TestAdaptiveList_NeverExpiringAndCap(t *testing.T) {
 	}
 }
 
+// Remembered sites: the agent says how many there are and which addresses are in
+// the set only because of them.
+func TestAdaptiveList_RememberedSites(t *testing.T) {
+	entries := adaptiveroute.JoinEntries([]adaptiveroute.Member{
+		{Addr: "198.51.100.10", Left: time.Hour, HasTimeout: true},
+		{Addr: "198.51.100.11", Left: 20 * time.Minute, HasTimeout: true},
+	}, (&adaptiveroute.Snapshot{Notes: []adaptiveroute.Note{
+		{Addr: "198.51.100.10", Tier: adaptiveroute.TierConfirmed, Reason: "known-name", Host: "www.site.example", Client: "192.168.1.50", Proto: "tcp", DPort: 443},
+		{Addr: "198.51.100.11", Tier: adaptiveroute.TierNamed, Reason: "known-name", Host: "www.site.example", Client: "192.168.1.50"},
+	}}).Lookup)
+	st := sampleStats()
+	st.Sites = 7
+	d := parseAdaptiveList(formatAdaptiveList(entries, st, 0))
+	if d.tally != (adaptiveroute.Tally{Total: 2, Confirmed: 1, Named: 1}) || d.stats.Sites != 7 || !d.bySite {
+		t.Errorf("parsed = %+v", d)
+	}
+	text := adaptiveListScreenText("home", d, 0, "")
+	for _, want := range []string{
+		"подтверждено 1 · подсетей 0 · по памяти 1\n",
+		"Сайтов в памяти: 7\n",
+		"1. ✅ 198.51.100.10 · ещё 1ч · www.site.example · 192.168.1.50 tcp/443",
+		"2. 🔖 198.51.100.11 · ещё 20м · www.site.example · 192.168.1.50",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("screen lacks %q:\n%s", want, text)
+		}
+	}
+	if cb := callbacks(adaptiveListKB("home", d, 0)); !cb["adxM:home"] {
+		t.Errorf("no way to the list of sites: %v", cb)
+	}
+	d.stats.Sites = 0
+	if cb := callbacks(adaptiveListKB("home", d, 0)); cb["adxM:home"] {
+		t.Error("a button to an empty list of sites")
+	}
+
+	card := adaptiveItemText(d.entries[1], true)
+	for _, want := range []string{"🔖 по памяти", "Имя: www.site.example", "По памяти: сайт уже был заблокирован", "Сайт можно исключить и целиком"} {
+		if !strings.Contains(card, want) {
+			t.Errorf("card lacks %q:\n%s", want, card)
+		}
+	}
+	nameless := d.entries[1]
+	nameless.host = ""
+	for _, c := range []struct {
+		what   string
+		e      adaptiveListEntry
+		bySite bool
+		want   bool
+	}{
+		{"a named entry", d.entries[1], true, true},
+		{"an entry without a name", nameless, true, false},
+		{"an agent that knows addresses only", d.entries[1], false, false},
+	} {
+		if got := callbacks(adaptiveItemKB("home", 1, c.e, c.bySite))["adxE:home:1:s"]; got != c.want {
+			t.Errorf("%s: excluding the site is offered: %v, want %v", c.what, got, c.want)
+		}
+		if got := strings.Contains(adaptiveItemText(c.e, c.bySite), "целиком"); got != c.want {
+			t.Errorf("%s: excluding the site is mentioned: %v, want %v", c.what, got, c.want)
+		}
+	}
+}
+
 func TestParseAdaptiveList_ToleratesOtherVersions(t *testing.T) {
 	out := "#n\t1\t0\t1\t0\t0\t0\r\n" +
 		"#future-header\t1\t2\t3\r\n" +
@@ -124,6 +186,9 @@ func TestParseAdaptiveList_ToleratesOtherVersions(t *testing.T) {
 	}
 	if d.stats.Hour.Of(adaptiveroute.EventProbation) != 1 || d.stats.Hour.Of(adaptiveroute.EventConfirmed) != 2 || d.stats.Hour.Of(adaptiveroute.EventLapsed) != 0 {
 		t.Errorf("hour = %v", d.stats.Hour)
+	}
+	if d.bySite {
+		t.Error("this one is too old to exclude a site")
 	}
 	if got := parseAdaptiveList(""); got.tally.Total != 0 || len(got.entries) != 0 {
 		t.Errorf("empty answer parsed to %+v", got)
@@ -403,6 +468,69 @@ func TestRouterHandler_AdaptiveRouteExcludeIncludeExcluded(t *testing.T) {
 	}
 }
 
+func TestRouterHandler_AdaptiveRouteExclude_Site(t *testing.T) {
+	h := newAdaptiveHandler(t)
+	out, err := h.Handle(context.Background(), Command{Action: ActionAdaptiveRouteExclude, Args: []string{"https://WWW.Site.example/x?y"}})
+	if err != nil || !strings.Contains(out, "🚫 Исключено: www.site.example") {
+		t.Fatalf("adrt_excl = %q, %v", out, err)
+	}
+	if out, err = h.Handle(context.Background(), Command{Action: ActionAdaptiveRouteExcluded}); err != nil || out != "#excl\t1\t0\nwww.site.example\n" {
+		t.Errorf("adrt_exlist = %q, %v", out, err)
+	}
+	if out, err = h.Handle(context.Background(), Command{Action: ActionAdaptiveRouteInclude, Args: []string{"www.site.example"}}); err != nil || !strings.Contains(out, "↩️ Возвращено: www.site.example") {
+		t.Errorf("adrt_incl = %q, %v", out, err)
+	}
+}
+
+func TestRouterHandler_AdaptiveRouteNames(t *testing.T) {
+	h := newAdaptiveHandler(t)
+	t.Cleanup(func() { adaptiveroute.SetKnownSites(nil) })
+	ask := func(args ...string) string {
+		t.Helper()
+		out, err := h.Handle(context.Background(), Command{Action: ActionAdaptiveRouteNames, Args: args})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if got := ask(); !strings.Contains(got, "Пока ни одного") {
+		t.Errorf("nothing remembered: %q", got)
+	}
+	var sites []adaptiveroute.KnownSite
+	for i := range adaptiveNamesMaxRows + 5 {
+		sites = append(sites, adaptiveroute.KnownSite{Name: fmt.Sprintf("site%d.example", i), Proven: time.Now().Add(-time.Duration(i) * time.Hour)})
+	}
+	adaptiveroute.SetKnownSites(sites)
+	got := ask()
+	for _, want := range []string{"Напрямую не открываются: 65.", "\nsite0.example · проверен 0с назад", "\nsite59.example · проверен 59ч назад", "\n…и ещё 5"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the list lacks %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "site60.example") {
+		t.Error("the list is not cut")
+	}
+
+	for _, arg := range []string{"off", "on"} {
+		out := ask(arg)
+		saved, err := config.Load(h.ConfigPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if saved.AdaptiveRoute.DisableNames != (arg == "off") || out != saved.AdaptiveRoute.NamesRU() {
+			t.Errorf("adrt_names %s = %q, saved DisableNames = %v", arg, out, saved.AdaptiveRoute.DisableNames)
+		}
+		if got := ask(); strings.Contains(got, "site0.example") != (arg == "on") {
+			t.Errorf("the list after %q:\n%s", arg, got)
+		}
+	}
+	for _, args := range [][]string{{"maybe"}, {"on", "off"}} {
+		if _, err := h.Handle(context.Background(), Command{Action: ActionAdaptiveRouteNames, Args: args}); err == nil {
+			t.Errorf("adrt_names with args=%v should have errored", args)
+		}
+	}
+}
+
 func TestRouterHandler_AdaptiveRouteExclude_RejectsBadInput(t *testing.T) {
 	h := newAdaptiveHandler(t)
 	for _, args := range [][]string{nil, {""}, {"not-an-ip"}, {"0.0.0.0/0"}, {"2001:db8::1"}} {
@@ -594,6 +722,41 @@ func TestTelegramBot_AdaptiveExcludeWholeNet24AndReturn(t *testing.T) {
 	if cmd := <-seen; cmd.Action != ActionAdaptiveRouteInclude || cmd.Args[0] != "149.154.167.0/24" {
 		t.Errorf("include command = %+v", cmd)
 	}
+}
+
+func TestTelegramBot_AdaptiveRememberedSites(t *testing.T) {
+	fake, store, msgID := adaptiveBot(t, 3*time.Second)
+	st := sampleStats()
+	st.Sites = 1
+	list := formatAdaptiveList(sampleAdaptiveEntries(), st, 0)
+	seen := answerCommands(t, store, "home", []Result{
+		{Output: list}, {Output: "site.example · проверен 5м назад"}, {Output: list}, {Output: "🚫 Исключено: site.example"}, {Output: list},
+	})
+	fake.pushCallback(1, msgID, "adxO:home")
+	fake.waitForEditContaining(t, 3*time.Second, "Адреса 1–6 из 6:")
+	wantCommand(t, seen, ActionAdaptiveRouteList)
+
+	fake.pushCallback(1, msgID, "adxM:home")
+	if text := fake.waitForEditContaining(t, 3*time.Second, "site.example · проверен"); !strings.HasPrefix(text, "🔖 Сайты в памяти — home") {
+		t.Errorf("the list of sites:\n%s", text)
+	}
+	wantCommand(t, seen, ActionAdaptiveRouteNames)
+	if e := fake.lastEdit(t); !e.hasButton("adxO:home") || !e.hasButton("adxM:home") {
+		t.Errorf("buttons = %v", e.Buttons)
+	}
+
+	fake.pushCallback(1, msgID, "adxO:home")
+	fake.waitForEditContaining(t, 3*time.Second, "Адреса 1–6 из 6:")
+	wantCommand(t, seen, ActionAdaptiveRouteList)
+	fake.pushCallback(1, msgID, "adxI:home:2")
+	fake.waitForEditContaining(t, 3*time.Second, "🎯 198.51.100.77")
+	fake.pushCallback(1, msgID, "adxE:home:2:s")
+	fake.waitForEditContaining(t, 3*time.Second, "🚫 Исключено: site.example")
+	wantCommand(t, seen, ActionAdaptiveRouteExclude, "youtube.com evil") // the name that the row had
+	wantCommand(t, seen, ActionAdaptiveRouteList)
+
+	fake.pushCallback(1, msgID, "adxE:home:0:s") // no such button on that card
+	fake.waitForEditContaining(t, 3*time.Second, "имя сайта у этой записи не известно")
 }
 
 func TestTelegramBot_AdaptiveStaleButtonsDoNotCrash(t *testing.T) {

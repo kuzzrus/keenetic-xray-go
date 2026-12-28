@@ -223,6 +223,8 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7 # check-superseded.sh and what it reads
+
       - uses: actions/download-artifact@v8
         with:
           pattern: lite-*
@@ -244,6 +246,9 @@ jobs:
           ls -l lite superlite
           for flavor in lite superlite; do # both complete before either is touched
             [ "$(find "$flavor" -type f | wc -l)" -eq 10 ] || { echo "::error::$flavor: expected 10 assets (2 architectures x 5 files)"; exit 1; }
+            case $WANTED in
+              both | "$flavor") sh packaging/xray-core/check-superseded.sh "xray-core-$flavor/$VER" "$flavor" ;;
+            esac
           done
 
           publish() { # <flavor> <release tag> <what it is> <how to get it>

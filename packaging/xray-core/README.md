@@ -52,6 +52,27 @@ clears it back to the default pin. Both tags must have a published
 (the running core is left untouched — `ensure-xray-core` smoke-tests the
 download in a temp file before swapping it in).
 
+## Publishing a tag over
+
+Now and then a build changes while the upstream tag does not: a repair of ours,
+another way to build it. The release of the tag is then published over. A router
+that has the tag and the flavor does not fetch its core again, and `xray version`
+says the same of both builds, so the old ones go into a list by their sha256,
+`superseded` in `internal/xraycore/superseded.go`: packed and unpacked, as their
+`.provenance.txt` has them. On the next package update `xraycore.Ensure` replaces
+a core that is in there; when the new one cannot be had, the old one stays. Any
+other build of that version is left alone.
+
+1. The change, and the sums of the builds that are published now: merged.
+2. The workflow. `check-superseded.sh` stops it if one of those sums is missing.
+3. A release of keenetic-xray: a router looks at its core when it updates.
+
+`v26.12.22` was published over twice. Superlite on 2026-12-24, for the wireguard
+inbound: that first build is known by its marker (`xraycore.FirstSuperlite`),
+since the bot has to tell it apart as well. And all of them on 2026-12-27, for the
+32 MB under "Routers with little RAM"; until `v0.32.139` they reached only new
+installs, the routers with under 180 MB of RAM and whoever changed the flavor.
+
 ## A core has to accept our config
 
 Upstream drops config formats between releases, and a core that refuses the
@@ -147,11 +168,9 @@ core prints `lite-<upstream commit>` or `superlite-<upstream commit>.<revision>`
 where a full one prints the bare commit, which is how the agent tells them apart
 (`xraycore.FlavorOf`).
 
-The revision is for a superlite that changes without a new upstream tag. The
-release of the tag is then published over, and a router that has the tag already
-has to notice: `v26.12.22` first came without the wireguard inbound and without
-a revision, and `xraycore.Ensure` replaces that build (`xraycore.FirstSuperlite`)
-on the next package update.
+The revision goes up when superlite gains or loses something without a new
+upstream tag (see "Publishing a tag over"): `v26.12.22` first came without the
+wireguard inbound and without a revision.
 
 ### Building them
 

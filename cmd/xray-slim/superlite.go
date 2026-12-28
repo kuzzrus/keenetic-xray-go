@@ -15,8 +15,8 @@ package main
 // it) and freedom.
 //
 // A router that has the tag already does not fetch it again. For a change here to
-// reach it, raise SUPERLITE_REVISION in packaging/xray-core/build-lite.sh and have
-// internal/xraycore replace the builds before (FirstSuperlite is such a rule).
+// reach it, raise SUPERLITE_REVISION in packaging/xray-core/build-lite.sh and list
+// the builds before in internal/xraycore/superseded.go.
 
 // streamConfigStub wraps StreamConfig.Build of infra/conf.
 const streamConfigStub = `package conf

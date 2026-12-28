@@ -299,14 +299,22 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 		// installed core of another flavor is replaced. "" accepts any, but for
 		// the first superlite.
 		if opts.Prefer == "entware" || (!coreVersionKnownWrong(opts, dest, want) && !coreFlavorKnownWrong(opts, dest)) {
-			if lowRAM && opts.Prefer != "entware" && isPacked(dest) { // the right core in the wrong form
-				err := installVendored(ctx, opts, dest, smoke, true)
-				if err == nil {
-					return "vendored", nil
-				}
-				fmt.Fprintf(os.Stderr, "keenetic-xray: xray-core stays packed (%v)\n", err)
+			var err error
+			switch {
+			case opts.Prefer == "entware":
+				return "existing", nil
+			case isSuperseded(dest): // the right core, but its tag has been published over
+				err = fetchCore(ctx, &opts, dest, smoke, lowRAM)
+			case lowRAM && isPacked(dest): // the right core in the wrong form
+				err = installVendored(ctx, opts, dest, smoke, true)
+			default:
+				return "existing", nil
 			}
-			return "existing", nil
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "keenetic-xray: xray-core stays as it is (%v)\n", err)
+				return "existing", nil
+			}
+			return "vendored", nil
 		}
 	}
 

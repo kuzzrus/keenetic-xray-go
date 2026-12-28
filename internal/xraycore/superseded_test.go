@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A sum with a slip in it matches nothing, and nobody would notice.
@@ -82,6 +85,64 @@ func TestEnsure_ASupersededBuildIsReplaced(t *testing.T) {
 			}
 			e.noLeftovers()
 		})
+	}
+}
+
+// supersededCore puts a core at e.dest that the list knows, with opts to match.
+func supersededCore(t *testing.T, e *tightEnv, base string) Options {
+	t.Helper()
+	const old = "UPX! OLD"
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(old)))
+	superseded[sum] = true
+	t.Cleanup(func() { delete(superseded, sum) })
+	if err := os.WriteFile(e.dest, []byte(old), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opts := e.opts(base)
+	opts.Prefer, opts.Force = "", false
+	opts.version = func(string) (string, error) { return "", errors.New("unreadable") }
+	return opts
+}
+
+// On a tight flash the old core goes first. Without RAM for a copy of it a failed
+// write leaves none, and that must not pass for the one that was there.
+func TestEnsure_ASupersededCoreThatIsLostIsAnError(t *testing.T) {
+	e := newTightEnv(t, false)
+	base, _ := bothForms(t, packedCore, "")
+	opts := supersededCore(t, e, base)
+	e.ram = int64(len(packedCore)) + ramHeadroom // room to stage, none for a copy of the old
+	e.smokeErr = func(p string) error {
+		if p != e.dest && !strings.HasPrefix(p, e.stage) {
+			return errors.New("exec format error")
+		}
+		return nil
+	}
+	src, err := Ensure(context.Background(), opts)
+	if err == nil || src != "" || !strings.Contains(err.Error(), "old core was removed") {
+		t.Errorf("Ensure = (%q, %v) with %q in place, want it to say that the core is gone", src, err, e.read())
+	}
+}
+
+// The tunnel is down while the package is updated: a slow download is given up.
+func TestEnsure_ASupersededCoreIsNotWaitedForLong(t *testing.T) {
+	old := refreshLimit
+	refreshLimit = 100 * time.Millisecond
+	t.Cleanup(func() { refreshLimit = old })
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(20 * time.Second):
+		}
+	}))
+	t.Cleanup(srv.Close)
+	e := newTightEnv(t, false)
+	e.flash = 500 << 20
+	opts := supersededCore(t, e, srv.URL)
+
+	start := time.Now()
+	src, err := Ensure(context.Background(), opts)
+	if err != nil || src != "existing" || e.read() != "UPX! OLD" || time.Since(start) > 10*time.Second {
+		t.Errorf("Ensure = (%q, %v) after %v with %q in place, want the old core soon", src, err, time.Since(start), e.read())
 	}
 }
 

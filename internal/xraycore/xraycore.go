@@ -251,6 +251,11 @@ type Options struct {
 	lowRAM  func() bool                      // whether the core has to go in unpacked; nil -> meminfo.Small
 }
 
+// refreshLimit is how long a better copy of a core that runs may take to download.
+// The package update has stopped the daemon by then, so the tunnel is down
+// meanwhile. A variable for the tests.
+var refreshLimit = 2 * time.Minute
+
 // Ensure guarantees a runnable xray binary at opts.Dest and reports where
 // it came from: "existing", "vendored", or "entware". It never removes a
 // binary that already runs -- and with opts.Force it still won't, since a
@@ -299,6 +304,8 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 		// installed core of another flavor is replaced. "" accepts any, but for
 		// the first superlite.
 		if opts.Prefer == "entware" || (!coreVersionKnownWrong(opts, dest, want) && !coreFlavorKnownWrong(opts, dest)) {
+			ctx, cancel := context.WithTimeout(ctx, refreshLimit)
+			defer cancel()
 			var err error
 			switch {
 			case opts.Prefer == "entware":
@@ -310,11 +317,14 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 			default:
 				return "existing", nil
 			}
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "keenetic-xray: xray-core stays as it is (%v)\n", err)
-				return "existing", nil
+			if err == nil {
+				return "vendored", nil
 			}
-			return "vendored", nil
+			if smoke(dest) != nil { // a tight flash, and no way back: see installTight
+				return "", err
+			}
+			fmt.Fprintf(os.Stderr, "keenetic-xray: xray-core stays as it is (%v)\n", err)
+			return "existing", nil
 		}
 	}
 

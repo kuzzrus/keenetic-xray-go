@@ -520,7 +520,7 @@ func answerAfter(t *testing.T, store *Store, router string, delay time.Duration,
 			if cmd, _ := store.Dequeue(router); cmd != nil {
 				time.Sleep(delay)
 				res.CommandID = cmd.ID
-				_ = store.RecordResult(router, res)
+				store.RecordResult(router, res)
 				return
 			}
 			time.Sleep(10 * time.Millisecond)

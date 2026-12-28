@@ -520,7 +520,7 @@ func (b *TelegramBot) handleCallback(ctx context.Context, cb tgCallbackQuery) {
 		// its lists: что в туннеле / сайты в памяти / исключения (adxO/adxL/adxI/adxE/adxM/adxX/adxP/adxR),
 		// ⚙️ Дополнительно (adxA) and the 🔍 L7 SNI и QUIC screen (adxQ/adxS)
 	case strings.HasPrefix(data, "diagf:"):
-		go b.sendDiagFile(ctx, cb.Message.Chat.ID, strings.TrimPrefix(data, "diagf:"))
+		b.inBackground(cb.Message.Chat.ID, func() { b.sendDiagFile(ctx, cb.Message.Chat.ID, strings.TrimPrefix(data, "diagf:")) })
 	case strings.HasPrefix(data, "ptwiz:"):
 		b.startPortsWizard(ctx, cb.Message.Chat.ID, strings.TrimPrefix(data, "ptwiz:"))
 	case strings.HasPrefix(data, "ptif:"):
@@ -662,7 +662,7 @@ func (b *TelegramBot) enqueueCardArgs(ctx context.Context, cb tgCallbackQuery, i
 		b.rememberSelfUpdateMsg(id, chatID, msgID)
 	}
 	b.editMessageText(ctx, chatID, msgID, b.routerCardText(id)+"\n\n⏳ команда в очереди…", routerCardKB(id))
-	go b.awaitActionResult(ctx, chatID, msgID, id, cmdID, b.waitFor(action))
+	b.inBackground(chatID, func() { b.awaitActionResult(ctx, chatID, msgID, id, cmdID, b.waitFor(action)) })
 }
 
 // awaitActionResult waits up to wait for the router's answer and puts it on the

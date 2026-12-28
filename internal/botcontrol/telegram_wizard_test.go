@@ -93,7 +93,7 @@ func fakeAgent(t *testing.T, store *Store, routerID string, reply func(action st
 			default:
 			}
 			if cmd, _ := store.Dequeue(routerID); cmd != nil {
-				_ = store.RecordResult(routerID, Result{CommandID: cmd.ID, Output: reply(cmd.Action)})
+				store.RecordResult(routerID, Result{CommandID: cmd.ID, Output: reply(cmd.Action)})
 				continue
 			}
 			time.Sleep(15 * time.Millisecond)
@@ -117,7 +117,7 @@ func recordingAgent(t *testing.T, store *Store, routerID string, reply func(Comm
 			}
 			if cmd, _ := store.Dequeue(routerID); cmd != nil {
 				rec.add(cmd.Action + " " + strings.Join(cmd.Args, "|"))
-				_ = store.RecordResult(routerID, Result{CommandID: cmd.ID, Output: reply(*cmd)})
+				store.RecordResult(routerID, Result{CommandID: cmd.ID, Output: reply(*cmd)})
 				continue
 			}
 			time.Sleep(15 * time.Millisecond)
@@ -333,7 +333,7 @@ func TestTelegramBot_PortsWizard(t *testing.T) {
 			if len(cmd.Args) != 2 || cmd.Args[0] != "1090" || cmd.Args[1] != "1091" {
 				t.Errorf("dequeued args = %v, want [1090 1091]", cmd.Args)
 			}
-			_ = store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "SOCKS: 1090, HTTP: 1091"})
+			store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "SOCKS: 1090, HTTP: 1091"})
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -368,7 +368,7 @@ func TestTelegramBot_TransportScreen_ProtocolAndInterface(t *testing.T) {
 			if cmd.Action != ActionProxy0Config || len(cmd.Args) != 2 || cmd.Args[0] != "http" || cmd.Args[1] != "" {
 				t.Errorf("dequeued = %q %v, want proxy0_config [http ]", cmd.Action, cmd.Args)
 			}
-			_ = store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "proxy0: http"})
+			store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "proxy0: http"})
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -386,7 +386,7 @@ func TestTelegramBot_TransportScreen_ProtocolAndInterface(t *testing.T) {
 			if cmd.Action != ActionProxy0Config || len(cmd.Args) != 2 || cmd.Args[0] != "" || cmd.Args[1] != "Proxy1" {
 				t.Errorf("dequeued = %q %v, want proxy0_config [ Proxy1]", cmd.Action, cmd.Args)
 			}
-			_ = store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "proxy0: socks5 через Proxy1"})
+			store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "proxy0: socks5 через Proxy1"})
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -400,7 +400,7 @@ func TestTelegramBot_TransportScreen_ProtocolAndInterface(t *testing.T) {
 			if cmd.Action != ActionSetMSS || len(cmd.Args) != 1 || cmd.Args[0] != "auto" {
 				t.Errorf("dequeued = %q %v, want set_mss [auto]", cmd.Action, cmd.Args)
 			}
-			_ = store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "MSS-клампинг (Proxy0): авто (1360)"})
+			store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "MSS-клампинг (Proxy0): авто (1360)"})
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -416,7 +416,7 @@ func TestTelegramBot_TransportScreen_ProtocolAndInterface(t *testing.T) {
 			if cmd.Action != ActionWGTransportOn {
 				t.Errorf("dequeued = %q, want wg_on", cmd.Action)
 			}
-			_ = store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "WG-транспорт включён"})
+			store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "WG-транспорт включён"})
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -434,7 +434,7 @@ func TestTelegramBot_TransportScreen_ProtocolAndInterface(t *testing.T) {
 			if cmd.Action != ActionTunTransportOn {
 				t.Errorf("dequeued = %q, want tun_on", cmd.Action)
 			}
-			_ = store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "TUN-транспорт включён"})
+			store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "TUN-транспорт включён"})
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
@@ -472,7 +472,7 @@ func TestTelegramBot_CoreScreen(t *testing.T) {
 				if cmd.Action != ActionUpdateCore || len(cmd.Args) != 1 || cmd.Args[0] != xraycore.PrereleaseTag {
 					t.Errorf("dequeued = %q %v, want update_core [%s]", cmd.Action, cmd.Args, xraycore.PrereleaseTag)
 				}
-				_ = store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "xray-core обновлён"})
+				store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "xray-core обновлён"})
 				break
 			}
 			time.Sleep(20 * time.Millisecond)
@@ -646,7 +646,7 @@ func TestTelegramBot_RoutesScreen_NewListWizard(t *testing.T) {
 			if !strings.Contains(cmd.Args[1], "youtube.com") || !strings.Contains(cmd.Args[1], "1.2.3.0/24") {
 				t.Errorf("entries arg = %q", cmd.Args[1])
 			}
-			_ = store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "создан список \"youtube\": +3 записей"})
+			store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "создан список \"youtube\": +3 записей"})
 			break
 		}
 		time.Sleep(20 * time.Millisecond)

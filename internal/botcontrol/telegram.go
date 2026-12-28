@@ -11,6 +11,7 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -225,14 +226,49 @@ func (b *TelegramBot) Run(ctx context.Context) error {
 			if u.UpdateID >= offset {
 				offset = u.UpdateID + 1
 			}
-			switch {
-			case u.CallbackQuery != nil:
-				b.handleCallback(ctx, *u.CallbackQuery)
-			case u.Message != nil:
-				b.handleMessage(ctx, *u.Message)
-			}
+			b.handleUpdate(ctx, u)
 		}
 	}
+}
+
+func (b *TelegramBot) handleUpdate(ctx context.Context, u tgUpdate) {
+	switch {
+	case u.CallbackQuery != nil:
+		if m := u.CallbackQuery.Message; m != nil {
+			defer b.survive(m.Chat.ID)
+		}
+		b.handleCallback(ctx, *u.CallbackQuery)
+	case u.Message != nil:
+		defer b.survive(u.Message.Chat.ID)
+		b.handleMessage(ctx, *u.Message)
+	}
+}
+
+// inBackground runs fn on a goroutine of its own, for a chat that waits for what
+// comes of it.
+func (b *TelegramBot) inBackground(chatID int64, fn func()) {
+	go func() {
+		defer b.survive(chatID)
+		fn()
+	}()
+}
+
+// survive, deferred, keeps a panic in the answer to one chat from taking the whole
+// server down, and with it the link to every router. In the update loop that would
+// be over and over: Telegram sends an update again until the next one is asked for.
+func (b *TelegramBot) survive(chatID int64) {
+	p := recover()
+	if p == nil {
+		return
+	}
+	b.logger().Printf("telegram: panic: %v\n%s", p, debug.Stack())
+	if !b.AllowedChats[chatID] {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	b.sendMessage(ctx, chatID, fmt.Sprintf("⚠️ Внутренняя ошибка бота: %v\n\nСервер работает дальше, а эта команда могла не выполниться. "+
+		"Подробности на сервере: journalctl -u keenetic-xray-control-server", p))
 }
 
 func (b *TelegramBot) logger() *log.Logger {
@@ -802,7 +838,7 @@ func (b *TelegramBot) handleMessage(ctx context.Context, msg tgMessage) {
 				b.sendMessage(ctx, msg.Chat.ID, "формат: /diag <роутер>")
 				return
 			}
-			go b.sendDiagFile(ctx, msg.Chat.ID, fields[1])
+			b.inBackground(msg.Chat.ID, func() { b.sendDiagFile(ctx, msg.Chat.ID, fields[1]) })
 			return
 		}
 	}

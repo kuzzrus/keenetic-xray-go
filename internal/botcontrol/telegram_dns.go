@@ -50,7 +50,7 @@ func (b *TelegramBot) openDNSScreen(ctx context.Context, cb tgCallbackQuery, id 
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, fmt.Sprintf(dnsScreenBlurb, id, "⏳ читаю состояние…"), dnsScreenKB(id))
-	go func() {
+	b.inBackground(chatID, func() {
 		state := "—"
 		if res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout()); ok {
 			if res.Err != "" {
@@ -62,7 +62,7 @@ func (b *TelegramBot) openDNSScreen(ctx context.Context, cb tgCallbackQuery, id 
 			state = "⌛ роутер не ответил"
 		}
 		b.editMessageText(ctx, chatID, msgID, fmt.Sprintf(dnsScreenBlurb, id, state), dnsScreenKB(id))
-	}()
+	})
 }
 
 // openDNSTestTopScreen runs dnsTestTop (the fastest few, by latency) and
@@ -78,7 +78,7 @@ func (b *TelegramBot) openDNSTestTopScreen(ctx context.Context, cb tgCallbackQue
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "🧭 DNS "+id+"\n\n⏳ замеряю задержку…", dnsScreenKB(id))
-	go func() {
+	b.inBackground(chatID, func() {
 		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
 		if !ok {
 			b.editMessageText(ctx, chatID, msgID, "🧭 DNS "+id+"\n\n⌛ роутер не ответил", dnsScreenKB(id))
@@ -95,7 +95,7 @@ func (b *TelegramBot) openDNSTestTopScreen(ctx context.Context, cb tgCallbackQue
 		}
 		b.rememberDNSTop(id, rows)
 		b.editMessageText(ctx, chatID, msgID, dnsTestTopText(id, rows), dnsTestTopKB(id, rows))
-	}()
+	})
 }
 
 type dnsTestTopRow struct {
@@ -250,7 +250,7 @@ func (b *TelegramBot) enqueueDNSAction(ctx context.Context, cb tgCallbackQuery, 
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, fmt.Sprintf(dnsScreenBlurb, id, "⏳ …"), dnsScreenKB(id))
-	go func() {
+	b.inBackground(chatID, func() {
 		head := "✅ готово"
 		if res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout()); !ok {
 			head = "⌛ роутер не ответил"
@@ -269,7 +269,7 @@ func (b *TelegramBot) enqueueDNSAction(ctx context.Context, cb tgCallbackQuery, 
 			}
 		}
 		b.editMessageText(ctx, chatID, msgID, fmt.Sprintf(dnsScreenBlurb, id, state), dnsScreenKB(id))
-	}()
+	})
 }
 
 // startDNSCustomWizard asks for DoT/DoH upstream lines to add by hand.

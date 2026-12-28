@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -14,6 +15,8 @@ func TestStore_EnqueueDequeueFIFO(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadStore: %v", err)
 	}
+
+	mustRegister(t, s, "router-1")
 
 	id1, err := s.Enqueue("router-1", ActionStatus, nil)
 	if err != nil {
@@ -76,9 +79,7 @@ func TestStore_RecordResultAndLastResult(t *testing.T) {
 	}
 
 	result := Result{CommandID: "abc", Output: "did status", Completed: time.Now()}
-	if err := s.RecordResult("router-1", result); err != nil {
-		t.Fatalf("RecordResult: %v", err)
-	}
+	s.RecordResult("router-1", result)
 
 	got := s.LastResult("router-1")
 	if got == nil || got.CommandID != "abc" || got.Output != "did status" {
@@ -87,9 +88,7 @@ func TestStore_RecordResultAndLastResult(t *testing.T) {
 
 	// A second result replaces the first.
 	result2 := Result{CommandID: "def", Output: "did switch_primary", Completed: time.Now()}
-	if err := s.RecordResult("router-1", result2); err != nil {
-		t.Fatalf("RecordResult: %v", err)
-	}
+	s.RecordResult("router-1", result2)
 	got = s.LastResult("router-1")
 	if got == nil || got.CommandID != "def" {
 		t.Errorf("LastResult after second record = %+v, want CommandID=def", got)
@@ -108,13 +107,9 @@ func TestStore_ResultFor_SurvivesLaterCommandsResult(t *testing.T) {
 		t.Fatalf("LoadStore: %v", err)
 	}
 	first := Result{CommandID: "first", Output: "did status", Completed: time.Now()}
-	if err := s.RecordResult("router-1", first); err != nil {
-		t.Fatalf("RecordResult(first): %v", err)
-	}
+	s.RecordResult("router-1", first)
 	second := Result{CommandID: "second", Output: "did switch_primary", Completed: time.Now()}
-	if err := s.RecordResult("router-1", second); err != nil {
-		t.Fatalf("RecordResult(second): %v", err)
-	}
+	s.RecordResult("router-1", second)
 
 	if got := s.ResultFor("router-1", "first"); got == nil || got.Output != "did status" {
 		t.Errorf("ResultFor(first) = %+v, want the first command's own result, not lost to the second's", got)
@@ -128,9 +123,9 @@ func TestStore_ResultFor_SurvivesLaterCommandsResult(t *testing.T) {
 	}
 }
 
-// TestStore_ResultFor_BoundedHistory checks RecentResults' size cap: old
+// TestStore_ResultFor_BoundedHistory checks the history's size cap: old
 // entries fall off once more than maxRecentResults have been recorded, so
-// the store file can't grow without bound.
+// the server's memory can't grow without bound.
 func TestStore_ResultFor_BoundedHistory(t *testing.T) {
 	s, err := LoadStore("")
 	if err != nil {
@@ -138,9 +133,7 @@ func TestStore_ResultFor_BoundedHistory(t *testing.T) {
 	}
 	for i := 0; i < maxRecentResults+3; i++ {
 		id := fmt.Sprintf("cmd-%d", i)
-		if err := s.RecordResult("router-1", Result{CommandID: id, Completed: time.Now()}); err != nil {
-			t.Fatalf("RecordResult(%s): %v", id, err)
-		}
+		s.RecordResult("router-1", Result{CommandID: id, Completed: time.Now()})
 	}
 	if got := s.ResultFor("router-1", "cmd-0"); got != nil {
 		t.Errorf("ResultFor(cmd-0) = %+v, want nil -- it should have aged out of the bounded history", got)
@@ -166,9 +159,17 @@ func TestStore_Dequeue_RollsBackOnSaveFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Store{path: filepath.Join(blocker, "queue.json"), state: newStoreState()}
+	s.state.Registry["router-1"] = &RouterRecord{Token: "x"}
 
 	if _, err := s.Enqueue("router-1", ActionStatus, nil); err == nil {
 		t.Fatal("Enqueue should fail too (same broken path), got nil error")
+	}
+	if n := s.PendingCount("router-1"); n != 0 {
+		t.Errorf("%d commands queued after a failed Enqueue, want none: the operator has been told so", n)
+	}
+	// Nothing to do is an answer that needs no disk.
+	if cmd, err := s.Dequeue("router-1"); cmd != nil || err != nil {
+		t.Errorf("Dequeue with nothing queued = %+v, %v; want nil, nil", cmd, err)
 	}
 	// Enqueue's own save failure aside, force a command into Pending
 	// directly so Dequeue has something to (fail to) pop.
@@ -195,6 +196,7 @@ func TestStore_PendingCount(t *testing.T) {
 	if n := s.PendingCount("router-1"); n != 0 {
 		t.Errorf("PendingCount on unknown router = %d, want 0", n)
 	}
+	mustRegister(t, s, "router-1")
 
 	if _, err := s.Enqueue("router-1", ActionStatus, nil); err != nil {
 		t.Fatalf("Enqueue: %v", err)
@@ -219,6 +221,8 @@ func TestStore_RouterIDsSorted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadStore: %v", err)
 	}
+	mustRegister(t, s, "zeta")
+	mustRegister(t, s, "alpha")
 	if _, err := s.Enqueue("zeta", ActionStatus, nil); err != nil {
 		t.Fatalf("Enqueue: %v", err)
 	}
@@ -240,12 +244,10 @@ func TestStore_PersistsAcrossReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadStore: %v", err)
 	}
+	mustRegister(t, s1, "router-1")
 	id, err := s1.Enqueue("router-1", ActionStatus, nil)
 	if err != nil {
 		t.Fatalf("Enqueue: %v", err)
-	}
-	if err := s1.RecordResult("router-2", Result{CommandID: "other", Output: "hi"}); err != nil {
-		t.Fatalf("RecordResult: %v", err)
 	}
 
 	s2, err := LoadStore(path)
@@ -258,9 +260,6 @@ func TestStore_PersistsAcrossReload(t *testing.T) {
 	}
 	if cmd == nil || cmd.ID != id {
 		t.Errorf("Dequeue after reload = %+v, want ID=%s", cmd, id)
-	}
-	if r := s2.LastResult("router-2"); r == nil || r.CommandID != "other" {
-		t.Errorf("LastResult after reload = %+v, want CommandID=other", r)
 	}
 }
 
@@ -282,9 +281,7 @@ func TestStore_AwaitResult_ReturnsImmediatelyIfAlreadyPresent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadStore: %v", err)
 	}
-	if err := s.RecordResult("router-1", Result{CommandID: "abc", Output: "ok"}); err != nil {
-		t.Fatalf("RecordResult: %v", err)
-	}
+	s.RecordResult("router-1", Result{CommandID: "abc", Output: "ok"})
 
 	start := time.Now()
 	result, ok := s.AwaitResult(context.Background(), "router-1", "abc", time.Second)
@@ -304,7 +301,7 @@ func TestStore_AwaitResult_SeesLaterResult(t *testing.T) {
 
 	go func() {
 		time.Sleep(50 * time.Millisecond)
-		_ = s.RecordResult("router-1", Result{CommandID: "target", Output: "eventually"})
+		s.RecordResult("router-1", Result{CommandID: "target", Output: "eventually"})
 	}()
 
 	result, ok := s.AwaitResult(context.Background(), "router-1", "target", 2*time.Second)
@@ -329,9 +326,7 @@ func TestStore_AwaitResult_IgnoresMismatchedCommandID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadStore: %v", err)
 	}
-	if err := s.RecordResult("router-1", Result{CommandID: "stale", Output: "old"}); err != nil {
-		t.Fatalf("RecordResult: %v", err)
-	}
+	s.RecordResult("router-1", Result{CommandID: "stale", Output: "old"})
 	result, ok := s.AwaitResult(context.Background(), "router-1", "fresh", 100*time.Millisecond)
 	if ok || result != nil {
 		t.Errorf("AwaitResult = %+v, %v, want ok=false (stale result must not match)", result, ok)
@@ -356,6 +351,7 @@ func TestStore_EnqueueOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	mustRegister(t, s, "r1")
 	first, err := s.EnqueueOnce("r1", ActionSelfUpdate)
 	if err != nil {
 		t.Fatal(err)
@@ -378,5 +374,217 @@ func TestStore_EnqueueOnce(t *testing.T) {
 	}
 	if next, err := s.EnqueueOnce("r1", ActionSelfUpdate); err != nil || next == first {
 		t.Errorf("after the first was fetched = %q, %v; want a new one", next, err)
+	}
+}
+
+// Three routers that ask for work every few seconds must not have the file written
+// anew each time; what they have changed is written by Flush.
+func TestStore_PollsDoNotWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.json")
+	s, err := LoadStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustRegister(t, s, "r1")
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	files := func() string {
+		t.Helper()
+		var all string
+		for _, p := range []string{path, path + registryCopy} {
+			data, err := os.ReadFile(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			all += string(data)
+		}
+		return all
+	}
+	before := files()
+	polls(t, s, "r1")
+	s.SetStatus("r1", "agent: v1.2.3")
+	s.RecordResult("r1", Result{CommandID: "x", Output: "a log with a secret in it"})
+	if files() != before {
+		t.Error("a poll, a heartbeat or a result has written the file")
+	}
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(files(), "secret") {
+		t.Error("an answer is in the file; only who waits for it needs it")
+	}
+	again, err := LoadStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := again.Routers()[0]
+	if r.LastPollAt.IsZero() || r.LastStatus != "agent: v1.2.3" {
+		t.Errorf("after a restart: %+v, want the time of the last poll and the status", r)
+	}
+	if err := again.Restored(); err != nil {
+		t.Errorf("Restored = %v", err)
+	}
+}
+
+// A button may be older than the removal of its router. What it queued would run
+// when one of that name is added again.
+func TestStore_NothingForAnUnregisteredRouter(t *testing.T) {
+	s := newBotStore(t)
+	mustRegister(t, s, "home")
+	if err := s.RemoveRouter("home"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Enqueue("home", ActionDaemonRestart, nil); err == nil {
+		t.Error("Enqueue for a removed router: want an error")
+	}
+	if _, err := s.EnqueueOnce("home", ActionSelfUpdate); err == nil {
+		t.Error("EnqueueOnce for a removed router: want an error")
+	}
+	// Left behind by a version that did take them.
+	s.state.Routers["home"] = &RouterState{Pending: []Command{{ID: "old", Action: ActionDaemonRestart}}}
+	mustRegister(t, s, "home")
+	if cmd, err := s.Dequeue("home"); cmd != nil || err != nil {
+		t.Errorf("the new router fetched %+v, %v; want nothing", cmd, err)
+	}
+}
+
+// A store that cannot be read must not cost the routers: each would have to be
+// configured again, on the spot.
+func TestStore_DamagedFile(t *testing.T) {
+	for name, damage := range map[string]func(path string) error{
+		"cut off": func(path string) error { return os.Truncate(path, 40) },
+		"empty":   func(path string) error { return os.Truncate(path, 0) },
+		"gone":    os.Remove,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "queue.json")
+			s, err := LoadStore(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			token, err := s.AddRouter("home", "Дом")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.Enqueue("home", ActionDaemonRestart, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Flush(); err != nil {
+				t.Fatal(err)
+			}
+			if err := damage(path); err != nil {
+				t.Fatal(err)
+			}
+
+			s, err = LoadStore(path)
+			if err != nil {
+				t.Fatalf("LoadStore: %v; want the routers from the copy", err)
+			}
+			if s.Restored() == nil {
+				t.Error("Restored = nil: the operator would not learn of it")
+			}
+			if got, ok := s.TokenFor("home"); !ok || got != token || s.NameFor("home") != "Дом" {
+				t.Errorf("the router's token = %q, %v, its name %q; want what it was registered with", got, ok, s.NameFor("home"))
+			}
+			if n := s.PendingCount("home"); n != 0 {
+				t.Errorf("%d commands came back with the copy, want none", n)
+			}
+			if _, err := os.Stat(path + damagedStore); (err == nil) == (name == "gone") {
+				t.Errorf("the damaged file kept: %v", err == nil)
+			}
+			if err := s.saveLocked(); err != nil {
+				t.Fatal(err)
+			}
+			if s, err = LoadStore(path); err != nil || s.Restored() != nil || !s.HasRouter("home") {
+				t.Errorf("the next start: %v, %v; want an ordinary one", err, s)
+			}
+		})
+	}
+}
+
+func TestStore_DamagedFileWithoutACopy(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.json")
+	if err := os.WriteFile(path, []byte(`{"routers": {`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadStore(path); err == nil {
+		t.Error("LoadStore of a damaged file with nothing to replace it: want an error")
+	}
+	if data, err := os.ReadFile(path); err != nil || len(data) == 0 {
+		t.Errorf("the damaged file: %q, %v; want it left alone", data, err)
+	}
+}
+
+// A router that asks for work has no answer left to give: whoever waits for one is
+// told, instead of waiting for nothing.
+func TestStore_CommandWithoutAnOutcome(t *testing.T) {
+	s := newBotStore(t)
+	mustRegister(t, s, "home")
+	id, err := s.Enqueue("home", ActionStatus, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	polls(t, s, "home")
+	if r := s.ResultFor("home", id); r != nil {
+		t.Fatalf("an outcome as soon as the command is fetched: %+v", r)
+	}
+	polls(t, s, "home")
+	if r, ok := s.AwaitResult(t.Context(), "home", id, time.Minute); !ok || !strings.Contains(r.Err, "чем она кончилась") {
+		t.Errorf("AwaitResult = %+v, %v; want an error that says the outcome is unknown", r, ok)
+	}
+
+	id, _ = s.Enqueue("home", ActionStatus, nil)
+	polls(t, s, "home")
+	s.RecordResult("home", Result{CommandID: id, Output: "fine"})
+	polls(t, s, "home")
+	if r := s.ResultFor("home", id); r == nil || r.Err != "" || r.Output != "fine" {
+		t.Errorf("an answered command after the next poll: %+v", r)
+	}
+}
+
+// A router's admin token or a link with a key is in the file for as long as it waits
+// for the router, and not a moment longer.
+func TestStore_FetchedSecretLeavesTheFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.json")
+	s, err := LoadStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustRegister(t, s, "home")
+	if _, err := s.Enqueue("home", ActionRCIToken, []string{"made-up-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := s.Dequeue("home")
+	if err != nil || len(cmd.Args) != 1 || cmd.Args[0] != "made-up-secret" {
+		t.Fatalf("Dequeue = %+v, %v; want the token", cmd, err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(data), "made-up-secret") || !strings.Contains(string(data), cmd.ID) {
+		t.Errorf("the file after the router has fetched it (%v):\n%s\nwant the command without its arguments", err, data)
+	}
+}
+
+// An older version, back for a while after a failed update, writes no second copy.
+func TestStore_CopyCatchesUp(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.json")
+	s, err := LoadStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustRegister(t, s, "home")
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	mustRegister(t, s, "added-by-the-old-one") // and no Flush, which writes the copy
+	if s, err = LoadStore(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := os.ReadFile(path + registryCopy)
+	if err != nil || !strings.Contains(string(second), "added-by-the-old-one") {
+		t.Errorf("the second copy after the next start (%v):\n%s", err, second)
 	}
 }

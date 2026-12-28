@@ -1,6 +1,9 @@
 package botcontrol
 
 import (
+	"fmt"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -17,109 +20,161 @@ func TestRouterDot(t *testing.T) {
 	}
 }
 
+// watched is an OfflineWatcher over a store with one router, "r1", and what it has
+// notified of so far, "r1 true" for a router that is back.
+type watched struct {
+	*OfflineWatcher
+	said []string
+}
+
+const testThreshold = time.Minute
+
+func watch(t *testing.T, store *Store) *watched {
+	t.Helper()
+	w := &watched{}
+	w.OfflineWatcher = &OfflineWatcher{Store: store, Notify: func(id string, online bool) {
+		w.said = append(w.said, fmt.Sprint(id, " ", online))
+	}}
+	w.started = time.Now()
+	return w
+}
+
+func (w *watched) expect(t *testing.T, when string, want ...string) {
+	t.Helper()
+	w.scan(testThreshold)
+	if !slices.Equal(w.said, want) {
+		t.Fatalf("%s: notified of %q, want %q", when, w.said, want)
+	}
+}
+
+// lastHeard sets when the router was last heard from.
+func lastHeard(s *Store, id string, ago time.Duration) {
+	s.state.Routers[id].LastPollAt = time.Now().Add(-ago)
+}
+
+func polls(t *testing.T, s *Store, id string) {
+	t.Helper()
+	if _, err := s.Dequeue(id); err != nil {
+		t.Fatalf("Dequeue: %v", err)
+	}
+}
+
 func TestOfflineWatcher_NotifiesOnTransitions(t *testing.T) {
-	store, err := LoadStore("")
-	if err != nil {
-		t.Fatalf("LoadStore: %v", err)
-	}
-	if _, err := store.AddRouter("r1", "Router One"); err != nil {
-		t.Fatalf("AddRouter: %v", err)
-	}
+	store := newBotStore(t)
+	mustRegister(t, store, "r1")
+	polls(t, store, "r1")
+	w := watch(t, store)
+	w.expect(t, "at the start")
 
-	var calls []bool // online value of each Notify call, in order
-	w := &OfflineWatcher{
-		Store:     store,
-		Threshold: 150 * time.Millisecond,
-		Notify:    func(id string, online bool) { calls = append(calls, online) },
-	}
-	w.online = map[string]bool{}
+	w.started = w.started.Add(-time.Hour)
+	lastHeard(store, "r1", 2*testThreshold)
+	w.expect(t, "after it went quiet", "r1 false")
+	w.expect(t, "still quiet", "r1 false")
 
-	const th = 150 * time.Millisecond
-
-	// r1 has polled once and is fresh: seed scan marks it online, silently.
-	if _, err := store.Dequeue("r1"); err != nil {
-		t.Fatalf("Dequeue: %v", err)
-	}
-	w.scan(th, false)
-	if len(calls) != 0 {
-		t.Fatalf("seed scan must not notify, got %v", calls)
-	}
-	if !w.online["r1"] {
-		t.Fatal("r1 should be seeded online")
-	}
-
-	// Let it go stale -> one offline notification.
-	time.Sleep(300 * time.Millisecond)
-	w.scan(th, true)
-	if len(calls) != 1 || calls[0] != false {
-		t.Fatalf("expected one offline notification, got %v", calls)
-	}
-
-	// A fresh poll -> one online notification.
-	if _, err := store.Dequeue("r1"); err != nil {
-		t.Fatalf("Dequeue: %v", err)
-	}
-	w.scan(th, true)
-	if len(calls) != 2 || calls[1] != true {
-		t.Fatalf("expected a follow-up online notification, got %v", calls)
-	}
-
-	// Steady state: no new notifications.
-	w.scan(th, true)
-	if len(calls) != 2 {
-		t.Fatalf("no transition -> no notification, got %v", calls)
-	}
+	polls(t, store, "r1")
+	w.expect(t, "back", "r1 false", "r1 true")
+	w.expect(t, "still there", "r1 false", "r1 true")
 }
 
 func TestOfflineWatcher_IgnoresNeverConnectedRouter(t *testing.T) {
-	store, err := LoadStore("")
-	if err != nil {
-		t.Fatalf("LoadStore: %v", err)
-	}
-	if _, err := store.AddRouter("r-new", ""); err != nil {
-		t.Fatalf("AddRouter: %v", err)
-	}
-
-	notified := false
-	w := &OfflineWatcher{Store: store, Notify: func(string, bool) { notified = true }}
-	w.online = map[string]bool{}
-
-	w.scan(time.Millisecond, false)
-	time.Sleep(5 * time.Millisecond)
-	w.scan(time.Millisecond, true)
-
-	if notified {
-		t.Error("a router that has never polled must not trigger an offline notification")
-	}
-	if _, tracked := w.online["r-new"]; tracked {
-		t.Error("a never-connected router should not be tracked")
-	}
+	store := newBotStore(t)
+	mustRegister(t, store, "r-new")
+	w := watch(t, store)
+	w.started = w.started.Add(-time.Hour)
+	w.expect(t, "never connected")
 }
 
-func TestOfflineWatcher_DropsStateForRemovedRouter(t *testing.T) {
-	store, err := LoadStore("")
-	if err != nil {
-		t.Fatalf("LoadStore: %v", err)
-	}
-	if _, err := store.AddRouter("gone", ""); err != nil {
-		t.Fatalf("AddRouter: %v", err)
-	}
-	if _, err := store.Dequeue("gone"); err != nil {
-		t.Fatalf("Dequeue: %v", err)
-	}
-
-	w := &OfflineWatcher{Store: store, Notify: func(string, bool) {}}
-	w.online = map[string]bool{}
-	w.scan(time.Minute, false)
-	if _, ok := w.online["gone"]; !ok {
-		t.Fatal("precondition: router should be tracked after the seed scan")
-	}
-
-	if err := store.RemoveRouter("gone"); err != nil {
+func TestOfflineWatcher_ForgetsARemovedRouter(t *testing.T) {
+	store := newBotStore(t)
+	mustRegister(t, store, "r1")
+	polls(t, store, "r1")
+	w := watch(t, store)
+	w.started = w.started.Add(-time.Hour)
+	lastHeard(store, "r1", time.Hour)
+	w.expect(t, "gone", "r1 false")
+	if err := store.RemoveRouter("r1"); err != nil {
 		t.Fatalf("RemoveRouter: %v", err)
 	}
-	w.scan(time.Minute, true)
-	if _, ok := w.online["gone"]; ok {
-		t.Error("state for a removed router should be dropped")
+	w.expect(t, "removed", "r1 false")
+	mustRegister(t, store, "r1")
+	polls(t, store, "r1")
+	w.expect(t, "another one of that name", "r1 false")
+}
+
+// The server itself was down for an hour, and is restarted once more right after that.
+func TestOfflineWatcher_ServerWasDown(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.json")
+	load := func() *Store {
+		t.Helper()
+		s, err := LoadStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	store := load()
+	for id, silent := range map[string]time.Duration{"dies": 0, "is-away": 5 * time.Hour, "returns": 5 * time.Hour, "stays": 0, "was-busy": 4 * time.Minute} {
+		mustRegister(t, store, id)
+		polls(t, store, id)
+		lastHeard(store, id, silent)
+	}
+	store.state.Routers["was-busy"].Running = &Command{ID: "1", Action: ActionUpdateCore}
+	store.state.Routers["was-busy"].RunningSince = time.Now().Add(-4 * time.Minute)
+	w := watch(t, store)
+	w.started = w.started.Add(-10 * time.Hour)
+	w.expect(t, "before it goes down", "is-away false", "returns false")
+
+	const down = time.Hour
+	for _, rs := range store.state.Routers {
+		rs.LastPollAt = rs.LastPollAt.Add(-down)
+		rs.RunningSince = rs.RunningSince.Add(-down)
+	}
+	for _, start := range []string{"first", "second"} {
+		if err := store.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		store = load()
+		w = watch(t, store)
+		w.expect(t, "right after the "+start+" start")
+		polls(t, store, "stays")
+		polls(t, store, "was-busy")
+		w.expect(t, "those that were there poll again")
+	}
+	polls(t, store, "returns")
+	w.expect(t, "one that was away polls again", "returns true")
+	w.started = w.started.Add(-2 * testThreshold)
+	w.expect(t, "one that was there has not come back", "returns true", "dies false")
+}
+
+// A router that is busy with a command cannot poll, and is not offline for that.
+func TestOfflineWatcher_BusyRouter(t *testing.T) {
+	for name, tc := range map[string]struct {
+		action string
+		busy   time.Duration
+		want   []string
+	}{
+		"a core update takes its minutes": {ActionUpdateCore, 4 * time.Minute, nil},
+		"but not that many":               {ActionUpdateCore, 10 * time.Minute, []string{"r1 false"}},
+		"a status takes no minutes":       {ActionStatus, 4 * time.Minute, []string{"r1 false"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newBotStore(t)
+			mustRegister(t, store, "r1")
+			if _, err := store.Enqueue("r1", tc.action, nil); err != nil {
+				t.Fatal(err)
+			}
+			w := watch(t, store)
+			polls(t, store, "r1")
+			w.expect(t, "it has just fetched the command")
+			w.started = w.started.Add(-time.Hour)
+			lastHeard(store, "r1", tc.busy)
+			store.state.Routers["r1"].RunningSince = time.Now().Add(-tc.busy)
+			w.expect(t, "it is still at it", tc.want...)
+			if tc.want == nil {
+				// The answer is a sign of life: the next poll is yet to come.
+				store.RecordResult("r1", Result{CommandID: store.state.Routers["r1"].Running.ID})
+				w.expect(t, "it is done")
+			}
+		})
 	}
 }

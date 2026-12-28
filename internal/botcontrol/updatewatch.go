@@ -16,6 +16,9 @@ import (
 // one-time-per-version DM, not a live status -- once a day is plenty.
 const DefaultUpdateCheckInterval = 24 * time.Hour
 
+// updateCheckRetry is how soon it asks again if GitHub did not answer.
+const updateCheckRetry = time.Hour
+
 // AppUpdateWatcher periodically compares the latest keenetic-xray
 // release (via Checker) against this control server's own running
 // version and against every registered router's last-reported agent
@@ -34,7 +37,7 @@ type AppUpdateWatcher struct {
 }
 
 // Run checks immediately (so a fresh restart doesn't wait a full
-// interval to say anything useful) and then on a ticker, until ctx is
+// interval to say anything useful) and then at every interval, until ctx is
 // done.
 func (w *AppUpdateWatcher) Run(ctx context.Context) {
 	interval := w.Interval
@@ -44,25 +47,26 @@ func (w *AppUpdateWatcher) Run(ctx context.Context) {
 	w.notified = map[string]string{}
 	maps.Copy(w.notified, w.Announced)
 
-	w.check(ctx)
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 	for {
+		next := interval
+		if !w.check(ctx) {
+			next = min(interval, updateCheckRetry)
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			w.check(ctx)
+		case <-time.After(next):
 		}
 	}
 }
 
-func (w *AppUpdateWatcher) check(ctx context.Context) {
+// check reports whether GitHub has answered.
+func (w *AppUpdateWatcher) check(ctx context.Context) bool {
 	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	latest, err := w.Checker.LatestAppVersion(cctx)
 	cancel()
 	if err != nil || latest == "" {
-		return // best-effort -- GitHub unreachable/rate-limited; try again next tick
+		return false // best-effort -- GitHub unreachable/rate-limited
 	}
 
 	w.consider("", w.CurrentVersion, latest)
@@ -73,6 +77,7 @@ func (w *AppUpdateWatcher) check(ctx context.Context) {
 		}
 		w.consider(r.ID, av, latest)
 	}
+	return true
 }
 
 // consider announces subject being behind latest, at most once per

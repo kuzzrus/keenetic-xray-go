@@ -583,7 +583,7 @@ func answerCommands(t *testing.T, store *Store, router string, outputs []Result)
 				if cmd, _ := store.Dequeue(router); cmd != nil {
 					seen <- *cmd
 					res.CommandID = cmd.ID
-					_ = store.RecordResult(router, res)
+					store.RecordResult(router, res)
 					break
 				}
 				time.Sleep(20 * time.Millisecond)

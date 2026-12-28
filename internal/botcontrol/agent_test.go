@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func fingerprintOf(t *testing.T, srv *httptest.Server) string {
@@ -579,5 +580,109 @@ func TestRun_WrongTokenNeverCallsHandler(t *testing.T) {
 
 	if atomic.LoadInt32(&handler.calls) != 0 {
 		t.Error("handler should never be called when the server rejects the token")
+	}
+}
+
+// handlerFunc is a Handler made of one function.
+type handlerFunc func(ctx context.Context, cmd Command) (string, error)
+
+func (f handlerFunc) Handle(ctx context.Context, cmd Command) (string, error) { return f(ctx, cmd) }
+
+// runAgainst has the agent answer the queued commands until each of ids has a result.
+func runAgainst(t *testing.T, srv http.Handler, store *Store, handle Handler, ids ...string) []*Result {
+	t.Helper()
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	token, _ := store.TokenFor("home")
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = Run(ctx, AgentOptions{ControlServerURL: ts.URL, RouterID: "home", Token: token, PollInterval: 5 * time.Millisecond}, handle)
+	}()
+	var results []*Result
+	for _, id := range ids {
+		r, ok := store.AwaitResult(ctx, "home", id, 8*time.Second)
+		if !ok {
+			t.Fatalf("no answer to command %d of %d", len(results)+1, len(ids))
+		}
+		results = append(results, r)
+	}
+	cancel()
+	<-done
+	return results
+}
+
+// An answer that the server does not take must not keep the agent from the next
+// command.
+func TestRun_LongAnswer(t *testing.T) {
+	store := newBotStore(t)
+	mustRegister(t, store, "home")
+	long, _ := store.Enqueue("home", ActionDaemonLog, nil)
+	next, _ := store.Enqueue("home", ActionStatus, nil)
+	got := runAgainst(t, NewServer(ServerConfig{Store: store, Auth: store}), store, handlerFunc(func(_ context.Context, cmd Command) (string, error) {
+		if cmd.Action == ActionDaemonLog {
+			return "начало" + strings.Repeat("<ы>\n", 2_000_000) + "конец", nil
+		}
+		return "ok", nil
+	}), long, next)
+	if out := got[0].Output; !strings.HasPrefix(out, "начало") || !strings.HasSuffix(out, "конец") || !strings.Contains(out, "вырезано") || !utf8.ValidString(out) {
+		t.Errorf("the long answer: %d bytes, %.20q …", len(out), out)
+	}
+	if got[1].Output != "ok" {
+		t.Errorf("the next command: %+v", got[1])
+	}
+}
+
+func TestRun_RefusedAnswer(t *testing.T) {
+	for _, code := range []int{http.StatusBadRequest, http.StatusRequestEntityTooLarge} {
+		store := newBotStore(t)
+		mustRegister(t, store, "home")
+		first, _ := store.Enqueue("home", ActionDaemonLog, nil)
+		next, _ := store.Enqueue("home", ActionStatus, nil)
+		srv := NewServer(ServerConfig{Store: store, Auth: store})
+		var refused atomic.Bool
+		got := runAgainst(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/agent/result" && !refused.Swap(true) {
+				w.WriteHeader(code)
+				return
+			}
+			srv.ServeHTTP(w, r)
+		}), store, &fakeHandler{}, first, next)
+		if got[0].Err == "" || got[1].Output == "" {
+			t.Errorf("%d: %+v, then %+v; want an unknown outcome, then an ordinary answer", code, got[0], got[1])
+		}
+	}
+}
+
+// A mistake in one command must not take the tunnel down along with the agent.
+func TestRun_PanicInACommand(t *testing.T) {
+	store := newBotStore(t)
+	mustRegister(t, store, "home")
+	bad, _ := store.Enqueue("home", ActionDoctor, nil)
+	next, _ := store.Enqueue("home", ActionStatus, nil)
+	got := runAgainst(t, NewServer(ServerConfig{Store: store, Auth: store}), store, handlerFunc(func(_ context.Context, cmd Command) (string, error) {
+		if cmd.Action == ActionDoctor {
+			panic("a mistake")
+		}
+		return "ok", nil
+	}), bad, next)
+	if !strings.Contains(got[0].Err, "a mistake") || got[1].Output != "ok" {
+		t.Errorf("%+v, then %+v; want the panic as an error, then an ordinary answer", got[0], got[1])
+	}
+}
+
+func TestCutMiddle(t *testing.T) {
+	if got := cutMiddle("short", 10); got != "short" {
+		t.Errorf("nothing to cut: %q", got)
+	}
+	for limit := 0; limit <= 12; limit++ {
+		got := cutMiddle("абвгдеёжзий", limit)
+		head, tail, cut := strings.Cut(got, "\n\n… (вырезано ")
+		_, tail, _ = strings.Cut(tail, ") …\n\n")
+		if !cut || !utf8.ValidString(got) || len(head)+len(tail) > limit || !strings.HasPrefix("абвгдеёжзий", head) || !strings.HasSuffix("абвгдеёжзий", tail) {
+			t.Errorf("cutMiddle to %d = %q", limit, got)
+		}
 	}
 }

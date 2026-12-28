@@ -120,7 +120,7 @@ func (b *TelegramBot) showL7SNIStats(ctx context.Context, chatID int64, msgID in
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, title+"\n\n⏳ загружаю…", l7sniStatsKB(id))
-	go func() {
+	b.inBackground(chatID, func() {
 		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
 		switch {
 		case !ok:
@@ -130,7 +130,7 @@ func (b *TelegramBot) showL7SNIStats(ctx context.Context, chatID int64, msgID in
 		default:
 			b.editMessageText(ctx, chatID, msgID, title+"\n\n"+strings.TrimSpace(res.Output), l7sniStatsKB(id))
 		}
-	}()
+	})
 }
 
 // handleL7SNICallback routes the buttons of the L7 screen. It reports false

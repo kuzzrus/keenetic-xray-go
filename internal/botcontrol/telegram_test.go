@@ -729,7 +729,7 @@ func TestTelegramBot_StatusRoundTrip(t *testing.T) {
 		deadline := time.Now().Add(3 * time.Second)
 		for time.Now().Before(deadline) {
 			if cmd, _ := store.Dequeue("router-1"); cmd != nil {
-				_ = store.RecordResult("router-1", Result{CommandID: cmd.ID, Output: "variant: full"})
+				store.RecordResult("router-1", Result{CommandID: cmd.ID, Output: "variant: full"})
 				return
 			}
 			time.Sleep(20 * time.Millisecond)
@@ -805,7 +805,7 @@ func TestTelegramBot_SwitchDispatchesCorrectAction(t *testing.T) {
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
 			if cmd, _ := store.Dequeue("router-1"); cmd != nil {
-				_ = store.RecordResult("router-1", Result{CommandID: cmd.ID, Output: fmt.Sprintf("ran %s", cmd.Action)})
+				store.RecordResult("router-1", Result{CommandID: cmd.ID, Output: fmt.Sprintf("ran %s", cmd.Action)})
 				return
 			}
 			time.Sleep(20 * time.Millisecond)
@@ -837,7 +837,7 @@ func TestTelegramBot_FailoverDispatchesShowAndSet(t *testing.T) {
 				if cmd.Action != action {
 					t.Errorf("dequeued action = %q, want %q", cmd.Action, action)
 				}
-				_ = store.RecordResult("router-1", Result{CommandID: cmd.ID, Output: output})
+				store.RecordResult("router-1", Result{CommandID: cmd.ID, Output: output})
 				return
 			}
 			time.Sleep(20 * time.Millisecond)
@@ -871,7 +871,7 @@ func TestTelegramBot_WatchdogDispatchesShowEnableDisableLog(t *testing.T) {
 				if cmd.Action != action {
 					t.Errorf("dequeued action = %q, want %q", cmd.Action, action)
 				}
-				_ = store.RecordResult("router-1", Result{CommandID: cmd.ID, Output: output})
+				store.RecordResult("router-1", Result{CommandID: cmd.ID, Output: output})
 				return
 			}
 			time.Sleep(20 * time.Millisecond)

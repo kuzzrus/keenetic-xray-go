@@ -438,7 +438,7 @@ func (b *TelegramBot) showAdaptiveList(ctx context.Context, chatID int64, msgID 
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, title+"\n\n⏳ загружаю…", adaptiveBackKB(id))
-	go func() {
+	b.inBackground(chatID, func() {
 		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
 		switch {
 		case !ok:
@@ -450,7 +450,7 @@ func (b *TelegramBot) showAdaptiveList(ctx context.Context, chatID int64, msgID 
 			b.setAdaptiveList(chatID, id, d)
 			b.editMessageText(ctx, chatID, msgID, adaptiveListScreenText(id, d, 0, head), adaptiveListKB(id, d, 0))
 		}
-	}()
+	})
 }
 
 // showAdaptiveExcluded is showAdaptiveList for the exclusions screen.
@@ -462,7 +462,7 @@ func (b *TelegramBot) showAdaptiveExcluded(ctx context.Context, chatID int64, ms
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, title+"\n\n⏳ загружаю…", adaptiveBackKB(id))
-	go func() {
+	b.inBackground(chatID, func() {
 		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
 		switch {
 		case !ok:
@@ -474,7 +474,7 @@ func (b *TelegramBot) showAdaptiveExcluded(ctx context.Context, chatID int64, ms
 			b.setAdaptiveExcluded(chatID, id, entries, skipped)
 			b.editMessageText(ctx, chatID, msgID, adaptiveExcludedText(id, entries, skipped, 0, head), adaptiveExcludedKB(id, entries, 0))
 		}
-	}()
+	})
 }
 
 func withHead(head, text string) string {
@@ -496,7 +496,7 @@ func (b *TelegramBot) adaptiveMutate(ctx context.Context, chatID int64, msgID in
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "🎯 Адаптивная маршрутизация "+id+"\n\n⏳ …", adaptiveBackKB(id))
-	go func() {
+	b.inBackground(chatID, func() {
 		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
 		switch {
 		case !ok:
@@ -510,7 +510,7 @@ func (b *TelegramBot) adaptiveMutate(ctx context.Context, chatID int64, msgID in
 			}
 			refresh(ctx, chatID, msgID, id, head)
 		}
-	}()
+	})
 }
 
 // showAdaptiveNames shows which sites the router remembers.

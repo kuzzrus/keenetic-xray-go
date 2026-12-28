@@ -45,13 +45,10 @@ type OfflineWatcher struct {
 	Interval  time.Duration // 0 -> DefaultOfflineCheckInterval
 	Notify    func(routerID string, online bool)
 
-	online map[string]bool // routerID -> last known online state
+	started time.Time
 }
 
-// Run checks on a ticker until ctx is cancelled. The first check seeds
-// state from the current registry without notifying, so a control-server
-// restart doesn't spray "offline"/"online" messages for the existing
-// routers.
+// Run checks on a ticker until ctx is cancelled.
 func (w *OfflineWatcher) Run(ctx context.Context) {
 	threshold := w.Threshold
 	if threshold <= 0 {
@@ -62,9 +59,7 @@ func (w *OfflineWatcher) Run(ctx context.Context) {
 		interval = DefaultOfflineCheckInterval
 	}
 
-	w.online = map[string]bool{}
-	w.scan(threshold, false) // seed, don't notify
-
+	w.started = time.Now()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -72,31 +67,23 @@ func (w *OfflineWatcher) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			w.scan(threshold, true)
+			w.scan(threshold)
 		}
 	}
 }
 
-func (w *OfflineWatcher) scan(threshold time.Duration, notify bool) {
-	seen := map[string]bool{}
-	for _, r := range w.Store.Routers() {
-		seen[r.ID] = true
-		if r.LastPollAt.IsZero() {
-			continue // never connected -- not "offline"
-		}
-		up := time.Since(r.LastPollAt) < threshold
-		prev, known := w.online[r.ID]
-		w.online[r.ID] = up
-		if notify && known && prev != up && w.Notify != nil {
-			w.Notify(r.ID, up)
-		}
+// scan compares with what has been reported so far, which the store keeps: a router
+// that dies while the server itself is down or being restarted is reported by the
+// next process, and one that was there all along is no news.
+func (w *OfflineWatcher) scan(threshold time.Duration) {
+	gone, back := w.Store.offlineChanges(time.Now(), w.started, threshold)
+	if w.Notify == nil {
+		return
 	}
-
-	// Drop state for routers removed from the registry so a re-add
-	// starts fresh.
-	for id := range w.online {
-		if !seen[id] {
-			delete(w.online, id)
-		}
+	for _, id := range gone {
+		w.Notify(id, false)
+	}
+	for _, id := range back {
+		w.Notify(id, true)
 	}
 }

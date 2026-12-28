@@ -119,7 +119,7 @@ func (b *TelegramBot) openAddonsScreen(ctx context.Context, cb tgCallbackQuery, 
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, fmt.Sprintf(addonsBlurb, id, "⏳ читаю…"), addonsScreenKB(id, nil))
-	go func() {
+	b.inBackground(chatID, func() {
 		var rows []addonRow
 		state := "⌛ роутер не ответил"
 		if res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout()); ok {
@@ -131,7 +131,7 @@ func (b *TelegramBot) openAddonsScreen(ctx context.Context, cb tgCallbackQuery, 
 			}
 		}
 		b.editMessageText(ctx, chatID, msgID, fmt.Sprintf(addonsBlurb, id, state), addonsScreenKB(id, rows))
-	}()
+	})
 }
 
 func addonScreenKB(id, addonID string) inlineKeyboard {
@@ -170,7 +170,7 @@ func (b *TelegramBot) openAddonScreen(ctx context.Context, cb tgCallbackQuery, i
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "🧩 "+addonID+"\n\n⏳ …", addonScreenKB(id, addonID))
-	go func() {
+	b.inBackground(chatID, func() {
 		txt := "⌛ роутер не ответил"
 		if res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout()); ok {
 			if res.Err != "" {
@@ -180,7 +180,7 @@ func (b *TelegramBot) openAddonScreen(ctx context.Context, cb tgCallbackQuery, i
 			}
 		}
 		b.editMessageText(ctx, chatID, msgID, txt, addonScreenKB(id, addonID))
-	}()
+	})
 }
 
 // enqueueAddonAction runs one addon_* mutation and re-renders the
@@ -193,7 +193,7 @@ func (b *TelegramBot) enqueueAddonAction(ctx context.Context, cb tgCallbackQuery
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "🧩 "+addonID+"\n\n⏳ выполняю…", addonScreenKB(id, addonID))
-	go func() {
+	b.inBackground(chatID, func() {
 		head := "✅ готово"
 		if res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.longResultTimeout()); !ok {
 			head = "⌛ роутер не ответил (opkg бывает долгим — проверь 🔄)"
@@ -203,7 +203,7 @@ func (b *TelegramBot) enqueueAddonAction(ctx context.Context, cb tgCallbackQuery
 			head = s
 		}
 		b.editMessageText(ctx, chatID, msgID, "🧩 "+addonID+"\n\n"+head, addonScreenKB(id, addonID))
-	}()
+	})
 }
 
 // longResultTimeout is resultTimeout stretched for opkg-bound actions

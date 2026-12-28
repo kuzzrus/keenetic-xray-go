@@ -149,7 +149,7 @@ func TestTelegramBot_LateL7SNIStateDoesNotRedrawAScreenTheOperatorLeft(t *testin
 	if cmd == nil || cmd.Action != ActionL7SNIShow {
 		t.Fatalf("no l7sni_show request reached the router: %+v", cmd)
 	}
-	_ = store.RecordResult("home", Result{CommandID: cmd.ID, Output: "🎯 Адаптивная маршрутизация: вкл"})
+	store.RecordResult("home", Result{CommandID: cmd.ID, Output: "🎯 Адаптивная маршрутизация: вкл"})
 	time.Sleep(400 * time.Millisecond)
 	if text := fake.lastEdit(t).Text; strings.Contains(text, "🔍 L7 SNI и QUIC — home") {
 		t.Errorf("the late answer redrew the L7 screen over the one the operator was on:\n%s", text)

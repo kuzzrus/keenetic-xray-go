@@ -204,7 +204,7 @@ func (b *TelegramBot) updateAllYes(ctx context.Context, cb tgCallbackQuery) {
 	b.fleetMu.Lock()
 	b.fleet = f
 	b.fleetMu.Unlock()
-	go b.followFleet(ctx, f)
+	b.inBackground(cb.Message.Chat.ID, func() { b.followFleet(ctx, f) })
 }
 
 // updateAllNo leaves the agents alone, unless another chat has said yes already.
@@ -243,16 +243,26 @@ func (b *TelegramBot) followFleet(ctx context.Context, f *fleetUpdate) {
 		views  []*fleetView
 		kb     inlineKeyboard
 	)
+	look := func() {
+		b.fleetMu.Lock()
+		defer b.fleetMu.Unlock()
+		if text, over = b.fleetTable(f); over {
+			b.fleet = nil // what a router says from now on is a message of its own again
+			kb = afterUpdateAllKB()
+			overAt = time.Now()
+		}
+		views = slices.Clone(f.views)
+	}
+	defer func() { // a table that nobody follows must not take in the next "yes"
+		b.fleetMu.Lock()
+		defer b.fleetMu.Unlock()
+		if b.fleet == f {
+			b.fleet = nil
+		}
+	}()
 	for {
 		if !over {
-			b.fleetMu.Lock()
-			if text, over = b.fleetTable(f); over {
-				b.fleet = nil // what a router says from now on is a message of its own again
-				kb = afterUpdateAllKB()
-				overAt = time.Now()
-			}
-			views = slices.Clone(f.views)
-			b.fleetMu.Unlock()
+			look()
 		}
 		shown := true
 		for _, v := range views {
@@ -332,7 +342,8 @@ func (b *TelegramBot) fleetLine(row *fleetRow, r RouterInfo, late bool) (line st
 	if row.said != "" {
 		return row.said, true
 	}
-	if res := b.Store.ResultFor(row.id, row.cmd); res != nil && res.Err != "" {
+	// A lost answer is no bad sign here: the update restarts the program.
+	if res := b.Store.ResultFor(row.id, row.cmd); res != nil && res.Err != "" && !res.lost {
 		row.said = "⚠️ " + res.Err
 		return row.said, true
 	}

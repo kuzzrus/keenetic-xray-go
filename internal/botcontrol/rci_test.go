@@ -115,7 +115,7 @@ func TestTelegramBot_RCITokenWizard_DeletesTheSecret(t *testing.T) {
 			if cmd.Action != ActionRCIToken || len(cmd.Args) != 1 || cmd.Args[0] != testRCIToken {
 				t.Errorf("queued %q %q, want rci_token with the token", cmd.Action, cmd.Args)
 			}
-			_ = store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "🔑 токен RCI сохранён на роутере"})
+			store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "🔑 токен RCI сохранён на роутере"})
 			break
 		}
 		time.Sleep(20 * time.Millisecond)

@@ -114,11 +114,13 @@ func TestOfflineWatcher_ServerWasDown(t *testing.T) {
 		t.Fatal(err)
 	}
 	const down = time.Hour
-	for id, silent := range map[string]time.Duration{"stays": 0, "dies": 0, "returns": 5 * time.Hour, "is-away": 5 * time.Hour} {
+	for id, silent := range map[string]time.Duration{"stays": 0, "dies": 0, "returns": 5 * time.Hour, "is-away": 5 * time.Hour, "was-busy": 4 * time.Minute} {
 		mustRegister(t, before, id)
 		polls(t, before, id)
 		lastHeard(before, id, down+silent)
 	}
+	before.state.Routers["was-busy"].Running = &Command{ID: "1", Action: ActionUpdateCore}
+	before.state.Routers["was-busy"].RunningSince = time.Now().Add(-down - 4*time.Minute)
 	if err := before.Flush(); err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +136,8 @@ func TestOfflineWatcher_ServerWasDown(t *testing.T) {
 	w := watch(t, store)
 	w.expect(t, "right after the start")
 	polls(t, store, "stays")
-	w.expect(t, "one that was there polls again")
+	polls(t, store, "was-busy")
+	w.expect(t, "those that were there poll again")
 	polls(t, store, "returns")
 	w.expect(t, "one that was away polls again", "returns true")
 	w.started = w.started.Add(-2 * testThreshold)

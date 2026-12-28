@@ -2,6 +2,8 @@ package botcontrol
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"time"
 )
 
@@ -85,37 +87,28 @@ func (w *OfflineWatcher) begin(threshold time.Duration) {
 	if stopped.IsZero() {
 		stopped = w.started
 	}
-	for _, r := range w.Store.Routers() {
-		if !r.LastPollAt.IsZero() {
-			w.online[r.ID] = stopped.Sub(r.LastPollAt) < threshold
-		}
+	for id, last := range w.Store.seenAt(stopped) {
+		w.online[id] = stopped.Sub(last) < threshold
 	}
 }
 
 func (w *OfflineWatcher) scan(threshold time.Duration) {
-	seen := map[string]bool{}
-	for _, r := range w.Store.Routers() {
-		seen[r.ID] = true
-		if r.LastPollAt.IsZero() {
-			continue // never connected -- not "offline"
-		}
-		prev, known := w.online[r.ID]
-		last := r.LastPollAt
+	now := time.Now()
+	seen := w.Store.seenAt(now)
+	for _, id := range slices.Sorted(maps.Keys(seen)) {
+		prev, known := w.online[id]
+		last := seen[id]
 		if prev && last.Before(w.started) {
 			last = w.started
 		}
-		up := time.Since(last) < threshold
-		w.online[r.ID] = up
+		up := now.Sub(last) < threshold
+		w.online[id] = up
 		if known && prev != up && w.Notify != nil {
-			w.Notify(r.ID, up)
+			w.Notify(id, up)
 		}
 	}
 
 	// Drop state for routers removed from the registry so a re-add
 	// starts fresh.
-	for id := range w.online {
-		if !seen[id] {
-			delete(w.online, id)
-		}
-	}
+	maps.DeleteFunc(w.online, func(id string, _ bool) bool { return seen[id].IsZero() })
 }

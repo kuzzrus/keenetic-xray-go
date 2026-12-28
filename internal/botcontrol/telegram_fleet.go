@@ -342,7 +342,8 @@ func (b *TelegramBot) fleetLine(row *fleetRow, r RouterInfo, late bool) (line st
 	if row.said != "" {
 		return row.said, true
 	}
-	if res := b.Store.ResultFor(row.id, row.cmd); res != nil && res.Err != "" {
+	// A lost answer is no bad sign here: the update restarts the program.
+	if res := b.Store.ResultFor(row.id, row.cmd); res != nil && res.Err != "" && !res.lost {
 		row.said = "⚠️ " + res.Err
 		return row.said, true
 	}

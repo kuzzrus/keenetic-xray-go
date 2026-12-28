@@ -305,6 +305,7 @@ func TestFleetLine(t *testing.T) {
 		"is down while it updates":    {fetched: true, silent: time.Hour, want: "🔄 обновляется"},
 		"refuses":                     {fetched: true, result: &Result{Err: "обновление уже выполняется"}, want: "⚠️ обновление уже выполняется", final: true},
 		"has started":                 {fetched: true, result: &Result{Output: "запущено"}, want: "🔄 обновляется"},
+		"has restarted before that":   {fetched: true, result: &Result{Err: "чем кончилось, неизвестно", lost: true}, want: "🔄 обновляется"},
 		"runs the new version":        {fetched: true, agent: "0.32.131", want: "🔄 0.32.131 установлен"},
 		"runs it, and that was all":   {fetched: true, agent: "0.32.131", late: true, want: "✅ 0.32.131", final: true},
 		"is still the same after all": {fetched: true, late: true, want: "⌛ ответа нет", final: true},

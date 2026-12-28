@@ -214,6 +214,8 @@ type Result struct {
 	Output    string    `json:"output"`
 	Err       string    `json:"error,omitempty"`
 	Completed time.Time `json:"completed"`
+
+	lost bool // the router has not posted one and will not: see Store.Dequeue
 }
 
 // PollResponse carries at most one queued command -- the agent executes

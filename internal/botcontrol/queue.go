@@ -229,7 +229,7 @@ func (s *Store) Dequeue(routerID string) (*Command, error) {
 	s.dirty = true
 	if rs.Running != nil {
 		// It would have delivered the answer first, had it still got one (pollOnce).
-		s.recordLocked(rs, Result{CommandID: rs.Running.ID, Completed: rs.LastPollAt,
+		s.recordLocked(rs, Result{CommandID: rs.Running.ID, Completed: rs.LastPollAt, lost: true,
 			Err: "роутер взял команду, но чем она кончилась, не сообщил: пропала связь, или на нём перезапустилась программа"})
 	}
 	if len(rs.Pending) == 0 {
@@ -337,6 +337,20 @@ func (s *Store) LastPollAt(routerID string) time.Time {
 		return rs.lastSeen(time.Now())
 	}
 	return time.Time{}
+}
+
+// seenAt is when each registered router was last heard from (see lastSeen), as of
+// the time now. One that never has been is not in it.
+func (s *Store) seenAt(now time.Time) map[string]time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seen := map[string]time.Time{}
+	for id := range s.state.Registry {
+		if rs := s.state.Routers[id]; rs != nil && !rs.LastPollAt.IsZero() {
+			seen[id] = rs.lastSeen(now)
+		}
+	}
+	return seen
 }
 
 // PendingCount returns how many commands are queued but not yet

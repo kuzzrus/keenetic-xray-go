@@ -77,11 +77,28 @@ func updateConfirmKB(id string) inlineKeyboard {
 	}}
 }
 
+// serverUpdateStuck is what the chat reads when systemd has left the request alone.
+const serverUpdateStuck = "⚠️ Обновление сервера не началось: за минуту запрос никто не забрал. " +
+	"Либо ещё идёт прошлое обновление, либо на сервере не работает служба, которая его запускает.\n\n" +
+	"Проверить на сервере:\nsystemctl status keenetic-xray-control-server-update.path\n\n" +
+	"Обновить вручную (службу это тоже чинит):\n" +
+	"curl -fsSL https://raw.githubusercontent.com/kuzzrus/keenetic-xray-go/main/server-install.sh | sudo sh"
+
+// serverUpdateWait is how long systemd gets to pick a request up. It does at once,
+// unless the update before is still running.
+func (b *TelegramBot) serverUpdateWait() time.Duration {
+	if b.updateWait > 0 {
+		return b.updateWait
+	}
+	return time.Minute
+}
+
 // triggerServerUpdate touches the file the systemd .path unit watches.
 // The root oneshot it fires re-runs server-install.sh; the control-server
 // process is restarted out from under this one, so there's no result to
 // report back beyond "queued". The rest is up to the next process
-// (ServerStarted), which is told what chat to answer.
+// (ServerStarted), which is told what chat to answer. A request that nobody has
+// picked up after serverUpdateWait is reported here.
 func (b *TelegramBot) triggerServerUpdate(chatID int64) string {
 	if b.SelfUpdatePath == "" {
 		return "самообновление сервера не настроено (нужен server-install.sh начиная с v0.4.4)"
@@ -92,6 +109,12 @@ func (b *TelegramBot) triggerServerUpdate(chatID int64) string {
 		_ = os.Remove(by)
 		return "не удалось запросить обновление: " + err.Error()
 	}
+	b.inBackground(chatID, func() {
+		time.Sleep(b.serverUpdateWait())
+		if _, err := os.Stat(b.SelfUpdatePath); err == nil {
+			b.announce(serverUpdateStuck, inlineKeyboard{}, chatID)
+		}
+	})
 	return "⬆️ обновление сервера запущено — переустановка и рестарт через несколько секунд.\nПосле него бот напишет сюда и предложит обновить агенты на роутерах."
 }
 

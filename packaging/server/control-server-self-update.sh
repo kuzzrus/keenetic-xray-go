@@ -15,9 +15,9 @@
 set -u
 
 REQ=/var/lib/keenetic-xray-control-server/update.request
-INSTALLER=https://raw.githubusercontent.com/kuzzrus/keenetic-xray-go/main/server-install.sh
+# The override is for test-install.sh.
+INSTALLER="${KEENETIC_XRAY_CS_INSTALLER:-https://raw.githubusercontent.com/kuzzrus/keenetic-xray-go/main/server-install.sh}"
 CONFIG=/etc/keenetic-xray-control-server/config.json
-TMP=/tmp/keenetic-xray-server-install.$$.sh
 
 # Clear the trigger first so the .path unit re-arms and a later button
 # press fires again.
@@ -41,7 +41,7 @@ fi
 # `sh` running an empty script and exiting 0, masking the real failure
 # just as it did on the router agent's own self-update before the same
 # fix there (internal/botcontrol/commands.go's selfUpdate).
-if fetch "$INSTALLER" "$TMP"; then
+if TMP="$(mktemp)" && fetch "$INSTALLER" "$TMP"; then
     sh "$TMP"
     rc=$?
 else
@@ -50,6 +50,11 @@ fi
 rm -f "$TMP"
 
 if [ "$rc" -ne 0 ] && command -v curl >/dev/null 2>&1; then
+    if systemctl is-active --quiet keenetic-xray-control-server; then
+        state="Сервер работает на прежней версии."
+    else
+        state="Сервер сейчас НЕ работает: зайди на него и посмотри journalctl -u keenetic-xray-control-server."
+    fi
     token=$(sed -n 's/.*"telegram_token": *"\([^"]*\)".*/\1/p' "$CONFIG" 2>/dev/null | head -1)
     chats=$(sed -n '/"allowed_chat_ids"/,/]/p' "$CONFIG" 2>/dev/null | grep -o -- '-\{0,1\}[0-9]\{1,\}')
     if [ -n "$token" ]; then
@@ -61,7 +66,7 @@ if [ "$rc" -ne 0 ] && command -v curl >/dev/null 2>&1; then
             printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$token" \
                 | curl -s --connect-timeout 15 --max-time 30 -K - -X POST \
                     -d "chat_id=${chat}" \
-                    --data-urlencode "text=⚠️ Самообновление control-server не удалось (код $rc). Подробности: journalctl -u keenetic-xray-control-server-update.service" \
+                    --data-urlencode "text=⚠️ Самообновление control-server не удалось (код $rc). $state Подробности об обновлении: journalctl -u keenetic-xray-control-server-update.service" \
                     >/dev/null 2>&1
         done
     fi

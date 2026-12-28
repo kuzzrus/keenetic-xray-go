@@ -112,6 +112,7 @@ func runSetup(stdin io.Reader, stdout io.Writer, configPath string, defaults set
 	if err := s.save(configPath); err != nil {
 		return err
 	}
+	giveToDirOwner(configPath)
 	p("\nЗаписано: %s (права 0600)\n", configPath)
 
 	// Generate the certificate now so the operator gets the fingerprint
@@ -120,6 +121,8 @@ func runSetup(stdin io.Reader, stdout io.Writer, configPath string, defaults set
 	if err != nil {
 		return fmt.Errorf("генерация TLS-сертификата: %w", err)
 	}
+	giveToDirOwner(s.CertPath)
+	giveToDirOwner(s.KeyPath)
 	fp, err := botcontrol.FingerprintSHA256(cert)
 	if err != nil {
 		return err

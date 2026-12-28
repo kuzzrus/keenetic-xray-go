@@ -434,8 +434,8 @@ func (b *TelegramBot) handleCallback(ctx context.Context, cb tgCallbackQuery) {
 		return
 	}
 	chatID, msgID := cb.Message.Chat.ID, cb.Message.MessageID
-	b.inBackground(chatID, func() { b.answerCallback(ctx, cb.ID, "") })
 	ctx = withOrigin(ctx, origin{chat: chatID, msg: msgID, tap: b.screens.touch(chatID, msgID)})
+	b.inBackground(chatID, func() { b.answerCallback(ctx, cb.ID, "") })
 
 	data := cb.Data
 	switch {

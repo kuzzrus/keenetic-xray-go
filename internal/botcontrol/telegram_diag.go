@@ -42,7 +42,7 @@ func (b *TelegramBot) sendDiagFile(ctx context.Context, chatID int64, routerID s
 	}
 	name := fmt.Sprintf("diag-%s-%s.txt", routerID, time.Now().Format("20060102-1504"))
 	caption := "🧾 диагностика " + routerID + " — секреты вырезаны, можно пересылать"
-	if err := b.sendDocument(ctx, chatID, name, []byte(result.Output), caption); err != nil {
+	if err := b.sendDocument(ctx, chatID, name, []byte(result.Output), caption, inlineKeyboard{}); err != nil {
 		b.logger().Printf("telegram: %v", err)
 		// Better a cut report than none.
 		b.sendMessage(ctx, chatID, routerID+": файл не отправился ("+err.Error()+"), начало отчёта:\n\n"+result.Output)

@@ -491,6 +491,7 @@ ones are text-only:
 /rename <id> <name>        change a router's display name
 /routers                   list registered routers with a status dot
 /status                    overview of all routers (dot, last poll, queue depth)
+/backup                    the server's settings as a file, for a move to another server (see "Moving to another server")
 /status <router>           rich snapshot: failover state + live profile, uptime, last switch, listening ports, proxy0, subscription age
 /doctor <router>           pass/fail health checks (profiles, config, xray-core runnable, proxy0 upstream, free disk) + recent health-check history (ok/fail split, failures by class, latency)
 /switch <router> primary|backup
@@ -580,6 +581,11 @@ blocked the bot) is skipped. Whoever has something to announce, often a router's
 
 With a domain, `certWatch` warns in the chat when the certificate has less than 21
 days left: `autocert` renews from 30 days on and is silent about failures.
+
+Two servers with the token of one bot take the updates away from each other. Telegram
+answers `getUpdates` with 409 then; a server that gets that answer for two minutes says
+so in the chat (`watchForRival`, at most every 12 h), with its address and the command
+that stops it.
 
 ## Configuring a router's agent
 
@@ -700,6 +706,49 @@ silent routers: these report in a message of their own later, like any
 update that was not started from this button. There is one table at a time;
 the same question answered in another chat shows it there too. While it
 runs, `daemon_start` events of its routers are not sent.
+
+### Moving to another server
+
+To its routers a server is an address, a certificate and their tokens: a machine that
+has all three is the same server to them. `💾 Копия настроек` in the main menu (or
+`/backup`) sends these as one JSON file: the registry with the tokens, `public_url`,
+`domain` and the port, the self-signed pair, the certificate of the domain from
+autocert's cache, and `allowed_chat_ids`. The bot's token is not in it (@BotFather
+shows it), and neither are the queues, the ACME account or any path. **Whoever has the
+file can pose as the server**, so it belongs in a private chat.
+
+The way back is the same chat, which is what the two servers have in common:
+
+1. Stop the old server, if it still runs: `sudo systemctl disable --now keenetic-xray-control-server`.
+2. Run the installer on the new one, with the same bot token and chat ID.
+3. Tap `♻️ Восстановить из этой копии` under the file, or send the file to the bot. The
+   bot says what it is about to do, and asks.
+4. Point the domain's A record at the new server.
+
+These steps are also in the caption of the file, for the day when the old server is gone.
+A copy knows nothing of a router that was added after it.
+
+What a restore does (`cmd/keenetic-xray-control-server/move.go`) depends on whether any
+router has ever connected to the server that gets the file:
+
+- **None has**: it takes the place of the old server. Registry, certificates, chats and,
+  if the old address was a name, the address with its port are replaced, all or nothing,
+  and the process starts itself again (`exec`, so systemd sees no crash). Then it says
+  what is left to do: whether the A record leads here already, and which port has to be
+  open. The certificate of the domain comes along, so the routers can connect before
+  Let's Encrypt can reach the new server.
+- **Some have**: only routers that it does not know are added. With the address and the
+  certificates of the copy it would lose the ones it has.
+
+An IP address stays with its machine. If the routers were configured with one, they are
+taken over, but each needs its `agent configure` line again (`📦 Установка агента`): a
+domain makes a move much easier.
+
+Each router that arrives is announced with `🟢 … снова на связи`. The details that took
+some thought: a tap on a file older than two days comes without the file, so the bot
+forwards the message to itself, reads the file from there and deletes it again
+(`documentOf`); a server that restarts because of a tap confirms that tap to Telegram
+first, or the next process would get it once more (`confirm`).
 
 ### `setup`: first-run wizard, then a field editor
 

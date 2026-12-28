@@ -97,21 +97,30 @@ func (s settings) validate() error {
 	return nil
 }
 
-// save writes s to path as indented JSON at mode 0600 (it holds the
-// Telegram token and every router's bearer token), creating the parent
-// directory at 0700 if needed.
-func (s settings) save(path string) error {
+// encode is s as indented JSON, the way it is kept on disk.
+func (s settings) encode() ([]byte, error) {
 	if err := s.validate(); err != nil {
-		return fmt.Errorf("refusing to save an incomplete config: %w", err)
+		return nil, fmt.Errorf("refusing to save an incomplete config: %w", err)
+	}
+	data, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("encoding config: %w", err)
+	}
+	return append(data, '\n'), nil
+}
+
+// save writes s to path at mode 0600 (it holds the Telegram token and
+// every router's bearer token), creating the parent directory at 0700 if
+// needed.
+func (s settings) save(path string) error {
+	data, err := s.encode()
+	if err != nil {
+		return err
 	}
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("creating %s: %w", dir, err)
 		}
 	}
-	data, err := json.MarshalIndent(s, "", "  ")
-	if err != nil {
-		return fmt.Errorf("encoding config: %w", err)
-	}
-	return os.WriteFile(path, append(data, '\n'), 0o600)
+	return os.WriteFile(path, data, 0o600)
 }

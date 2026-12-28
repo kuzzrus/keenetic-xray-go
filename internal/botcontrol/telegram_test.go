@@ -29,6 +29,7 @@ type fakeTelegram struct {
 	nextMsg  int
 	updateID int64
 	files    map[string][]byte // file_id -> content, for getFile + download
+	forwards string            // the file_id in a message that is forwarded
 	// deleted is every message_id the bot asked to delete; deleteFails
 	// makes deleteMessage fail the way it does in a group where the bot
 	// has no admin right.
@@ -49,6 +50,7 @@ type sentDocument struct {
 	Name    string
 	Caption string
 	Content string
+	Markup  string // the keyboard, as it was sent
 }
 
 type sentMessage struct {
@@ -134,7 +136,7 @@ func newFakeTelegram(t *testing.T) (*httptest.Server, *fakeTelegram) {
 			content, _ := io.ReadAll(file)
 			chatID, _ := strconv.ParseInt(r.FormValue("chat_id"), 10, 64)
 			f.mu.Lock()
-			f.documents = append(f.documents, sentDocument{ChatID: chatID, Name: hdr.Filename, Caption: r.FormValue("caption"), Content: string(content)})
+			f.documents = append(f.documents, sentDocument{ChatID: chatID, Name: hdr.Filename, Caption: r.FormValue("caption"), Content: string(content), Markup: r.FormValue("reply_markup")})
 			f.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"message_id": 1}})
 		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
@@ -184,6 +186,15 @@ func newFakeTelegram(t *testing.T) (*httptest.Server, *fakeTelegram) {
 			f.edits = append(f.edits, sentMessage{ChatID: body.ChatID, MessageID: body.MessageID, Text: body.Text, Buttons: flattenKB(body.ReplyMarkup)})
 			f.mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": map[string]any{"message_id": body.MessageID}})
+		case strings.HasSuffix(r.URL.Path, "/forwardMessage"):
+			f.mu.Lock()
+			f.nextMsg++
+			result := map[string]any{"message_id": f.nextMsg}
+			if f.forwards != "" {
+				result["document"] = map[string]any{"file_id": f.forwards}
+			}
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": result})
 		case strings.HasSuffix(r.URL.Path, "/deleteMessage"):
 			var body struct {
 				MessageID int `json:"message_id"`

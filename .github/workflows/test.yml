@@ -76,7 +76,8 @@ jobs:
         run: |
           set -eu
           for v in 0.0.1 0.0.2; do
-            go build -ldflags "-X github.com/kuzzrus/keenetic-xray-go/internal/version.Version=$v" \
+            go build -ldflags "-X github.com/kuzzrus/keenetic-xray-go/internal/version.Version=$v -X main.telegramAPI=http://127.0.0.1:18080" \
               -o "$RUNNER_TEMP/server-$v" ./cmd/keenetic-xray-control-server
           done
-          sudo sh packaging/server/test-install.sh "$RUNNER_TEMP/server-0.0.1" "$RUNNER_TEMP/server-0.0.2"
+          go test -c -o "$RUNNER_TEMP/server.test" ./cmd/keenetic-xray-control-server
+          sudo sh packaging/server/test-install.sh "$RUNNER_TEMP/server-0.0.1" "$RUNNER_TEMP/server-0.0.2" "$RUNNER_TEMP/server.test"

@@ -4,6 +4,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"time"
 )
@@ -191,6 +193,58 @@ func (s *Store) RemoveRouter(routerID string) error {
 		return err
 	}
 	return nil
+}
+
+// Adoptable returns the IDs of those of another server's routers that Adopt would
+// take, sorted.
+func (s *Store) Adoptable(routers map[string]RouterRecord) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.adoptableLocked(routers)
+}
+
+// adoptableLocked is Adoptable. A router that has connected here keeps the token it
+// has done that with. Caller must hold s.mu.
+func (s *Store) adoptableLocked(routers map[string]RouterRecord) []string {
+	var ids []string
+	for id, rec := range routers {
+		have, registered := s.state.Registry[id]
+		rs := s.state.Routers[id]
+		if registered && (have.Token == rec.Token || rs != nil && !rs.LastPollAt.IsZero()) {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// Adopt registers routers of another server, by the tokens they have there: they can
+// come over as they are. It returns the IDs of those that it has taken. They count as
+// gone, so that OfflineWatcher reports each one that arrives.
+func (s *Store) Adopt(routers map[string]RouterRecord) ([]string, error) {
+	for id, rec := range routers {
+		if !ValidRouterID(id) || rec.Token == "" {
+			return nil, fmt.Errorf("invalid router %q", id)
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ids := s.adoptableLocked(routers)
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	registry, states := maps.Clone(s.state.Registry), maps.Clone(s.state.Routers)
+	for _, id := range ids {
+		rec := routers[id]
+		s.state.Registry[id] = &rec
+		s.state.Routers[id] = &RouterState{Offline: true}
+	}
+	if err := s.saveRegistryLocked(); err != nil {
+		s.state.Registry, s.state.Routers = registry, states
+		return nil, err
+	}
+	return ids, nil
 }
 
 // TokenFor implements RouterAuth against the registry.

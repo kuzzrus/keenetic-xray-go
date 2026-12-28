@@ -1,10 +1,12 @@
 #!/bin/sh
-# test-install.sh <server-binary-v1> <server-binary-v2> -- installs, updates and rolls
-# back the control server with server-install.sh, from local files. It needs root and
-# a machine to throw away, with systemd: CI runs it (.github/workflows/test.yml).
+# test-install.sh <server-binary-v1> <server-binary-v2> <test-binary> -- installs,
+# updates and rolls back the control server with server-install.sh, from local files. It
+# needs root and a machine to throw away, with systemd: CI runs it
+# (.github/workflows/test.yml), which also has the servers look for Telegram at $TELEGRAM.
 set -eu
 
-V1="$1" V2="$2"
+V1="$1" V2="$2" TESTS="$3"
+TELEGRAM=127.0.0.1:18080
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 SVC=keenetic-xray-control-server
 BIN=/usr/local/bin/$SVC
@@ -64,10 +66,15 @@ setsid sh "$REPO/server-install.sh" </dev/null && fail "it claims to have set th
 [ -x "$BIN" ] || fail "the program is not installed"
 
 step "setup by hand, as root, and a start"
-printf '%s\n' 123456789:made-up-token-for-the-test 1 127.0.0.1:18443 '' n |
+printf '%s\n' 123456789:made-up-token-for-the-test 1001 127.0.0.1:18443 '' n |
     KEENETIC_XRAY_CS_CONFIG=$CONFIG_DIR/config.json "$BIN" setup
 systemctl enable --now "$SVC"
 sleep 3
+running 0.0.1
+
+step "the settings of another server, from the chat"
+KEENETIC_XRAY_CS_CONFIG=$CONFIG_DIR/config.json KEENETIC_XRAY_CS_TEST_UNIT=$SVC KEENETIC_XRAY_CS_TEST_TELEGRAM=$TELEGRAM \
+    "$TESTS" -test.run '^TestMove_InstalledServer$' -test.v || fail "they are not restored"
 running 0.0.1
 
 step "setup leaves a key alone that it did not write"

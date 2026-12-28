@@ -97,7 +97,8 @@ On the server side `NotifyEvent` then **rate-limits a flapping router**:
 `flapThreshold` (4) `failover` events inside `flapWindowDur` (15 min) →
 one `⚠️ primary флапает: N переключений за 15 мин` notice, then both
 failover *and* recovery lines are held for `flapMuteDur` (30 min). Only
-`daemon_start` clears the mute early -- a `recovered` event does not,
+`daemon_start` clears the mute early, unless the program itself keeps being
+started (muted in the same way) -- a `recovered` event does not,
 because recover-then-fail-again is the exact pattern being muted (the
 earlier design cleared on every recovery, so a fast self-healing flap
 never tripped the threshold). `status` also carries a
@@ -273,7 +274,7 @@ Most card buttons (`📊 Статус`, `🩺 Doctor`, `⬆️ primary`, `⬇️
 `🔄 Обновить подписку`, `♻️ Рестарт демона`) enqueue the matching command,
 edit the message to `⏳ команда в очереди…`, then a goroutine waits up to
 `ResultTimeout` (default 20s) and edits it again with the result (or a
-"not answered" note). `📦 Установка агента` re-shows the `agent configure`
+"not answered" note; see "Answers that come late" below). `📦 Установка агента` re-shows the `agent configure`
 line; `🔁 Обновить агент` (`upd:` -> confirm -> `self_update`, re-runs
 `install.sh` on the router) and `🗑 Удалить роутер` ask for confirmation
 first. For all routers at once see "Updating the agents after the server"
@@ -547,9 +548,38 @@ would keep hitting the port it was last pointed at. That step is best-effort: re
 change's own success, not as an overall failure, since the port change
 itself already took effect either way.
 
-A text command enqueues and then blocks up to `ResultTimeout` for the
+A text command enqueues and then waits up to `ResultTimeout` for the
 router to answer before replying (an online router, default poll interval
-5s, feels synchronous); the menu path never blocks the update loop.
+5s, feels synchronous). Neither path blocks the update loop: the messages of
+one chat are handled in order, but on a goroutine of their own (`inTurn`).
+
+### Answers that come late (`telegram_wait.go`)
+
+Every handler carries in its context what it is for (`origin`: the chat, and for a
+button the message and which tap on it). All commands go through `enqueue` and
+`await`, which rely on it:
+
+- **A screen is never replaced by an answer to an earlier tap**: `editMessageText`
+  drops an edit if the message has been tapped again since. Jobs that own their
+  message (the domain scan, the update of all routers) opt out with `stay`.
+- **What came of a change is always told.** If the operator has left the screen, or
+  the router needs longer than the screen waits (up to 24 h), the answer is sent as
+  a message of its own (`📬 …`).
+- **A question is not left waiting** (`views`, the actions that change nothing): it
+  is not queued for a router that is offline, and taken back when nobody waits for
+  the answer any more.
+
+### Notices (`telegram_notice.go`)
+
+What the bot says unasked -- events, offline and online, new versions, the question
+after an update of the server -- goes through one ordered queue in memory. It is
+retried for up to 12 h while Telegram cannot be reached or asks for a pause, and says
+how old it is if that took more than a minute; a chat that refuses for good (it has
+blocked the bot) is skipped. Whoever has something to announce, often a router's
+`/agent/event` request, does not wait for it.
+
+With a domain, `certWatch` warns in the chat when the certificate has less than 21
+days left: `autocert` renews from 30 days on and is silent about failures.
 
 ## Configuring a router's agent
 

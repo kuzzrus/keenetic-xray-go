@@ -40,14 +40,14 @@ func (b *TelegramBot) openRoutesScreen(ctx context.Context, cb tgCallbackQuery, 
 		return
 	}
 	chatID, msgID := cb.Message.Chat.ID, cb.Message.MessageID
-	cmdID, err := b.Store.Enqueue(id, ActionRoutesNames, nil)
+	cmdID, err := b.enqueue(id, ActionRoutesNames, nil)
 	if err != nil {
-		b.editCB(ctx, cb, "не поставлено в очередь: "+err.Error(), routesBackKB(id))
+		b.editCB(ctx, cb, notQueued(err), routesBackKB(id))
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "📍 Маршруты "+id+"\n\n⏳ загружаю списки…", routesBackKB(id))
 	b.inBackground(chatID, func() {
-		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
+		res, ok := b.await(ctx, cmdID, b.resultTimeout())
 		if !ok {
 			b.editMessageText(ctx, chatID, msgID, "📍 Маршруты "+id+"\n\n⌛ роутер не ответил", routesBackKB(id))
 			return
@@ -198,7 +198,7 @@ func (b *TelegramBot) handleRouteCallback(ctx context.Context, cb tgCallbackQuer
 		iface, known := routeIfaceTokens[parts[2]]
 		it, ok := b.routeMenuItemByStr(cb, parts[0], parts[1])
 		if !known || !ok {
-			b.editCB(ctx, cb, "плохая кнопка", routesBackKB(parts[0]))
+			b.editCB(ctx, cb, "список устарел — открой 📍 Маршруты заново", routesBackKB(parts[0]))
 			return true
 		}
 		b.enqueueRouteAction(ctx, cb, parts[0], ActionRoutesSetIface, []string{it.name, iface})
@@ -300,30 +300,30 @@ func parseRouteRef(data, prefix string) (id string, idx int, ok bool) {
 // Маршруты list so the change (and any others) shows fresh.
 func (b *TelegramBot) enqueueRouteAction(ctx context.Context, cb tgCallbackQuery, id, action string, args []string) {
 	chatID, msgID := cb.Message.Chat.ID, cb.Message.MessageID
-	cmdID, err := b.Store.Enqueue(id, action, args)
+	cmdID, err := b.enqueue(id, action, args)
 	if err != nil {
-		b.editCB(ctx, cb, "не поставлено в очередь: "+err.Error(), routesBackKB(id))
+		b.editCB(ctx, cb, notQueued(err), routesBackKB(id))
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "📍 Маршруты "+id+"\n\n⏳ …", routesBackKB(id))
 	b.inBackground(chatID, func() {
-		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
+		res, ok := b.await(ctx, cmdID, b.resultTimeout())
 		head := "✅ готово"
 		switch {
 		case !ok:
-			head = "⌛ роутер не ответил"
+			head = cmdID.unanswered()
 		case res.Err != "":
 			head = "⚠️ " + res.Err
 		case strings.TrimSpace(res.Output) != "":
 			head = strings.TrimSpace(res.Output)
 		}
 		// Refresh the list snapshot.
-		nCmd, e := b.Store.Enqueue(id, ActionRoutesNames, nil)
+		nCmd, e := b.enqueue(id, ActionRoutesNames, nil)
 		if e != nil {
 			b.editMessageText(ctx, chatID, msgID, "📍 Маршруты "+id+"\n\n"+head, routesBackKB(id))
 			return
 		}
-		nr, nok := b.Store.AwaitResult(ctx, id, nCmd, b.resultTimeout())
+		nr, nok := b.await(ctx, nCmd, b.resultTimeout())
 		if !nok || nr.Err != "" {
 			b.editMessageText(ctx, chatID, msgID, "📍 Маршруты "+id+"\n\n"+head, routesBackKB(id))
 			return
@@ -342,14 +342,14 @@ func (b *TelegramBot) enqueueRouteAction(ctx context.Context, cb tgCallbackQuery
 // screen entirely.
 func (b *TelegramBot) enqueueRoutesStatus(ctx context.Context, cb tgCallbackQuery, id string) {
 	chatID, msgID := cb.Message.Chat.ID, cb.Message.MessageID
-	cmdID, err := b.Store.Enqueue(id, ActionRoutesShow, nil)
+	cmdID, err := b.enqueue(id, ActionRoutesShow, nil)
 	if err != nil {
-		b.editCB(ctx, cb, "не поставлено в очередь: "+err.Error(), routesBackKB(id))
+		b.editCB(ctx, cb, notQueued(err), routesBackKB(id))
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "📍 Маршруты "+id+"\n\n⏳ …", routesBackKB(id))
 	b.inBackground(chatID, func() {
-		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
+		res, ok := b.await(ctx, cmdID, b.resultTimeout())
 		var body string
 		switch {
 		case !ok:
@@ -369,14 +369,14 @@ func (b *TelegramBot) enqueueRoutesStatus(ctx context.Context, cb tgCallbackQuer
 // the router card.
 func (b *TelegramBot) enqueueRoutesManual(ctx context.Context, cb tgCallbackQuery, id string) {
 	chatID, msgID := cb.Message.Chat.ID, cb.Message.MessageID
-	cmdID, err := b.Store.Enqueue(id, ActionRoutesManual, nil)
+	cmdID, err := b.enqueue(id, ActionRoutesManual, nil)
 	if err != nil {
-		b.editCB(ctx, cb, "не поставлено в очередь: "+err.Error(), routesBackKB(id))
+		b.editCB(ctx, cb, notQueued(err), routesBackKB(id))
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "📍 Маршруты "+id+"\n\n⏳ …", routesBackKB(id))
 	b.inBackground(chatID, func() {
-		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
+		res, ok := b.await(ctx, cmdID, b.resultTimeout())
 		var body string
 		switch {
 		case !ok:
@@ -419,9 +419,9 @@ func (b *TelegramBot) wizardRouteIface(ctx context.Context, chatID int64, st *wi
 		b.sendMessage(ctx, chatID, "нужно имя вида Proxy0 / Wireguard4. Ещё раз или /cancel") // stays armed
 		return
 	}
-	b.wizardClear(chatID)
+	b.wizardClear(chatID, st)
 	out, answered, errText := b.enqueueAndWait(ctx, st.routerID, ActionRoutesSetIface, []string{st.listName, iface})
-	b.sendMessage(ctx, chatID, b.stepResult(st.routerID, answered, errText, "✅ "+strings.TrimSpace(out)))
+	b.sendMessage(ctx, chatID, b.stepResult(answered, errText, "✅ "+strings.TrimSpace(out)))
 }
 
 func plural(n int, one, few, many string) string {

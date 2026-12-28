@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/updatecheck"
 )
@@ -71,7 +73,10 @@ type TelegramBot struct {
 	wizardMu   sync.Mutex
 	wizards    map[int64]*wizState // per-chat multi-step dialog state (e.g. /add_router)
 
-	screens screenSeq // which tap each message is on, so a late answer cannot redraw a screen the operator has left
+	notices notices
+	laneMu  sync.Mutex
+	lanes   map[int64][]tgMessage // per chat: messages that wait for the one before, see inTurn
+	screens screenSeq             // which tap each message is on, so a late answer cannot redraw a screen the operator has left
 
 	routeMenuMu sync.Mutex
 	routeMenus  map[int64]routeMenu // per-chat 📍 Маршруты state: the list snapshot the buttons index into
@@ -108,6 +113,7 @@ type pendingMsg struct {
 	chatID int64
 	msgID  int
 	at     time.Time
+	tap    uint64 // which one the message was on: see screenSeq
 }
 
 // routeMenu is what the bot last showed on the 📍 Маршруты screen for one
@@ -197,7 +203,7 @@ func (b *TelegramBot) Run(ctx context.Context) error {
 	b.routeMenus = make(map[int64]routeMenu)
 	b.presetMenus = make(map[int64]presetMenu)
 	if err := b.setMyCommands(ctx); err != nil && ctx.Err() == nil {
-		b.logger().Printf("telegram: setMyCommands: %s", b.scrubToken(err))
+		b.logger().Printf("telegram: %s", b.scrubToken(err))
 	}
 
 	var offset int64
@@ -239,8 +245,9 @@ func (b *TelegramBot) handleUpdate(ctx context.Context, u tgUpdate) {
 		}
 		b.handleCallback(ctx, *u.CallbackQuery)
 	case u.Message != nil:
-		defer b.survive(u.Message.Chat.ID)
-		b.handleMessage(ctx, *u.Message)
+		if b.AllowedChats[u.Message.Chat.ID] { // do not reveal to others that this bot exists
+			b.inTurn(ctx, *u.Message)
+		}
 	}
 }
 
@@ -290,56 +297,48 @@ func (b *TelegramBot) initClient() {
 }
 
 // notify DMs every allowed chat one line about routerID, prefixed with
-// the router's name. Best-effort: each send is logged on failure (inside
-// sendMessage) but never retried. Safe to call from a server request
-// goroutine -- initClient is sync.Once-guarded.
+// the router's name.
 func (b *TelegramBot) notify(routerID, body string) {
-	b.initClient()
-	label := routerID
-	if name := b.Store.NameFor(routerID); name != "" {
-		label = name + " (" + routerID + ")"
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	for chatID := range b.AllowedChats {
-		b.sendMessage(ctx, chatID, "🔔 "+label+"\n"+body)
-	}
+	b.NotifyServer("🔔 " + b.routerLabel(routerID) + "\n" + body)
 }
 
 // NotifyServer DMs every allowed chat with body, unprefixed -- for
 // announcements about the control-server itself (e.g. a completed
-// self-update) rather than about any one router. Best-effort, same as
-// notify.
+// self-update) rather than about any one router.
 func (b *TelegramBot) NotifyServer(body string) {
-	b.initClient()
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	for chatID := range b.AllowedChats {
-		b.sendMessage(ctx, chatID, body)
-	}
+	b.announce(body, inlineKeyboard{}, b.everyChat()...)
 }
 
 // NotifyEvent DMs every allowed chat about an unsolicited router event
 // (a failover switch, the daemon starting). Called from the control
 // server's /agent/event handler. Once a router is judged to be flapping,
 // both failover and recovery notifications are held for flapMuteDur so
-// the chat isn't buried; "daemon_start" always gets through and clears
-// the mute.
+// the chat isn't buried; "daemon_start" clears that mute, unless the program
+// itself is being started over and over, which is muted likewise.
 func (b *TelegramBot) NotifyEvent(routerID string, ev Event) {
 	switch ev.Kind {
 	case "daemon_start":
-		b.clearFlap(routerID)
 		if b.fleetUpdating(routerID) {
+			b.clearFlap(routerID)
 			return // one of these per router would push the table out of sight
 		}
-		b.notify(routerID, ev.Text)
+		drop, notice := b.flapCheck(routerID+" daemon_start", "⚠️ программа на роутере запускается снова и снова: %d раз за %s. "+
+			"Если это не ты её перезапускаешь, посмотри 🩺 Doctor и лог. Уведомления о запусках приглушены на %s.")
+		switch {
+		case drop:
+		case notice != "":
+			b.notify(routerID, notice)
+		default:
+			b.clearFlap(routerID)
+			b.notify(routerID, ev.Text)
+		}
 	case "recovered":
 		if b.flapMuted(routerID) {
 			return // still in a flap storm -- the operator's been told
 		}
 		b.notify(routerID, ev.Text)
 	case "failover":
-		drop, notice := b.flapCheck(routerID)
+		drop, notice := b.flapCheck(routerID, "⚠️ primary флапает: %d переключений за %s. Уведомления о failover приглушены на %s.")
 		switch {
 		case drop:
 			return
@@ -382,7 +381,7 @@ func (b *TelegramBot) rememberSelfUpdateMsg(routerID string, chatID int64, msgID
 	if b.selfUpdateMsgs == nil {
 		b.selfUpdateMsgs = map[string]pendingMsg{}
 	}
-	b.selfUpdateMsgs[routerID] = pendingMsg{chatID: chatID, msgID: msgID, at: time.Now()}
+	b.selfUpdateMsgs[routerID] = pendingMsg{chatID: chatID, msgID: msgID, at: time.Now(), tap: b.screens.current(chatID, msgID)}
 }
 
 // notifySelfUpdate edits routerID's remembered self-update message with
@@ -390,7 +389,8 @@ func (b *TelegramBot) rememberSelfUpdateMsg(routerID string, chatID int64, msgID
 // plausibly be the update this event reports on, falling back to an
 // ordinary broadcast otherwise (no click on record at all -- triggered
 // over SSH/CLI instead -- a stale entry, or the edit itself failing,
-// e.g. because Telegram will no longer touch a message old enough). An
+// e.g. because Telegram will no longer touch a message old enough, or the
+// operator having taken the message to another screen). An
 // update of all routers at once has a message of its own to put it in.
 func (b *TelegramBot) notifySelfUpdate(routerID, text string) {
 	inTable := b.fleetReport(routerID, text)
@@ -401,17 +401,21 @@ func (b *TelegramBot) notifySelfUpdate(routerID, text string) {
 	}
 	b.selfUpdateMu.Unlock()
 
-	if ok && time.Since(m.at) <= selfUpdateMsgMaxAge {
-		b.initClient()
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if b.editMessageText(ctx, m.chatID, m.msgID, b.routerCardText(routerID)+"\n\n"+text, routerCardKB(routerID)) {
-			return
+	tell := func() {
+		if !inTable {
+			b.notify(routerID, text)
 		}
 	}
-	if !inTable {
-		b.notify(routerID, text)
+	if !ok || time.Since(m.at) > selfUpdateMsgMaxAge || b.screens.current(m.chatID, m.msgID) != m.tap {
+		tell()
+		return
 	}
+	b.initClient()
+	b.inBackground(m.chatID, func() { // the router waits for its event to be taken
+		if !b.editMessageText(context.Background(), m.chatID, m.msgID, b.routerCardText(routerID)+"\n\n"+text, routerCardKB(routerID)) {
+			tell()
+		}
+	})
 }
 
 // flapMuted reports whether routerID's failover notifications are
@@ -423,20 +427,21 @@ func (b *TelegramBot) flapMuted(routerID string) bool {
 	return w != nil && time.Now().Before(w.mutedUntil)
 }
 
-// flapCheck records a failover event for routerID and decides what to do
+// flapCheck records an event under key, a router's failovers under its ID, and decides what to do
 // with it: drop it (already muted), replace it with a one-time mute
-// notice (threshold just crossed), or let it through (notice == "").
-func (b *TelegramBot) flapCheck(routerID string) (drop bool, notice string) {
+// notice (threshold just crossed: format, for the number, the time and how long
+// it is muted), or let it through (notice == "").
+func (b *TelegramBot) flapCheck(key, format string) (drop bool, notice string) {
 	now := time.Now()
 	b.flapMu.Lock()
 	defer b.flapMu.Unlock()
 	if b.flap == nil {
 		b.flap = map[string]*flapWindow{}
 	}
-	w := b.flap[routerID]
+	w := b.flap[key]
 	if w == nil {
 		w = &flapWindow{}
-		b.flap[routerID] = w
+		b.flap[key] = w
 	}
 	if now.Before(w.mutedUntil) {
 		return true, ""
@@ -455,9 +460,7 @@ func (b *TelegramBot) flapCheck(routerID string) (drop bool, notice string) {
 		n := len(w.events)
 		w.mutedUntil = now.Add(flapMuteDur)
 		w.events = nil
-		return false, fmt.Sprintf(
-			"⚠️ primary флапает: %d переключений за %s. Уведомления о failover приглушены на %s.",
-			n, shortDur(flapWindowDur), shortDur(flapMuteDur))
+		return false, fmt.Sprintf(format, n, shortDur(flapWindowDur), shortDur(flapMuteDur))
 	}
 	return false, ""
 }
@@ -533,7 +536,8 @@ func (b *TelegramBot) getUpdates(ctx context.Context, offset int64) ([]tgUpdate,
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("getUpdates: unexpected status %s", resp.Status)
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		return nil, newAPIError("getUpdates", resp, data)
 	}
 	var out tgGetUpdatesResponse
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
@@ -545,14 +549,59 @@ func (b *TelegramBot) getUpdates(ctx context.Context, offset int64) ([]tgUpdate,
 	return out.Result, nil
 }
 
+// apiTimeout is how long one Bot API call may take: the update loop makes some.
+const apiTimeout = 15 * time.Second
+
+// apiError is an answer of the Bot API that is not a success.
+type apiError struct {
+	method, status string
+	code           int
+	description    string        // Telegram's own words, if it gave any
+	retryAfter     time.Duration // the pause it asks for with a 429
+}
+
+func (e *apiError) Error() string {
+	return strings.TrimSuffix(fmt.Sprintf("%s: %s: %s", e.method, e.status, e.description), ": ")
+}
+
+func newAPIError(method string, resp *http.Response, body []byte) *apiError {
+	var answer struct {
+		Description string `json:"description"`
+		Parameters  struct {
+			RetryAfter int `json:"retry_after"`
+		} `json:"parameters"`
+	}
+	_ = json.Unmarshal(body, &answer)
+	return &apiError{method: method, status: resp.Status, code: resp.StatusCode, description: answer.Description,
+		retryAfter: time.Duration(answer.Parameters.RetryAfter) * time.Second}
+}
+
 // apiPost calls one Bot API method with a JSON payload and returns the
-// raw response body. A non-2xx status is an error; the caller decides
-// whether that is worth logging.
+// raw response body. A non-2xx status is an error (*apiError); the caller
+// decides whether that is worth logging. A short pause that Telegram asks for
+// is kept, and the call repeated.
 func (b *TelegramBot) apiPost(ctx context.Context, method string, payload any) ([]byte, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
+	for try := 1; ; try++ {
+		data, err := b.apiPostOnce(ctx, method, body)
+		var answer *apiError
+		if !errors.As(err, &answer) || try == 3 || answer.retryAfter <= 0 || answer.retryAfter > 5*time.Second {
+			return data, err
+		}
+		select {
+		case <-ctx.Done():
+			return data, err
+		case <-time.After(answer.retryAfter):
+		}
+	}
+}
+
+func (b *TelegramBot) apiPostOnce(ctx context.Context, method string, body []byte) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, apiTimeout)
+	defer cancel()
 	url := fmt.Sprintf("%s/bot%s/%s", b.apiBase(), b.Token, method)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
@@ -566,7 +615,7 @@ func (b *TelegramBot) apiPost(ctx context.Context, method string, payload any) (
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return data, fmt.Errorf("%s: unexpected status %s", method, resp.Status)
+		return data, newAPIError(method, resp, data)
 	}
 	return data, nil
 }
@@ -620,7 +669,7 @@ func (b *TelegramBot) deleteMessage(ctx context.Context, chatID int64, messageID
 		return false
 	}
 	if _, err := b.apiPost(ctx, "deleteMessage", map[string]any{"chat_id": chatID, "message_id": messageID}); err != nil {
-		b.logger().Printf("telegram: deleteMessage: %s", b.scrubToken(err))
+		b.logger().Printf("telegram: %s", b.scrubToken(err))
 		return false
 	}
 	return true
@@ -683,16 +732,11 @@ func (b *TelegramBot) sendMessageHTML(ctx context.Context, chatID int64, text st
 	return b.send(ctx, chatID, text, kb, "HTML")
 }
 
-// telegramTextLimit is Telegram's real per-message text limit (4096
-// UTF-16 code units per the Bot API docs). This project's text is
-// overwhelmingly BMP characters (Cyrillic/Latin/digits/most emoji),
-// where one rune is one UTF-16 unit, so a rune count is a close, safe
-// proxy without pulling in UTF-16-aware length math. Capped well under
-// the real 4096 to leave margin for the rare surrogate-pair emoji and
-// truncateForTelegram's own marker.
+// telegramTextLimit is Telegram's per-message text limit (4096 UTF-16 code
+// units per the Bot API docs; an emoji is mostly two), less a margin.
 const telegramTextLimit = 4000
 
-// truncateForTelegram cuts text down to telegramTextLimit runes if it's
+// truncateForTelegram cuts text down to telegramTextLimit if it's
 // over, appending a marker so the operator knows content was cut rather
 // than silently losing the tail (BOT-05: send/editMessageText used to
 // post text at whatever length a caller handed them -- Telegram rejects
@@ -701,19 +745,31 @@ const telegramTextLimit = 4000
 // return up to 500 log lines with no byte/char bound at all, easily
 // exceeding this).
 func truncateForTelegram(text string) string {
-	r := []rune(text)
-	if len(r) <= telegramTextLimit {
+	const marker = "\n… (обрезано, сообщение слишком длинное)"
+	limit := telegramTextLimit - utf8.RuneCountInString(marker)
+	units, cut := 0, 0
+	for i, r := range text {
+		if units <= limit {
+			cut = i
+		}
+		units += max(1, utf16.RuneLen(r))
+	}
+	if units <= telegramTextLimit {
 		return text
 	}
-	const marker = "\n… (обрезано, сообщение слишком длинное)"
-	limit := telegramTextLimit - len([]rune(marker))
-	if limit < 0 {
-		limit = 0
-	}
-	return string(r[:limit]) + marker
+	return text[:cut] + marker
 }
 
-func (b *TelegramBot) send(ctx context.Context, chatID int64, text string, kb inlineKeyboard, parseMode string) int {
+func (b *TelegramBot) send(
+	ctx context.Context, chatID int64, text string, kb inlineKeyboard, parseMode string) int {
+	id, err := b.trySend(ctx, chatID, text, kb, parseMode)
+	if err != nil {
+		b.logger().Printf("telegram: %s", b.scrubToken(err))
+	}
+	return id
+}
+
+func (b *TelegramBot) trySend(ctx context.Context, chatID int64, text string, kb inlineKeyboard, parseMode string) (int, error) {
 	text = truncateForTelegram(text)
 	payload := map[string]any{"chat_id": chatID, "text": text}
 	if len(kb.InlineKeyboard) > 0 {
@@ -724,8 +780,7 @@ func (b *TelegramBot) send(ctx context.Context, chatID int64, text string, kb in
 	}
 	data, err := b.apiPost(ctx, "sendMessage", payload)
 	if err != nil {
-		b.logger().Printf("telegram: sendMessage: %s", b.scrubToken(err))
-		return 0
+		return 0, err
 	}
 	var out struct {
 		Result struct {
@@ -733,7 +788,7 @@ func (b *TelegramBot) send(ctx context.Context, chatID int64, text string, kb in
 		} `json:"result"`
 	}
 	_ = json.Unmarshal(data, &out)
-	return out.Result.MessageID
+	return out.Result.MessageID, nil
 }
 
 // htmlPre wraps s in a Telegram <pre> block (monospace, own copy button),
@@ -745,8 +800,12 @@ func htmlPre(s string) string {
 
 // editMessageText replaces an existing message's text and keyboard in
 // place. Returns false if the edit failed (e.g. the message is too old);
-// "message is not modified" counts as success.
+// "message is not modified" counts as success, and so does an edit that would
+// replace a screen the operator has gone to since: see left.
 func (b *TelegramBot) editMessageText(ctx context.Context, chatID int64, messageID int, text string, kb inlineKeyboard) bool {
+	if b.left(ctx, chatID, messageID) {
+		return true
+	}
 	ok, _ := b.tryEditMessageText(ctx, chatID, messageID, text, kb)
 	return ok
 }
@@ -763,19 +822,16 @@ func (b *TelegramBot) tryEditMessageText(ctx context.Context, chatID int64, mess
 	if len(kb.InlineKeyboard) > 0 {
 		payload["reply_markup"] = kb
 	}
-	data, err := b.apiPost(ctx, "editMessageText", payload)
-	if err != nil {
-		if bytes.Contains(data, []byte("message is not modified")) {
-			return true, false
-		}
-		b.logger().Printf("telegram: editMessageText: %s", b.scrubToken(err))
-		var answer struct {
-			Code int `json:"error_code"`
-		}
-		_ = json.Unmarshal(data, &answer)
-		return false, answer.Code == http.StatusBadRequest
+	_, err := b.apiPost(ctx, "editMessageText", payload)
+	if err == nil {
+		return true, false
 	}
-	return true, false
+	var answer *apiError
+	if errors.As(err, &answer) && strings.Contains(answer.description, "message is not modified") {
+		return true, false
+	}
+	b.logger().Printf("telegram: %s", b.scrubToken(err))
+	return false, answer != nil && answer.code == http.StatusBadRequest
 }
 
 // answerCallback acknowledges a callback query so Telegram stops showing
@@ -789,7 +845,7 @@ func (b *TelegramBot) answerCallback(ctx context.Context, callbackID, text strin
 		payload["text"] = text
 	}
 	if _, err := b.apiPost(ctx, "answerCallbackQuery", payload); err != nil {
-		b.logger().Printf("telegram: answerCallbackQuery: %s", b.scrubToken(err))
+		b.logger().Printf("telegram: %s", b.scrubToken(err))
 	}
 }
 
@@ -816,7 +872,7 @@ func (b *TelegramBot) handleMessage(ctx context.Context, msg tgMessage) {
 		return
 	}
 	text := strings.TrimSpace(msg.Text)
-	if !strings.HasPrefix(text, "/") && b.wizardStepIs(msg.Chat.ID, wizRCIToken) {
+	if b.wizardStepIs(msg.Chat.ID, wizRCIToken) && !isCommandLine(text) {
 		// A router admin token: out of the chat history before anything
 		// else happens to it.
 		b.markSecretDeleted(msg.Chat.ID, b.deleteMessage(ctx, msg.Chat.ID, msg.MessageID))
@@ -1192,17 +1248,7 @@ func (b *TelegramBot) listRouters() string {
 		if r.Name != "" {
 			line += " (" + r.Name + ")"
 		}
-		switch {
-		case r.LastPollAt.IsZero():
-			line += " — ещё не подключался"
-		case routerOnline(r.LastPollAt):
-			line += " — на связи, poll " + shortDur(time.Since(r.LastPollAt)) + " назад"
-		default:
-			line += " — молчит с " + r.LastPollAt.Format("2006-01-02 15:04")
-		}
-		if r.Pending > 0 {
-			line += fmt.Sprintf(", в очереди: %d", r.Pending)
-		}
+		line += " — " + heardText(r)
 		sb.WriteString(line)
 		sb.WriteByte('\n')
 	}
@@ -1220,7 +1266,7 @@ func (b *TelegramBot) cmdAddRouter(ctx context.Context, chatID int64, args []str
 	}
 	id := args[0]
 	if !ValidRouterID(id) {
-		b.sendMessage(ctx, chatID, "id роутера: латиница, цифры, _ или -, до 64 символов")
+		b.sendMessage(ctx, chatID, "id роутера: латиница, цифры, _ или -, до 32 символов")
 		return
 	}
 	token, err := b.Store.AddRouter(id, strings.Join(args[1:], " "))
@@ -1397,43 +1443,11 @@ func (b *TelegramBot) runRouterCommand(ctx context.Context, args []string, actio
 
 	out, answered, errText := b.enqueueAndWait(ctx, routerID, action, cmdArgs)
 	switch {
-	case errText != "" && !answered:
-		return fmt.Sprintf("%s: %s", routerID, errText)
 	case !answered:
-		return fmt.Sprintf("%s: %s", routerID, queuedNote(b.Store.LastPollAt(routerID)))
+		return fmt.Sprintf("%s: %s", routerID, errText)
 	case errText != "":
 		return fmt.Sprintf("%s: ошибка: %s", routerID, errText)
 	default:
 		return fmt.Sprintf("%s: %s", routerID, out)
 	}
-}
-
-// queuedNote phrases a "command queued, no answer yet" outcome by whether
-// the router looks online.
-func queuedNote(lastPoll time.Time) string {
-	if !routerOnline(lastPoll) {
-		return "🔴 роутер офлайн — команда в очереди, выполнится, когда он снова выйдет на связь"
-	}
-	return "команда в очереди, ещё не ответил — выполнится при следующем poll"
-}
-
-// enqueueAndWait queues one command and blocks up to resultTimeout for
-// the router to answer. answered is false on a queue error (errText set)
-// or a timeout (errText empty); on an answered command errText carries
-// Result.Err. If the router is plainly offline it skips the wait
-// entirely -- the command stays queued for when it reconnects. The
-// wizard uses this to chain steps.
-func (b *TelegramBot) enqueueAndWait(ctx context.Context, routerID, action string, args []string) (out string, answered bool, errText string) {
-	id, err := b.Store.Enqueue(routerID, action, args)
-	if err != nil {
-		return "", false, "не удалось поставить команду в очередь: " + err.Error()
-	}
-	if !routerOnline(b.Store.LastPollAt(routerID)) {
-		return "", false, "" // offline -- don't burn ResultTimeout waiting; command is queued
-	}
-	result, ok := b.Store.AwaitResult(ctx, routerID, id, b.resultTimeout())
-	if !ok {
-		return "", false, ""
-	}
-	return result.Output, true, result.Err
 }

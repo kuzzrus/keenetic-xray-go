@@ -383,6 +383,7 @@ func TestTelegramBot_NotifyEvent_MuteHoldsThroughRecovery(t *testing.T) {
 		b.NotifyEvent("r1", Event{Kind: "recovered", Text: "✅ primary восстановился"})
 	}
 
+	settle(t, b)
 	texts := fake.sentTexts()
 	rawFlaps, recoveries := 0, 0
 	for _, tx := range texts {
@@ -403,12 +404,14 @@ func TestTelegramBot_NotifyEvent_MuteHoldsThroughRecovery(t *testing.T) {
 		t.Errorf("expected a mute notice, got %v", texts)
 	}
 
-	// daemon_start clears the mute and is always delivered.
+	// daemon_start clears the mute.
 	b.NotifyEvent("r1", Event{Kind: "daemon_start", Text: "▶️ демон запущен"})
+	settle(t, b)
 	if !anyContains(fake.sentTexts(), "демон запущен") {
 		t.Error("daemon_start must be delivered and clear the mute")
 	}
 	b.NotifyEvent("r1", Event{Kind: "failover", Text: "⚡ post-restart flap"})
+	settle(t, b)
 	if !anyContains(fake.sentTexts(), "post-restart flap") {
 		t.Error("after daemon_start cleared the mute, a fresh failover should get through")
 	}
@@ -427,25 +430,25 @@ func TestTelegramBot_FlapCheck(t *testing.T) {
 	b := &TelegramBot{}
 
 	for i := 0; i < flapThreshold-1; i++ {
-		if drop, notice := b.flapCheck("r1"); drop || notice != "" {
+		if drop, notice := b.flapCheck("r1", "%d %s %s"); drop || notice != "" {
 			t.Fatalf("event %d passed through wrong: drop=%v notice=%q", i, drop, notice)
 		}
 	}
-	drop, notice := b.flapCheck("r1")
+	drop, notice := b.flapCheck("r1", "%d %s %s")
 	if drop || notice == "" {
 		t.Fatalf("threshold event: want a mute notice, got drop=%v notice=%q", drop, notice)
 	}
-	if drop, _ := b.flapCheck("r1"); !drop {
+	if drop, _ := b.flapCheck("r1", "%d %s %s"); !drop {
 		t.Fatal("event after the mute should be dropped")
 	}
 
 	b.clearFlap("r1")
-	if drop, notice := b.flapCheck("r1"); drop || notice != "" {
+	if drop, notice := b.flapCheck("r1", "%d %s %s"); drop || notice != "" {
 		t.Fatalf("after clearFlap: drop=%v notice=%q", drop, notice)
 	}
 
 	// A different router is tracked independently.
-	if drop, notice := b.flapCheck("r2"); drop || notice != "" {
+	if drop, notice := b.flapCheck("r2", "%d %s %s"); drop || notice != "" {
 		t.Fatalf("r2 first event: drop=%v notice=%q", drop, notice)
 	}
 }
@@ -470,6 +473,7 @@ func TestTelegramBot_NotifyEvent_SelfUpdate_EditsRememberedMessage(t *testing.T)
 	b.rememberSelfUpdateMsg("r1", 1, 42)
 	b.NotifyEvent("r1", Event{Kind: "self_update", Text: "✅ обновление 0.32.16 → 0.32.17: демон в эфире"})
 
+	fake.waitForEditContaining(t, 5*time.Second, "демон в эфире")
 	edit := fake.lastEdit(t)
 	if edit.ChatID != 1 || edit.MessageID != 42 {
 		t.Errorf("edit = %+v, want chat 1 / message 42", edit)
@@ -491,6 +495,7 @@ func TestTelegramBot_NotifyEvent_SelfUpdate_NoClickOnRecordFallsBackToBroadcast(
 	// No rememberSelfUpdateMsg call -- e.g. the update was triggered over
 	// SSH/CLI, not the bot button.
 	b.NotifyEvent("r1", Event{Kind: "self_update", Text: "✅ обновление ..."})
+	settle(t, b)
 
 	if len(fake.edits) != 0 {
 		t.Errorf("edited %d message(s), want none -- nothing was on record to edit", len(fake.edits))
@@ -514,6 +519,7 @@ func TestTelegramBot_NotifyEvent_SelfUpdate_StaleClickFallsBackToBroadcast(t *te
 	b.selfUpdateMu.Unlock()
 
 	b.NotifyEvent("r1", Event{Kind: "self_update", Text: "✅ обновление ..."})
+	settle(t, b)
 
 	if len(fake.edits) != 0 {
 		t.Errorf("edited %d message(s), want none -- the remembered click is older than selfUpdateMsgMaxAge", len(fake.edits))
@@ -532,6 +538,8 @@ func TestTelegramBot_NotifyEvent_SelfUpdate_ConsumesTheEntry(t *testing.T) {
 	b.rememberSelfUpdateMsg("r1", 1, 42)
 	b.NotifyEvent("r1", Event{Kind: "self_update", Text: "✅ первое"})
 	b.NotifyEvent("r1", Event{Kind: "self_update", Text: "✅ второе"})
+	settle(t, b)
+	fake.waitForEditContaining(t, 5*time.Second, "первое")
 
 	if len(fake.edits) != 1 {
 		t.Fatalf("edited %d message(s), want exactly 1 -- the entry is consumed after the first event", len(fake.edits))

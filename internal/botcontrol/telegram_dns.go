@@ -44,15 +44,15 @@ func (b *TelegramBot) openDNSScreen(ctx context.Context, cb tgCallbackQuery, id 
 		return
 	}
 	chatID, msgID := cb.Message.Chat.ID, cb.Message.MessageID
-	cmdID, err := b.Store.Enqueue(id, ActionDNSShow, nil)
+	cmdID, err := b.enqueue(id, ActionDNSShow, nil)
 	if err != nil {
-		b.editCB(ctx, cb, "не поставлено в очередь: "+err.Error(), dnsScreenKB(id))
+		b.editCB(ctx, cb, notQueued(err), dnsScreenKB(id))
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, fmt.Sprintf(dnsScreenBlurb, id, "⏳ читаю состояние…"), dnsScreenKB(id))
 	b.inBackground(chatID, func() {
 		state := "—"
-		if res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout()); ok {
+		if res, ok := b.await(ctx, cmdID, b.resultTimeout()); ok {
 			if res.Err != "" {
 				state = "⚠️ " + res.Err
 			} else if s := strings.TrimSpace(res.Output); s != "" {
@@ -72,14 +72,14 @@ func (b *TelegramBot) openDNSScreen(ctx context.Context, cb tgCallbackQuery, id 
 // its name back to a button by hand.
 func (b *TelegramBot) openDNSTestTopScreen(ctx context.Context, cb tgCallbackQuery, id string) {
 	chatID, msgID := cb.Message.Chat.ID, cb.Message.MessageID
-	cmdID, err := b.Store.Enqueue(id, ActionDNSTestTop, nil)
+	cmdID, err := b.enqueue(id, ActionDNSTestTop, nil)
 	if err != nil {
-		b.editCB(ctx, cb, "не поставлено в очередь: "+err.Error(), dnsScreenKB(id))
+		b.editCB(ctx, cb, notQueued(err), dnsScreenKB(id))
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "🧭 DNS "+id+"\n\n⏳ замеряю задержку…", dnsScreenKB(id))
 	b.inBackground(chatID, func() {
-		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
+		res, ok := b.await(ctx, cmdID, b.resultTimeout())
 		if !ok {
 			b.editMessageText(ctx, chatID, msgID, "🧭 DNS "+id+"\n\n⌛ роутер не ответил", dnsScreenKB(id))
 			return
@@ -244,16 +244,16 @@ func (b *TelegramBot) openDNSProviderScreen(ctx context.Context, cb tgCallbackQu
 // screen with fresh state.
 func (b *TelegramBot) enqueueDNSAction(ctx context.Context, cb tgCallbackQuery, id, action string, args []string) {
 	chatID, msgID := cb.Message.Chat.ID, cb.Message.MessageID
-	cmdID, err := b.Store.Enqueue(id, action, args)
+	cmdID, err := b.enqueue(id, action, args)
 	if err != nil {
-		b.editCB(ctx, cb, "не поставлено в очередь: "+err.Error(), dnsScreenKB(id))
+		b.editCB(ctx, cb, notQueued(err), dnsScreenKB(id))
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, fmt.Sprintf(dnsScreenBlurb, id, "⏳ …"), dnsScreenKB(id))
 	b.inBackground(chatID, func() {
 		head := "✅ готово"
-		if res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout()); !ok {
-			head = "⌛ роутер не ответил"
+		if res, ok := b.await(ctx, cmdID, b.resultTimeout()); !ok {
+			head = cmdID.unanswered()
 		} else if res.Err != "" {
 			head = "⚠️ " + res.Err
 		} else if s := strings.TrimSpace(res.Output); s != "" {
@@ -261,8 +261,8 @@ func (b *TelegramBot) enqueueDNSAction(ctx context.Context, cb tgCallbackQuery, 
 		}
 		// pull fresh state
 		state := head
-		if nCmd, e := b.Store.Enqueue(id, ActionDNSShow, nil); e == nil {
-			if nr, ok := b.Store.AwaitResult(ctx, id, nCmd, b.resultTimeout()); ok && nr.Err == "" {
+		if nCmd, e := b.enqueue(id, ActionDNSShow, nil); e == nil {
+			if nr, ok := b.await(ctx, nCmd, b.resultTimeout()); ok && nr.Err == "" {
 				if s := strings.TrimSpace(nr.Output); s != "" {
 					state = head + "\n\n" + s
 				}
@@ -316,16 +316,16 @@ func (b *TelegramBot) wizardDNSCustom(ctx context.Context, chatID int64, st *wiz
 		b.sendMessage(ctx, chatID, "пусто. Ещё раз или /cancel")
 		return
 	}
-	b.wizardClear(chatID)
+	b.wizardClear(chatID, st)
 
 	var msgs []string
 	if len(dotPairs) > 0 {
 		out, answered, errText := b.enqueueAndWait(ctx, st.routerID, ActionDNSSet, []string{"dot", strings.Join(dotPairs, " ")})
-		msgs = append(msgs, b.stepResult(st.routerID, answered, errText, strings.TrimSpace(out)))
+		msgs = append(msgs, b.stepResult(answered, errText, strings.TrimSpace(out)))
 	}
 	if len(dohURLs) > 0 {
 		out, answered, errText := b.enqueueAndWait(ctx, st.routerID, ActionDNSSet, []string{"doh", strings.Join(dohURLs, " ")})
-		msgs = append(msgs, b.stepResult(st.routerID, answered, errText, strings.TrimSpace(out)))
+		msgs = append(msgs, b.stepResult(answered, errText, strings.TrimSpace(out)))
 	}
 	b.sendMessage(ctx, chatID, strings.Join(msgs, "\n\n"))
 }

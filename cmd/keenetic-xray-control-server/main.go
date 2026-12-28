@@ -165,6 +165,7 @@ func run(args []string) error {
 	}()
 
 	if acmeMgr != nil {
+		go (&certWatch{domain: cfg.Domain, cache: acmeMgr.Cache, notify: bot.NotifyServer, logf: logger.Printf}).run(ctx)
 		logger.Printf("listening on %s (domain %s, ACME cert + fingerprint %s fallback, %d router(s) registered; :80 opens only while the certificate is being issued or renewed)",
 			cfg.ListenAddr, cfg.Domain, fingerprint, len(store.Routers()))
 	} else {

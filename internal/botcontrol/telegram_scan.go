@@ -151,6 +151,7 @@ func (b *TelegramBot) handleScanCallback(ctx context.Context, cb tgCallbackQuery
 		return false
 	}
 	tok, arg, _ := strings.Cut(rest, ":")
+	ctx = stay(ctx) // a scan keeps its message for as long as it runs
 	chatID, msgID := cb.Message.Chat.ID, cb.Message.MessageID
 
 	var text string
@@ -249,7 +250,7 @@ func (b *TelegramBot) scanStart(ctx context.Context, chatID int64, msgID int, to
 			{{Text: "✖ Закрыть", CallbackData: "rsx:" + tok}},
 		}})
 	}
-	cmdID, err := b.Store.Enqueue(routerID, ActionRoutesScan, seeds)
+	cmdID, err := b.enqueue(routerID, ActionRoutesScan, seeds)
 	if err != nil {
 		fail("🔎 не поставлено в очередь: " + err.Error())
 		return
@@ -257,10 +258,10 @@ func (b *TelegramBot) scanStart(ctx context.Context, chatID int64, msgID int, to
 	b.editMessageText(ctx, chatID, msgID,
 		"🔎 Читаю "+strings.Join(seeds, ", ")+" через туннель и проверяю найденные домены — напрямую и через туннель…\n⏳ до минуты", inlineKeyboard{})
 	b.inBackground(chatID, func() {
-		res, ok := b.Store.AwaitResult(ctx, routerID, cmdID, b.scanTimeout())
+		res, ok := b.await(ctx, cmdID, b.scanTimeout())
 		switch {
 		case !ok:
-			fail("🔎 ⌛ роутер не ответил вовремя. " + queuedNote(b.Store.LastPollAt(routerID)))
+			fail("🔎 ⌛ роутер не ответил вовремя")
 			return
 		case res.Err != "":
 			msg := res.Err
@@ -331,14 +332,14 @@ func (b *TelegramBot) scanAdd(ctx context.Context, chatID int64, msgID int, tok 
 		okSoFar, ipsAdded := true, false
 		if len(hosts) > 0 {
 			out, answered, errText := b.enqueueAndWait(ctx, routerID, ActionRoutesAdd, []string{list, strings.Join(hosts, " ")})
-			parts = append(parts, b.stepResult(routerID, answered, errText, "✅ "+strings.TrimSpace(out)))
+			parts = append(parts, b.stepResult(answered, errText, "✅ "+strings.TrimSpace(out)))
 			okSoFar = answered && errText == ""
 		}
 		// The addresses go to the list's IP companion ("<list>-ip"), after the
 		// domains: if those failed, say so and stop rather than half-apply.
 		if okSoFar && len(ips) > 0 {
 			out, answered, errText := b.enqueueAndWait(ctx, routerID, ActionRoutesAddIP, []string{list, strings.Join(ips, " ")})
-			parts = append(parts, b.stepResult(routerID, answered, errText, "🔢 "+strings.TrimSpace(out)))
+			parts = append(parts, b.stepResult(answered, errText, "🔢 "+strings.TrimSpace(out)))
 			okSoFar = answered && errText == ""
 			ipsAdded = okSoFar
 		}

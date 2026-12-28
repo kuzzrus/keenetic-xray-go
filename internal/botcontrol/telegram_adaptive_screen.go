@@ -175,25 +175,18 @@ func adaptiveMoreKB(id string) inlineKeyboard {
 
 // showAdaptiveScreen asks the router where the switch stands and draws the
 // screen. head, when set, goes on top: what became of the button that led here.
-//
-// Nobody pressed a button for the state itself, so it is drawn only while the
-// message is still on the tap that asked for it (as on the L7 screen).
 func (b *TelegramBot) showAdaptiveScreen(ctx context.Context, chatID int64, msgID int, id, head string) {
-	tap := b.screens.current(chatID, msgID)
 	draw := func(st adaptiveState, head string) {
 		b.editMessageText(ctx, chatID, msgID, adaptiveScreenText(id, st, head), adaptiveScreenKB(id, st))
 	}
-	cmdID, err := b.Store.Enqueue(id, ActionAdaptiveRouteShow, nil)
+	cmdID, err := b.enqueue(id, ActionAdaptiveRouteShow, nil)
 	if err != nil {
 		draw(adaptiveState{}, withHead(head, "⚠️ не поставлено в очередь: "+err.Error()))
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, withHead(head, adaptiveScreenTitle(id)+"\n\n⏳ спрашиваю роутер…"), backKB("router:"+id))
 	b.inBackground(chatID, func() {
-		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
-		if b.screens.current(chatID, msgID) != tap {
-			return
-		}
+		res, ok := b.await(ctx, cmdID, b.resultTimeout())
 		switch {
 		case !ok:
 			draw(adaptiveState{}, head)
@@ -294,7 +287,7 @@ func (b *TelegramBot) handleAdaptiveSwitch(ctx context.Context, cb tgCallbackQue
 func answerHead(res *Result) string {
 	switch {
 	case res == nil:
-		return "⌛ роутер не ответил — изменение выполнится, когда он выйдет на связь"
+		return "⌛ роутер ещё не ответил — ответ пришлю отдельным сообщением"
 	case res.Err != "":
 		return "⚠️ " + res.Err
 	}
@@ -310,14 +303,14 @@ func answerHead(res *Result) string {
 // of an ordinary button.
 func (b *TelegramBot) runAndRedraw(ctx context.Context, chatID int64, msgID int, id, action string, args []string,
 	wait string, kb inlineKeyboard, done func(res *Result)) {
-	cmdID, err := b.Store.Enqueue(id, action, args)
+	cmdID, err := b.enqueue(id, action, args)
 	if err != nil {
-		done(&Result{Err: "не поставлено в очередь: " + err.Error()})
+		done(&Result{Err: notQueued(err)})
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, wait, kb)
 	b.inBackground(chatID, func() {
-		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.waitFor(action))
+		res, ok := b.await(ctx, cmdID, b.waitFor(action))
 		if !ok {
 			res = nil
 		}
@@ -330,21 +323,14 @@ func (b *TelegramBot) runAndRedraw(ctx context.Context, chatID int64, msgID int,
 // router -- it is a menu -- and must not fail without one: no answer, or an error
 // (an agent older than the control server does not know the action), leaves the
 // screen as it was.
-//
-// Nothing the operator pressed asks for this to be drawn, so it is drawn only
-// while the message is still on the tap that opened the screen: an operator who
-// has already gone Back must not have that screen replaced by this one when the
-// router finally answers.
 func (b *TelegramBot) headFromRouter(ctx context.Context, cb tgCallbackQuery, id, action string, draw func(head string)) {
-	chatID, msgID := cb.Message.Chat.ID, cb.Message.MessageID
-	tap := b.screens.current(chatID, msgID)
-	cmdID, err := b.Store.Enqueue(id, action, nil)
+	cmdID, err := b.enqueue(id, action, nil)
 	if err != nil {
 		return
 	}
-	b.inBackground(chatID, func() {
-		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
-		if !ok || res.Err != "" || b.screens.current(chatID, msgID) != tap {
+	b.inBackground(cb.Message.Chat.ID, func() {
+		res, ok := b.await(ctx, cmdID, b.resultTimeout())
+		if !ok || res.Err != "" {
 			return
 		}
 		if head := strings.TrimSpace(res.Output); head != "" {

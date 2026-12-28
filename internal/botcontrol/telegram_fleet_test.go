@@ -82,6 +82,7 @@ func TestServerStarted_AsksWhetherToUpdateTheAgents(t *testing.T) {
 	if want := map[string]string{"home": "0.32.131", "dacha": "0.32.131"}; !maps.Equal(offered, want) {
 		t.Errorf("offered = %v, want %v", offered, want)
 	}
+	settle(t, b)
 	for chat := range b.AllowedChats {
 		sent := fake.sentTo(chat)
 		if len(sent) != 1 {
@@ -116,6 +117,7 @@ func TestServerStarted_NothingToAsk(t *testing.T) {
 			if offered := b.ServerStarted(true); len(offered) != 0 {
 				t.Errorf("offered = %v", offered)
 			}
+			settle(t, b)
 			sent := fake.sentTo(1)
 			if tc.want == "" && len(sent) != 0 || tc.want != "" && (len(sent) != 1 || !strings.Contains(sent[0].Text, tc.want) || len(sent[0].Buttons) != 0) {
 				t.Errorf("sent %+v, want %q", sent, tc.want)
@@ -145,6 +147,7 @@ func TestServerStarted_SameVersion(t *testing.T) {
 			b, fake := fleetBot(t)
 			tc.before(b)
 			b.ServerStarted(false)
+			settle(t, b)
 			sent := fake.sentTo(2)
 			if len(sent) != tc.want || len(fake.sentTo(1)) != 0 {
 				t.Fatalf("chat 2 got %+v, want %d messages; chat 1 got %+v, want none", sent, tc.want, fake.sentTo(1))
@@ -223,6 +226,7 @@ func TestUpdateAll_FollowsEveryRouter(t *testing.T) {
 	}
 	b.NotifyEvent("dacha", Event{Kind: "daemon_start", Text: "▶️ демон запущен"})
 	b.NotifyEvent("dacha", Event{Kind: "self_update", Text: "✅ обновление 0.32.128 → 0.32.131: демон в эфире"})
+	settle(t, b)
 	if sent := fake.sentTo(1); len(sent) != 2 || !strings.Contains(sent[1].Text, "Дача") || !strings.Contains(sent[1].Text, "0.32.128 → 0.32.131") {
 		t.Errorf("sent %+v, want the news of the router that has come back", sent)
 	}

@@ -127,8 +127,9 @@ func TestACMEGate_FirstIssuance(t *testing.T) {
 
 	addr := rig.probe.addr()
 	waitClosed(t, addr)
-	if rig.probe.logged("opened") != 1 || rig.probe.logged("closed") != 1 {
-		t.Errorf("log = %q: want one 'opened' and one 'closed'", rig.probe.lines())
+	waitFor(t, "the port's closing to be logged", 5*time.Second, func() bool { return rig.probe.logged("closed") == 1 })
+	if rig.probe.logged("opened") != 1 {
+		t.Errorf("log = %q: want one 'opened'", rig.probe.lines())
 	}
 
 	// With a certificate in hand the CA is not contacted again, and the

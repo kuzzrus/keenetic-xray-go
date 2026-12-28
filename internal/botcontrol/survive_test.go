@@ -76,6 +76,7 @@ func TestRoutesReports_NoAnswer(t *testing.T) {
 		ts, fake := newFakeTelegram(t)
 		store := newBotStore(t)
 		mustRegister(t, store, "home")
+		polls(t, store, "home")
 		bot := &TelegramBot{Token: "TESTTOKEN", APIBase: ts.URL, AllowedChats: map[int64]bool{1: true}, Store: store, ResultTimeout: 20 * time.Millisecond}
 		stop := runBotInBackground(t, bot)
 		fake.pushCallback(1, 7, button)

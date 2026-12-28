@@ -2,7 +2,6 @@ package botcontrol
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -403,17 +402,7 @@ func (b *TelegramBot) routerCardText(id string) string {
 		if r.Name != "" {
 			s += " (" + r.Name + ")"
 		}
-		switch {
-		case r.LastPollAt.IsZero():
-			s += " — ещё не подключался"
-		case routerOnline(r.LastPollAt):
-			s += " — на связи, poll " + shortDur(time.Since(r.LastPollAt)) + " назад"
-		default:
-			s += " — молчит с " + r.LastPollAt.Format("2006-01-02 15:04")
-		}
-		if r.Pending > 0 {
-			s += fmt.Sprintf(", в очереди: %d", r.Pending)
-		}
+		s += " — " + heardText(r)
 		if r.LastStatus != "" {
 			age := "только что"
 			if d := time.Since(r.LastStatusAt); d > time.Minute {
@@ -444,8 +433,9 @@ func (b *TelegramBot) handleCallback(ctx context.Context, cb tgCallbackQuery) {
 		b.answerCallback(ctx, cb.ID, "")
 		return
 	}
-	b.answerCallback(ctx, cb.ID, "")
-	b.screens.touch(cb.Message.Chat.ID, cb.Message.MessageID)
+	chatID, msgID := cb.Message.Chat.ID, cb.Message.MessageID
+	b.inBackground(chatID, func() { b.answerCallback(ctx, cb.ID, "") })
+	ctx = withOrigin(ctx, origin{chat: chatID, msg: msgID, tap: b.screens.touch(chatID, msgID)})
 
 	data := cb.Data
 	switch {
@@ -547,8 +537,10 @@ func (b *TelegramBot) handleCallback(ctx context.Context, cb tgCallbackQuery) {
 			b.editCB(ctx, cb, "нет такого роутера: "+id, b.routersListKB())
 			return
 		}
-		pre, agent := b.livePrereleaseTag(ctx), b.agentVersion(id)
-		b.editCB(ctx, cb, coreScreenText(id, pre, agent), coreScreenKB(id, pre, agent))
+		b.inBackground(chatID, func() { // it asks GitHub
+			pre, agent := b.livePrereleaseTag(ctx), b.agentVersion(id)
+			b.editCB(ctx, cb, coreScreenText(id, pre, agent), coreScreenKB(id, pre, agent))
+		})
 	case strings.HasPrefix(data, "coreup:"):
 		b.enqueueCardArgs(ctx, cb, strings.TrimPrefix(data, "coreup:"), ActionUpdateCore, nil)
 	case strings.HasPrefix(data, "corepre:"):
@@ -649,9 +641,9 @@ func (b *TelegramBot) enqueueCardArgs(ctx context.Context, cb tgCallbackQuery, i
 		b.editCB(ctx, cb, "нет такого роутера: "+id, b.routersListKB())
 		return
 	}
-	cmdID, err := b.Store.Enqueue(id, action, args)
+	cmdID, err := b.enqueue(id, action, args)
 	if err != nil {
-		b.editCB(ctx, cb, "не поставлено в очередь: "+err.Error(), routerCardKB(id))
+		b.editCB(ctx, cb, notQueued(err), routerCardKB(id))
 		return
 	}
 	chatID, msgID := cb.Message.Chat.ID, cb.Message.MessageID
@@ -662,22 +654,22 @@ func (b *TelegramBot) enqueueCardArgs(ctx context.Context, cb tgCallbackQuery, i
 		b.rememberSelfUpdateMsg(id, chatID, msgID)
 	}
 	b.editMessageText(ctx, chatID, msgID, b.routerCardText(id)+"\n\n⏳ команда в очереди…", routerCardKB(id))
-	b.inBackground(chatID, func() { b.awaitActionResult(ctx, chatID, msgID, id, cmdID, b.waitFor(action)) })
+	b.inBackground(chatID, func() { b.awaitActionResult(ctx, chatID, msgID, cmdID, b.waitFor(action)) })
 }
 
 // awaitActionResult waits up to wait for the router's answer and puts it on the
 // card; wait is longer for an action that may have to install a package
 // (TelegramBot.waitFor).
-func (b *TelegramBot) awaitActionResult(ctx context.Context, chatID int64, msgID int, routerID, cmdID string, wait time.Duration) {
-	result, ok := b.Store.AwaitResult(ctx, routerID, cmdID, wait)
+func (b *TelegramBot) awaitActionResult(ctx context.Context, chatID int64, msgID int, cmd sentCommand, wait time.Duration) {
+	result, ok := b.await(ctx, cmd, wait)
 	var extra string
 	switch {
 	case !ok:
-		extra = "⌛ роутер не ответил — выполнится при следующем poll"
+		extra = cmd.unanswered()
 	case result.Err != "":
 		extra = "⚠️ ошибка:\n" + result.Err
 	default:
 		extra = result.Output
 	}
-	b.editMessageText(ctx, chatID, msgID, b.routerCardText(routerID)+"\n\n"+extra, routerCardKB(routerID))
+	b.editMessageText(ctx, chatID, msgID, b.routerCardText(cmd.routerID)+"\n\n"+extra, routerCardKB(cmd.routerID))
 }

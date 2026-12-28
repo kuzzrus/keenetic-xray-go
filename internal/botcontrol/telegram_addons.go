@@ -113,16 +113,16 @@ func (b *TelegramBot) openAddonsScreen(ctx context.Context, cb tgCallbackQuery, 
 		return
 	}
 	chatID, msgID := cb.Message.Chat.ID, cb.Message.MessageID
-	cmdID, err := b.Store.Enqueue(id, ActionAddonList, nil)
+	cmdID, err := b.enqueue(id, ActionAddonList, nil)
 	if err != nil {
-		b.editCB(ctx, cb, "не поставлено в очередь: "+err.Error(), addonsScreenKB(id, nil))
+		b.editCB(ctx, cb, notQueued(err), addonsScreenKB(id, nil))
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, fmt.Sprintf(addonsBlurb, id, "⏳ читаю…"), addonsScreenKB(id, nil))
 	b.inBackground(chatID, func() {
 		var rows []addonRow
 		state := "⌛ роутер не ответил"
-		if res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout()); ok {
+		if res, ok := b.await(ctx, cmdID, b.resultTimeout()); ok {
 			if res.Err != "" {
 				state = "⚠️ " + res.Err
 			} else {
@@ -164,15 +164,15 @@ func (b *TelegramBot) openAddonScreen(ctx context.Context, cb tgCallbackQuery, i
 		return
 	}
 	chatID, msgID := cb.Message.Chat.ID, cb.Message.MessageID
-	cmdID, err := b.Store.Enqueue(id, ActionAddonShow, []string{addonID})
+	cmdID, err := b.enqueue(id, ActionAddonShow, []string{addonID})
 	if err != nil {
-		b.editCB(ctx, cb, "не поставлено в очередь: "+err.Error(), addonScreenKB(id, addonID))
+		b.editCB(ctx, cb, notQueued(err), addonScreenKB(id, addonID))
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "🧩 "+addonID+"\n\n⏳ …", addonScreenKB(id, addonID))
 	b.inBackground(chatID, func() {
 		txt := "⌛ роутер не ответил"
-		if res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout()); ok {
+		if res, ok := b.await(ctx, cmdID, b.resultTimeout()); ok {
 			if res.Err != "" {
 				txt = "⚠️ " + res.Err
 			} else if s := strings.TrimSpace(res.Output); s != "" {
@@ -186,17 +186,21 @@ func (b *TelegramBot) openAddonScreen(ctx context.Context, cb tgCallbackQuery, i
 // enqueueAddonAction runs one addon_* mutation and re-renders the
 // component screen with fresh state.
 func (b *TelegramBot) enqueueAddonAction(ctx context.Context, cb tgCallbackQuery, id, addonID, action string, args []string) {
+	if _, ok := addons.Find(addonID); !ok {
+		b.editCB(ctx, cb, "нет такого компонента", addonsScreenKB(id, nil))
+		return
+	}
 	chatID, msgID := cb.Message.Chat.ID, cb.Message.MessageID
-	cmdID, err := b.Store.Enqueue(id, action, args)
+	cmdID, err := b.enqueue(id, action, args)
 	if err != nil {
-		b.editCB(ctx, cb, "не поставлено в очередь: "+err.Error(), addonScreenKB(id, addonID))
+		b.editCB(ctx, cb, notQueued(err), addonScreenKB(id, addonID))
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "🧩 "+addonID+"\n\n⏳ выполняю…", addonScreenKB(id, addonID))
 	b.inBackground(chatID, func() {
 		head := "✅ готово"
-		if res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.longResultTimeout()); !ok {
-			head = "⌛ роутер не ответил (opkg бывает долгим — проверь 🔄)"
+		if res, ok := b.await(ctx, cmdID, b.longResultTimeout()); !ok {
+			head = cmdID.unanswered()
 		} else if res.Err != "" {
 			head = "⚠️ " + res.Err
 		} else if s := strings.TrimSpace(res.Output); s != "" {
@@ -242,10 +246,10 @@ func (b *TelegramBot) wizardAddonConfig(ctx context.Context, chatID int64, st *w
 			return
 		}
 	}
-	b.wizardClear(chatID)
+	b.wizardClear(chatID, st)
 	args := append([]string{st.addonID}, fields...)
 	out, answered, errText := b.enqueueAndWait(ctx, st.routerID, ActionAddonConfigure, args)
-	b.sendMessage(ctx, chatID, b.stepResult(st.routerID, answered, errText, strings.TrimSpace(out)))
+	b.sendMessage(ctx, chatID, b.stepResult(answered, errText, strings.TrimSpace(out)))
 }
 
 // handleAddonsCallback handles every adn* callback. Returns false if

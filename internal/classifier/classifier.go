@@ -104,7 +104,9 @@ func promoteTest(cfg *Config, state *State, f Flow, now time.Time, reason string
 	state.Test[i].add(f.Dst, now, cfg.TestTTL)
 	state.Watch[i].remove(f.Dst)
 	helped := state.doubts[f.Dst].helped
-	state.doubts[f.Dst] = doubt{begun: now, unsure: !sure, helped: helped, again: !helped.IsZero()}
+	// Two lost SYNs are no better than one, see ClrFast.
+	again := !helped.IsZero() && reason != ReasonFirstSYN
+	state.doubts[f.Dst] = doubt{begun: now, unsure: !sure, helped: helped, again: again}
 	state.accuse(cfg, f, reason, now)
 	return []Action{
 		{Kind: ActionAddIP, IP: f.Dst, TTL: cfg.TestTTL, Flow: f, Tier: TierProbation, Reason: reason},

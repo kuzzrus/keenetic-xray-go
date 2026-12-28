@@ -284,7 +284,9 @@ func ClrChecked(cfg *Config, state *State, r CheckResult, now time.Time) []Actio
 		d.proven = true
 		state.doubts[dst] = d
 	case verdict == directpath.Works && c.disproved() && (c.reason == ReasonFirstSYN || now.Sub(c.cleared) >= clearedFor):
-		c.cleared = now
+		if c.reason != ReasonFirstSYN { // that one must not spoil the next one's chance
+			c.cleared = now
+		}
 		state.checks[dst] = c
 		state.drop(dst)
 		state.leaveAlone(r, now)

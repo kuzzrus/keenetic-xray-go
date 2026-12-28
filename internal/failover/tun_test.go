@@ -149,23 +149,23 @@ func TestDaemon_RefreshTunInbound(t *testing.T) {
 	if productionTun(t, paths.ProductionConfig) != nil || d.TunInboundLive() {
 		t.Fatal("tun inbound present although the device did not exist at start")
 	}
-	if d.RefreshTunInbound(ctx) {
+	if refreshTun(ctx, t, d) {
 		t.Error("RefreshTunInbound restarted xray with nothing to change")
 	}
 
 	device.Store(true)
-	if !d.RefreshTunInbound(ctx) {
+	if !refreshTun(ctx, t, d) {
 		t.Fatal("RefreshTunInbound = false although the device appeared")
 	}
 	if productionTun(t, paths.ProductionConfig) == nil || !d.TunInboundLive() {
 		t.Error("the inbound was not added")
 	}
-	if d.RefreshTunInbound(ctx) {
+	if refreshTun(ctx, t, d) {
 		t.Error("second RefreshTunInbound restarted xray with the inbound already in")
 	}
 
 	device.Store(false)
-	if !d.RefreshTunInbound(ctx) {
+	if !refreshTun(ctx, t, d) {
 		t.Fatal("RefreshTunInbound = false although the device went away")
 	}
 	if productionTun(t, paths.ProductionConfig) != nil || d.TunInboundLive() {
@@ -212,14 +212,14 @@ func TestDaemon_TunBreaker(t *testing.T) {
 	}
 
 	// While the breaker holds, a refresh must not put the inbound back.
-	if d.RefreshTunInbound(ctx) {
+	if refreshTun(ctx, t, d) {
 		t.Fatal("RefreshTunInbound re-added the inbound inside the retry window")
 	}
 
 	// The retry window runs out: one more attempt, which fails the same way
 	// and trips the breaker again.
 	d.actions.tunTrippedAt.Store(time.Now().Add(-tunRetryAfter - time.Minute).UnixNano())
-	if !d.RefreshTunInbound(ctx) {
+	if !refreshTun(ctx, t, d) {
 		t.Fatal("RefreshTunInbound did not retry after the window")
 	}
 	first := d.actions.tunTrippedAt.Load()
@@ -227,6 +227,14 @@ func TestDaemon_TunBreaker(t *testing.T) {
 		return d.actions.tunTrippedAt.Load() > first && stable()
 	})
 	waitForEvent(t, d, EventTunSuspended)
+}
+
+// refreshTun is RefreshTunInbound once xray runs. After a restart that takes a
+// moment, and a refresh before it changes nothing: the next one is there for that.
+func refreshTun(ctx context.Context, t *testing.T, d *Daemon) bool {
+	t.Helper()
+	waitUntil(t, 5*time.Second, d.actions.prod.Running)
+	return d.RefreshTunInbound(ctx)
 }
 
 func waitForEvent(t *testing.T, d *Daemon, kind EventKind) {

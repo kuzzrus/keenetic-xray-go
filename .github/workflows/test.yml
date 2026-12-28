@@ -55,4 +55,5 @@ jobs:
             packaging/ndm/ifipchanged.d/50-keenetic-xray.sh \
             packaging/ndm/ifstatechanged.d/50-keenetic-xray.sh \
             packaging/server/control-server-self-update.sh \
-            packaging/xray-core/build-lite.sh
+            packaging/xray-core/build-lite.sh \
+            packaging/xray-core/check-superseded.sh

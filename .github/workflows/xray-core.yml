@@ -295,6 +295,8 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           BASE: xray-${{ inputs.xray_version }}-linux-${{ matrix.goarch }}
         run: |
+          set -eu
+          sh keenetic-xray-go/packaging/xray-core/check-superseded.sh "$TAG" "$RUNNER_TEMP"
           cd "$RUNNER_TEMP"
           gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
             "$BASE" "${BASE}.gz" "${BASE}.xz" "${BASE}.sha256" "${BASE}.provenance.txt"

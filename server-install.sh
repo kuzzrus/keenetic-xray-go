@@ -33,6 +33,16 @@ die() { echo "server-install: $*" >&2; exit 1; }
 [ -d /run/systemd/system ] || die "this installer targets systemd only; /run/systemd/system is not present"
 command -v useradd >/dev/null 2>&1 || die "useradd not found; create the '${SVC_USER}' user manually and re-run"
 
+# One at a time: of two, each would take the restart by the other for a crash, and
+# roll back.
+if command -v flock >/dev/null 2>&1; then
+    exec 9>/run/keenetic-xray-server-install.lock
+    flock -n 9 || {
+        echo "server-install: another installation is running, waiting for it"
+        flock -w 600 9 || die "the other installation does not end"
+    }
+fi
+
 # fetch <url> [outfile] -- prints to stdout when no outfile is given.
 # Prefers curl; falls back to wget. Mirrors install.sh: some minimal
 # wget builds can't do HTTPS, and vice versa on other boxes. Bounded, so
@@ -178,6 +188,7 @@ install -d -m 0755 "$SCRIPT_DIR"
 for _f in $FILES; do place "$STAGE/new" "$_f"; done
 mv "$TMP_BIN" "$BIN_PATH"
 systemctl daemon-reload
+rm -f "$STATE_DIR/update.request" # this is the update; the unit would start another
 systemctl enable --now "${SERVICE}-update.path" >/dev/null 2>&1 || true
 
 # Re-running the installer is the update path: the new binary is already

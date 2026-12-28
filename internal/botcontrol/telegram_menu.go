@@ -78,7 +78,7 @@ func updateConfirmKB(id string) inlineKeyboard {
 }
 
 // serverUpdateStuck is what the chat reads when systemd has left the request alone.
-const serverUpdateStuck = "⚠️ Обновление сервера не началось: за минуту запрос никто не забрал. " +
+const serverUpdateStuck = "⚠️ Обновление сервера не началось: за минуту запрос никто не забрал, я его снял. " +
 	"Либо ещё идёт прошлое обновление, либо на сервере не работает служба, которая его запускает.\n\n" +
 	"Проверить на сервере:\nsystemctl status keenetic-xray-control-server-update.path\n\n" +
 	"Обновить вручную (службу это тоже чинит):\n" +
@@ -98,7 +98,7 @@ func (b *TelegramBot) serverUpdateWait() time.Duration {
 // process is restarted out from under this one, so there's no result to
 // report back beyond "queued". The rest is up to the next process
 // (ServerStarted), which is told what chat to answer. A request that nobody has
-// picked up after serverUpdateWait is reported here.
+// picked up after serverUpdateWait is withdrawn and reported here.
 func (b *TelegramBot) triggerServerUpdate(chatID int64) string {
 	if b.SelfUpdatePath == "" {
 		return "самообновление сервера не настроено (нужен server-install.sh начиная с v0.4.4)"
@@ -111,7 +111,7 @@ func (b *TelegramBot) triggerServerUpdate(chatID int64) string {
 	}
 	b.inBackground(chatID, func() {
 		time.Sleep(b.serverUpdateWait())
-		if _, err := os.Stat(b.SelfUpdatePath); err == nil {
+		if os.Remove(b.SelfUpdatePath) == nil { // or it would start some day, unasked
 			b.announce(serverUpdateStuck, inlineKeyboard{}, chatID)
 		}
 	})

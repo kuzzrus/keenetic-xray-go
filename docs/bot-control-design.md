@@ -630,18 +630,21 @@ root `oneshot` running `control-server-self-update.sh`). The bot touches
 the trigger file (`TelegramBot.SelfUpdatePath`); the `.path` unit fires
 the root oneshot; the oneshot clears the trigger, downloads
 `server-install.sh` and runs it. If the trigger file is still there after a
-minute, the bot says so in the chat and gives the command for a manual update.
+minute, the bot removes it, says so in the chat and gives the command for a
+manual update.
 
 `server-install.sh` downloads everything before it changes anything. After the
 restart it watches the service for ten seconds: a version that crashes, or
 that systemd has to start again, is undone, the systemd units with it, and
 `control-server-self-update.sh` tells the chats that the update has failed and
-whether the server is running. `packaging/server/test-install.sh` runs all of
+whether the server is running. Only one installer runs at a time (`flock`):
+of two, each would take the other's restart for a crash. `packaging/server/test-install.sh` runs all of
 this in CI with a real systemd, since the script acts on every server from
 `main`, with no release in between.
 
 `setup`, which is run as root, gives the files it writes to the owner of their
-directory, or the service could not read them.
+directory, or the service could not read them; a key in a directory of root
+keeps its owner.
 
 The *old* process is killed mid-flight by that restart, so it can never
 announce its own successful replacement -- the message the button's own

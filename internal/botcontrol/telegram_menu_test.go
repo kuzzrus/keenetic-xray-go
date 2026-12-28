@@ -45,10 +45,10 @@ func TestTelegramBot_ServerSelfUpdate(t *testing.T) {
 		t.Errorf("trigger file not written: %v", err)
 	}
 	waitSent(t, fake, 3*time.Second, "Обновление сервера не началось") // nobody has taken it
-
-	if err := os.Remove(trigger); err != nil {
-		t.Fatal(err)
+	if _, err := os.Stat(trigger); !os.IsNotExist(err) {
+		t.Errorf("the request is still there: %v", err)
 	}
+
 	sent := len(fake.sentTexts())
 	fake.pushCallback(1, msgID, "svupyes")
 	fake.waitFor(t, 3*time.Second, "the second request", func() string {

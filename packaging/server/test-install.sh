@@ -70,6 +70,16 @@ systemctl enable --now "$SVC"
 sleep 3
 running 0.0.1
 
+step "setup leaves a key alone that it did not write"
+mkdir "$D/keys"
+cp "$CONFIG_DIR/server.crt" "$CONFIG_DIR/server.key" "$D/keys/"
+chgrp keenetic-xray "$D/keys/server.key"
+sed -e "s#$CONFIG_DIR/server#$D/keys/server#" "$CONFIG_DIR/config.json" >"$D/keys/config.json"
+chmod 0600 "$D/keys/config.json"
+grep -q "$D/keys/server.key" "$D/keys/config.json" || fail "the test does not test it"
+printf '%s\n' 2 1,2 '' | KEENETIC_XRAY_CS_CONFIG=$D/keys/config.json "$BIN" setup
+[ "$(stat -c %U:%G "$D/keys/server.key")" = root:keenetic-xray ] || fail "the key has another owner"
+
 step "an update from the button"
 release "$V2"
 runuser -u keenetic-xray -- touch "$REQUEST"
@@ -83,6 +93,18 @@ running 0.0.2
 [ "$(systemctl show -p Result --value "$SVC-update.service")" = success ] || fail "the update reports a failure"
 [ ! -e "$REQUEST" ] || fail "the request is still there"
 systemctl is-active --quiet "$SVC-update.path" || fail "nothing waits for the next request"
+
+step "by hand, with a request that nobody took, and twice at once"
+systemctl stop "$SVC-update.path"
+runuser -u keenetic-xray -- touch "$REQUEST"
+runs="$(journalctl -u "$SVC-update.service" | grep -c 'Starting' || true)"
+install_server >"$D/other.log" 2>&1 &
+other=$!
+install_server || fail "the first of two installers"
+wait "$other" || { cat "$D/other.log" >&2; fail "the second of two installers"; }
+running 0.0.2
+systemctl is-active --quiet "$SVC-update.path" || fail "nothing waits for the next request"
+[ "$(journalctl -u "$SVC-update.service" | grep -c 'Starting' || true)" = "$runs" ] || fail "the old request has started one more"
 
 step "a version that crashes after some seconds, with a changed unit"
 cat >"$D/bad" <<'X'

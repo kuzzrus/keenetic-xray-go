@@ -50,7 +50,7 @@ func JoinEntries(members []Member, lookup func(addr string) (Note, bool)) []Entr
 }
 
 // tierRank orders tiers for display: what has proved itself first, the
-// provisional and the unknown last.
+// provisional, the unknown and the unused last.
 func tierRank(tier string) int {
 	switch tier {
 	case TierConfirmed:
@@ -61,6 +61,8 @@ func tierRank(tier string) int {
 		return 2
 	case TierProbation:
 		return 3
+	case TierNamed: // nobody has connected to it yet
+		return 5
 	}
 	return 4
 }
@@ -92,7 +94,7 @@ func left(m Member) time.Duration {
 
 // Tally counts a list by tier.
 type Tally struct {
-	Total, Probation, Confirmed, Block, L7SNI, Unknown int
+	Total, Probation, Confirmed, Block, L7SNI, Named, Unknown int
 }
 
 // TallyEntries counts es by tier.
@@ -109,6 +111,8 @@ func TallyEntries(es []Entry) Tally {
 			t.Block++
 		case TierL7SNI:
 			t.L7SNI++
+		case TierNamed:
+			t.Named++
 		default:
 			t.Unknown++
 		}

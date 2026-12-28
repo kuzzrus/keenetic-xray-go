@@ -22,6 +22,8 @@ func TierLabel(tier string) string {
 		return "подсеть"
 	case TierL7SNI:
 		return "по имени"
+	case TierNamed:
+		return "по памяти"
 	}
 	return "без пометки"
 }
@@ -37,6 +39,8 @@ func TierIcon(tier string) string {
 		return "🌐"
 	case TierL7SNI:
 		return "🔍"
+	case TierNamed:
+		return "🔖"
 	}
 	return "❔"
 }
@@ -72,6 +76,8 @@ func ReasonLabel(reason string) string {
 		return "соединение замирает в самом начале"
 	case classifier.ReasonWorksDirectly:
 		return "работает и напрямую"
+	case classifier.ReasonKnownName:
+		return "сайт уже был заблокирован, роутер его запомнил"
 	case ReasonRestored:
 		return "восстановлен после перезапуска демона"
 	case ReasonL7SNI:
@@ -130,6 +136,9 @@ func (c Counts) SummaryRU() string {
 	}
 	if n := c.Of(EventCheck); n > 0 {
 		parts = append(parts, fmt.Sprintf("проверено напрямую %d (замирают %d, вернул напрямую %d)", n, c.Of(EventFrozen), c.Of(EventCleared)))
+	}
+	if n := c.Of(EventNamed); n > 0 {
+		parts = append(parts, fmt.Sprintf("по памяти %d", n))
 	}
 	return strings.Join(parts, " · ")
 }

@@ -65,6 +65,9 @@ type explainEnv struct {
 	// whether an address is in a Russian range, the classifier's other veto.
 	exclusions *adaptiveroute.Exclusions
 	ruRange    func(ip string) (cidr string, ok bool)
+
+	// sites are the ones that adaptive routing remembers as blocked.
+	sites []adaptiveroute.KnownSite
 }
 
 // explainNet is one subnet (or single address) entry of a list.
@@ -247,9 +250,11 @@ type explainReport struct {
 	NameHits   []explainHit // lists whose domain entries cover Name
 	NotApplied []string     // config lists that cover the query but have no group on the router
 
-	AdaptiveOn  bool
-	AdaptiveErr error // the adaptive set could not be read
-	L7On        bool  // L7 SNI is on and has adaptive routing to feed
+	AdaptiveOn   bool
+	AdaptiveErr  error                    // the adaptive set could not be read
+	L7On         bool                     // L7 SNI is on and has adaptive routing to feed
+	ExcludedSite string                   // the entry of the never-route list that Name belongs to
+	Remembered   *adaptiveroute.KnownSite // Name, if adaptive routing knows that it is blocked
 }
 
 var errNotARouter = errors.New("это не роутер Keenetic")
@@ -322,6 +327,16 @@ func exclusionCovering(ex *adaptiveroute.Exclusions, ip net.IP) string {
 	return ""
 }
 
+// excludedSite returns the site of the never-route list that name belongs to.
+func excludedSite(ex *adaptiveroute.Exclusions, name string) string {
+	for _, e := range ex.Entries() {
+		if adaptiveroute.IsSite(e) && (name == e || strings.HasSuffix(name, "."+e)) {
+			return e
+		}
+	}
+	return ""
+}
+
 // buildExplain gathers everything about query. It fails only for a query it
 // cannot make sense of; everything the world refuses to say (the router, the
 // resolver, the set) ends up in the report instead.
@@ -335,6 +350,14 @@ func buildExplain(ctx context.Context, env explainEnv, query string) (*explainRe
 		OnRouter:   env.routes != nil,
 		AdaptiveOn: env.cfg.AdaptiveRoute.Enabled,
 		L7On:       l7sniEnabled(env.cfg),
+	}
+	if name != "" {
+		r.ExcludedSite = excludedSite(env.exclusions, name)
+		for i := range env.sites {
+			if r.AdaptiveOn && env.sites[i].Name == name {
+				r.Remembered = &env.sites[i]
+			}
+		}
 	}
 
 	var ips []net.IP
@@ -469,13 +492,20 @@ func (r *explainReport) pathOf(a explainAddr) (explainPath, string) {
 		if elsewhere != nil {
 			why += fmt.Sprintf(" — хотя список «%s» ведёт через %s; адаптивный REDIRECT, скорее всего, перехватит трафик раньше", elsewhere.List, elsewhere.Iface)
 		}
+		if r.ExcludedSite != "" {
+			why += fmt.Sprintf(" — хотя сайт в вашем списке исключений (%s): этот адрес попал в набор из-за другого сайта, исключите и сам адрес", r.ExcludedSite)
+		}
 		return pathAdaptive, why
 	case elsewhere != nil:
 		return pathElsewhere, fmt.Sprintf("не в туннель: список «%s» ведёт через %s", elsewhere.List, elsewhere.Iface)
 	case a.Excluded != "":
 		return pathDirect, fmt.Sprintf("напрямую: адрес в вашем списке исключений (%s), адаптивка его не заворачивает", a.Excluded)
+	case r.ExcludedSite != "":
+		return pathDirect, fmt.Sprintf("напрямую: сайт в вашем списке исключений (%s), адаптивка его не заворачивает", r.ExcludedSite)
 	case a.RURange != "":
 		return pathDirect, fmt.Sprintf("напрямую: российский диапазон (%s), адаптивка такие адреса не заворачивает", a.RURange)
+	case r.Remembered != nil:
+		return pathAdaptive, "в туннель: адаптивка помнит, что сайт заблокирован, и завернёт этот адрес, как только его узнает кто-нибудь из домашних устройств"
 	case len(a.Adaptive) > 0:
 		return pathDirect, "напрямую: адрес есть в адаптивном наборе, но адаптивная маршрутизация выключена — набор не применяется"
 	case !r.AdaptiveOn:
@@ -578,6 +608,14 @@ func renderExplain(r *explainReport) string {
 		}
 	}
 
+	// What adaptive routing makes of the name.
+	switch {
+	case r.ExcludedSite != "":
+		fmt.Fprintf(&b, "\nИсключения: сайт в списке исключений (%s) — адаптивка его не трогает\n", r.ExcludedSite)
+	case r.Remembered != nil:
+		fmt.Fprintf(&b, "\nПамять на сайты: заблокирован, проверено %s назад — новые адреса сайта уходят в туннель сразу\n", adaptiveroute.FormatLeft(time.Since(r.Remembered.Proven)))
+	}
+
 	// Per address.
 	shown := r.Addrs
 	if len(shown) > maxExplainAddrs {
@@ -636,6 +674,8 @@ func renderExplain(r *explainReport) string {
 		}
 		toUs, elsewhere := firstHits(direct)
 		switch {
+		case r.ExcludedSite != "":
+			b.WriteString("не трогает — сайт в списке исключений\n")
 		case elsewhere != nil:
 			fmt.Fprintf(&b, "не трогает — имя в списке «%s» через %s\n", elsewhere.List, elsewhere.Iface)
 		case toUs != nil && r.L7On:
@@ -734,7 +774,7 @@ func (r *explainReport) verdictText() string {
 		b.WriteString("ℹ️ DNS-маршрут работает, пока клиент спрашивает имя у DNS роутера; DoH и зашитые адреса он обходит — их ловит L7.\n")
 	}
 	if allDirect && r.Name != "" {
-		excluded := false
+		excluded := r.ExcludedSite != ""
 		for _, a := range r.Addrs {
 			if a.Excluded != "" || a.RURange != "" || a.Private {
 				excluded = true
@@ -837,6 +877,9 @@ func explainNow(ctx context.Context, query string) (string, error) {
 			}
 			return adaptiveroute.Note{}, false
 		},
+	}
+	if snap != nil {
+		env.sites = snap.Sites
 	}
 	if keenetic.Available() {
 		env.routes = keenetic.AllRoutes

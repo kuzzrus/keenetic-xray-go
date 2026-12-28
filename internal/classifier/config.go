@@ -53,10 +53,11 @@ type Config struct {
 	StuckAfter time.Duration // a connection that has been silent for this long may be stuck
 	ProvenTTL  time.Duration // how long a probation lasts once the direct path is known to be useless, and until that is checked again
 
-	// NameOf, when set, is the host name that f had asked for (sure), or else
-	// one that somebody has asked f's destination for lately; "" when nobody has
-	// seen any. For ClrCheck: what becomes of a connection may depend on it.
-	NameOf func(f Flow) (name string, sure bool)
+	// NameOf, when set, is the host name of the site that f goes to, as far as
+	// anybody has seen one, and what that rests on. What becomes of a connection
+	// may depend on the name, see ClrCheck, and a site can be remembered by it,
+	// see names.go.
+	NameOf func(f Flow) (name string, from NameSource)
 
 	// ClrBlockPromote: once at least BlockThreshold distinct addresses
 	// inside the same BlockCIDRBits-bit network are individually
@@ -154,6 +155,10 @@ type Config struct {
 	// no-adapter convention as the two lookups above.
 	ExcludedRangeOverlap func(cidr string) bool
 
+	// RememberNames keeps the names of the sites that have turned out to be
+	// blocked, and redirects whatever address a client is told for them (names.go).
+	RememberNames bool
+
 	// UserExcluded and UserExcludedOverlap are the operator's own exclusion
 	// list (internal/adaptiveroute's Exclusions, edited from the bot or the
 	// CLI) -- the address-level and block-level halves again, folded into the
@@ -165,6 +170,11 @@ type Config struct {
 	// two. nil -> no operator exclusions.
 	UserExcluded        func(ip string) bool
 	UserExcludedOverlap func(cidr string) bool
+	UserExcludedName    func(name string) bool // the same for a site, whatever its address
+
+	// RoutedElsewhere, when set, reports whether the operator has a route of
+	// their own for a site. Such a site is never remembered (names.go).
+	RoutedElsewhere func(name string) bool
 }
 
 // DefaultConfig mirrors config_set_defaults' thresholds (src/config.c)
@@ -316,6 +326,16 @@ func userExcludedDst(cfg *Config, dst string) bool {
 
 func userExcludedBlock(cfg *Config, cidr string) bool {
 	return cfg.UserExcludedOverlap != nil && cfg.UserExcludedOverlap(cidr)
+}
+
+func excludedName(cfg *Config, name string) bool {
+	return name != "" && cfg.UserExcludedName != nil && cfg.UserExcludedName(name)
+}
+
+// excludedSite reports whether c goes to a site that the operator wants to be
+// left alone.
+func excludedSite(cfg *Config, c directConn) bool {
+	return cfg.UserExcludedName != nil && excludedName(cfg, sureName(cfg, c))
 }
 
 // fromLAN reports whether src falls in one of cfg's LAN subnets.

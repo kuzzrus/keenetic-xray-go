@@ -93,7 +93,7 @@ func (s *State) look(cfg *Config, flows []Flow, now time.Time) {
 		if viaTunnel(cfg, f) {
 			s.tunnel.see(key, f, tunnel[key], now)
 		} else if !isPrivateDst(f.Dst) {
-			s.direct.see(key, f, direct[key], heard, now)
+			s.direct.see(cfg, key, f, direct[key], heard, now)
 		}
 	}
 	if gap > cfg.ProofWindow {
@@ -140,6 +140,9 @@ type directFlow struct {
 
 	// heard is State.alive as of the look before sent, see State.witnessed.
 	heard time.Time
+
+	torn bool   // see State.tear
+	site string // what its client had been told about the address when it was new, see NameTold
 }
 
 type directConn struct {
@@ -148,10 +151,15 @@ type directConn struct {
 }
 
 // see takes in f, last seen as fl -- the zero value if it is new.
-func (d *directWatch) see(key string, f Flow, fl directFlow, heard, now time.Time) {
+func (d *directWatch) see(cfg *Config, key string, f Flow, fl directFlow, heard, now time.Time) {
 	isNew, replied := fl.first.IsZero(), f.RP != fl.rp
 	if isNew {
 		fl.first = now
+		if cfg.NameOf != nil {
+			if name, from := cfg.NameOf(f); from >= NameTold {
+				fl.site = name
+			}
+		}
 	}
 	if isNew || f.OP != fl.op {
 		fl.sent, fl.before, fl.heard = now, fl.sent, heard
@@ -178,6 +186,18 @@ func (d *directWatch) see(key string, f Flow, fl directFlow, heard, now time.Tim
 	fl.op, fl.rp, fl.data = f.OP, f.RP, data
 	d.flows[key] = fl
 	d.seen = append(d.seen, directConn{f, fl})
+}
+
+// tear has f's conntrack entry deleted, so that the next packet from the client
+// is routed anew. Once is enough: if that packet comes to pass for a direct
+// connection again, there is something wrong that this cannot put right.
+func (s *State) tear(f Flow) Action {
+	key := flowKey(f)
+	if fl, ok := s.direct.flows[key]; ok {
+		fl.torn = true
+		s.direct.flows[key] = fl
+	}
+	return Action{Kind: ActionDeleteConntrack, Flow: f}
 }
 
 // due is the latest of the client's packets that has had the time to be
@@ -231,6 +251,7 @@ type tunnelFlow struct {
 type tunnelNews struct {
 	dst      string
 	answered bool
+	flow     Flow // one of the connections
 }
 
 // tunnelWait is how long a destination's connections have gone unanswered in
@@ -259,7 +280,7 @@ func (t *tunnelWatch) see(key string, f Flow, prev tunnelFlow, now time.Time) {
 			return
 		}
 	}
-	t.news = append(t.news, tunnelNews{dst: f.Dst, answered: answered})
+	t.news = append(t.news, tunnelNews{dst: f.Dst, answered: answered, flow: f})
 }
 
 // waited adds the latest look to dst's wait and returns the new total.
@@ -299,6 +320,10 @@ type doubt struct {
 	proven bool      // a check has found the direct path useless, see ClrChecked: no doubt left
 	again  bool      // the tunnel had answered in the last probation, too
 	helped time.Time // when it last answered through the tunnel without getting confirmed
+
+	name   string // the site, to be remembered if it is confirmed; "" unless there is no doubt about that
+	byName bool   // here for that name alone (ClrNamed), nobody has complained about the address
+	unused bool   // ... or even connected to it yet
 }
 
 // answered reports whether it has done so during this probation.

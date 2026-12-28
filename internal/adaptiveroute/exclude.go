@@ -11,9 +11,12 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+
+	"github.com/kuzzrus/keenetic-xray-go/internal/l7sni"
 )
 
-// The operator's own never-route list: IPv4 addresses and networks that
+// The operator's own never-route list: IPv4 addresses, networks and sites that
 // adaptive routing must not send into the tunnel, whatever the classifier
 // thinks of them. It is a plain text file next to config.json, one entry per
 // line, '#' starts a comment -- deliberately NOT a field of config.json:
@@ -39,14 +42,18 @@ func ExclusionsPath(configPath string) string {
 	return filepath.Join(filepath.Dir(configPath), exclusionsFileName)
 }
 
-// NormalizeExclusion validates one entry -- an IPv4 address or an IPv4
-// network in CIDR form -- and returns its canonical text: a bare address
-// stays bare (and a /32 becomes one), a network is written with its network
-// address ("10.1.2.3/24" -> "10.1.2.0/24").
+// NormalizeExclusion validates one entry -- an IPv4 address, an IPv4 network in
+// CIDR form or the name of a site -- and returns its canonical text: a bare
+// address stays bare (and a /32 becomes one), a network is written with its
+// network address ("10.1.2.3/24" -> "10.1.2.0/24"), a site in lower case and
+// without anything around it ("https://Example.com/x" -> "example.com").
 func NormalizeExclusion(s string) (string, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return "", fmt.Errorf("пустой адрес")
+	}
+	if strings.IndexFunc(s, unicode.IsLetter) >= 0 && (strings.Contains(s, "://") || !strings.Contains(s, ":")) { // "fe80::1" is no site
+		return normalizeSite(s)
 	}
 	if !strings.Contains(s, "/") {
 		ip := net.ParseIP(s)
@@ -72,11 +79,33 @@ func NormalizeExclusion(s string) (string, error) {
 	return n.String(), nil
 }
 
+// normalizeSite is NormalizeExclusion for the name of a site, which may come
+// straight from the address bar of a browser.
+func normalizeSite(s string) (string, error) {
+	site := s
+	if _, rest, ok := strings.Cut(site, "://"); ok {
+		site, _, _ = strings.Cut(rest, "/")
+		site, _, _ = strings.Cut(site, ":")
+	}
+	if strings.IndexFunc(site, func(r rune) bool { return r > unicode.MaxASCII }) >= 0 {
+		return "", fmt.Errorf("%q — имя не латиницей, запиши его в виде xn--…", s)
+	}
+	name, ok := l7sni.NormalizeHostname(strings.TrimPrefix(site, "*."))
+	if !ok || !strings.Contains(name, ".") {
+		return "", fmt.Errorf("%q — не похоже ни на сайт (example.com), ни на IPv4-адрес, ни на сеть (a.b.c.d/nn)", s)
+	}
+	return name, nil
+}
+
+// IsSite reports whether entry, in its canonical form, is the name of a site.
+func IsSite(entry string) bool { return strings.IndexFunc(entry, unicode.IsLetter) >= 0 }
+
 // Exclusions is a parsed never-route list. The zero value (and nil) is an
 // empty list that excludes nothing.
 type Exclusions struct {
 	entries []string
 	nets    []*net.IPNet
+	sites   map[string]bool
 	Skipped int // lines in the file that were not a valid entry
 }
 
@@ -94,6 +123,20 @@ func (e *Exclusions) Entries() []string {
 		return nil
 	}
 	return append([]string(nil), e.entries...)
+}
+
+// HasSite reports whether host is a site on the list or belongs to one:
+// "example.com" stands for "www.example.com", too.
+func (e *Exclusions) HasSite(host string) bool {
+	if e == nil || len(e.sites) == 0 {
+		return false
+	}
+	for more := host != ""; more; _, host, more = strings.Cut(host, ".") {
+		if e.sites[host] {
+			return true
+		}
+	}
+	return false
 }
 
 // Contains reports whether the single address ip falls inside any entry. A
@@ -171,6 +214,13 @@ func parseExclusions(text string) *Exclusions {
 		}
 		seen[canon] = true
 		e.entries = append(e.entries, canon)
+		if IsSite(canon) {
+			if e.sites == nil {
+				e.sites = map[string]bool{}
+			}
+			e.sites[canon] = true
+			continue
+		}
 		_, n, _ := net.ParseCIDR(withMask(canon))
 		e.nets = append(e.nets, n)
 	}
@@ -303,16 +353,17 @@ func writeFileAtomic(path, text string) error {
 
 // SweepExcluded takes out of the redirect set setName every member that
 // shares an address with the list (an address inside an excluded network, or a
-// promoted block that holds an excluded address), and returns what it removed.
-// cleanup, when set, runs once per removed member -- the caller's hook for
-// tearing down the connections already caught in the redirect.
+// promoted block that holds an excluded address) or is there for an excluded
+// site, as far as lookup, any source of notes, can tell. It returns what it
+// removed. cleanup, when set, runs once per removed member -- the caller's hook
+// for tearing down the connections already caught in the redirect.
 //
 // This is the sweep for entries the classifier does not track -- l7sni
 // additions and whatever survived a restart -- and the immediate, in-hand
 // version of what the classify loop does on its own the moment it sees the
 // list change. It records nothing in the counters: the loop counts what it
 // removes, and a second count here would double it.
-func SweepExcluded(ctx context.Context, setName string, ex *Exclusions, cleanup func(ctx context.Context, member string)) (removed []string, err error) {
+func SweepExcluded(ctx context.Context, setName string, ex *Exclusions, lookup func(addr string) (Note, bool), cleanup func(ctx context.Context, member string)) (removed []string, err error) {
 	if ex.Len() == 0 {
 		return nil, nil
 	}
@@ -322,7 +373,8 @@ func SweepExcluded(ctx context.Context, setName string, ex *Exclusions, cleanup 
 	}
 	var firstErr error
 	for _, m := range members {
-		if !ex.Overlaps(m) {
+		n, _ := lookup(m)
+		if !ex.Overlaps(m) && !ex.HasSite(n.Host) {
 			continue
 		}
 		if err := RemoveIP(ctx, setName, m); err != nil {

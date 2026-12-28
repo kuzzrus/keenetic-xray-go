@@ -189,11 +189,11 @@ func writeDiag(w io.Writer) {
 					lookup = snap.Lookup
 				}
 				t := adaptiveroute.TallyEntries(adaptiveroute.JoinEntries(members, lookup))
-				fmt.Fprintf(w, "по ярусам: проба %d · подтверждено %d · подсетей %d · по имени %d · без пометки %d\n",
-					t.Probation, t.Confirmed, t.Block, t.L7SNI, t.Unknown)
+				fmt.Fprintf(w, "по ярусам: проба %d · подтверждено %d · подсетей %d · по имени %d · по памяти %d · без пометки %d\n",
+					t.Probation, t.Confirmed, t.Block, t.L7SNI, t.Named, t.Unknown)
 				if snap != nil {
-					fmt.Fprintf(w, "за час: %s\nза сутки: %s\n(снимок демона от %s)\n",
-						snap.Stats.Hour.SummaryRU(), snap.Stats.Day.SummaryRU(), snap.At.Local().Format("15:04:05"))
+					fmt.Fprintf(w, "за час: %s\nза сутки: %s\nсайтов в памяти: %d\n(снимок демона от %s)\n",
+						snap.Stats.Hour.SummaryRU(), snap.Stats.Day.SummaryRU(), len(snap.Sites), snap.At.Local().Format("15:04:05"))
 				}
 			} else {
 				fmt.Fprintf(w, "ipset %s: %v\n", adaptiveroute.RedirectSetName, err)

@@ -28,6 +28,10 @@ const (
 	// ActionCheckDirect: try to reach IP past the tunnel, on Flow's port and
 	// under Name, and hand the outcome to ClrChecked.
 	ActionCheckDirect
+	// ActionRemember and ActionForget: Name is one of State.KnownNames now, or
+	// not any more. For the log.
+	ActionRemember
+	ActionForget
 )
 
 // Action is one external effect a classification pass wants applied.
@@ -51,8 +55,8 @@ type Action struct {
 	Tier   Tier
 	Reason string
 	// Name is the host name behind it, as far as a check needed one or has
-	// found one out. NameSure says that it is the one Flow itself had asked for,
-	// and not just one that was seen at the same address.
+	// found one out. NameSure says that it is that of the site Flow was made to
+	// reach, and not just one that was seen at the same address.
 	Name     string
 	NameSure bool
 }
@@ -68,6 +72,9 @@ const (
 	TierConfirmed Tier = "confirmed"
 	// TierBlock: a whole network widened by ClrBlockPromote.
 	TierBlock Tier = "block"
+	// TierNamed: redirected for cfg.ProvenTTL because it is an address of a known
+	// name. Nobody has connected to it yet; then it is TierProbation.
+	TierNamed Tier = "named"
 )
 
 // Why an Action happened, in the words the log and the list screen use.
@@ -86,6 +93,7 @@ const (
 	ReasonFrozen        = "frozen"          // ClrChecked: connections to it get stuck after the first packets
 	ReasonProven        = "proven"          // ClrChecked: on probation, and the direct path is of no use
 	ReasonWorksDirectly = "works-directly"  // ClrChecked: the direct path is fine
+	ReasonKnownName     = "known-name"      // ClrNamed: the site is known to be blocked
 
 	// ReasonQUICNoReply is no longer given to anything (see ClrFast); kept for
 	// what an agent of an older version still reports.
@@ -99,18 +107,22 @@ const (
 // path. reason is which detector fired (one of the Reason* constants). sure is
 // false when an outage would have looked the same: such an address goes on
 // probation just as well, but takes more to get confirmed (State.doubted).
-func promoteTest(cfg *Config, state *State, f Flow, now time.Time, reason string, sure bool) []Action {
+func promoteTest(cfg *Config, state *State, f directConn, now time.Time, reason string, sure bool) []Action {
 	i := protoIndex(f.L4Proto == 17)
 	state.Test[i].add(f.Dst, now, cfg.TestTTL)
 	state.Watch[i].remove(f.Dst)
 	helped := state.doubts[f.Dst].helped
 	// Two lost SYNs are no better than one, see ClrFast.
 	again := !helped.IsZero() && reason != ReasonFirstSYN
-	state.doubts[f.Dst] = doubt{begun: now, unsure: !sure, helped: helped, again: again}
+	d := doubt{begun: now, unsure: !sure, helped: helped, again: again}
+	if cfg.WANAddr != "" && f.RDst == cfg.WANAddr { // or it says nothing about the direct path
+		d.name = sureName(cfg, f)
+	}
+	state.doubts[f.Dst] = d
 	state.accuse(cfg, f, reason, now)
 	return []Action{
-		{Kind: ActionAddIP, IP: f.Dst, TTL: cfg.TestTTL, Flow: f, Tier: TierProbation, Reason: reason},
-		{Kind: ActionDeleteConntrack, Flow: f},
+		{Kind: ActionAddIP, IP: f.Dst, TTL: cfg.TestTTL, Flow: f.Flow, Tier: TierProbation, Reason: reason},
+		state.tear(f.Flow),
 	}
 }
 
@@ -138,8 +150,8 @@ func promoteTest(cfg *Config, state *State, f Flow, now time.Time, reason string
 // address is never confirmed on the strength of it (sure is false), the check may
 // clear it as often as it likes, and State.hasty keeps count of the mistakes.
 func ClrFast(cfg *Config, state *State, flows []Flow, now time.Time) []Action {
-	var actions []Action
 	state.look(cfg, flows, now)
+	actions := stragglers(cfg, state, now)
 	for _, f := range state.direct.seen {
 		if f.L4Proto != 6 || isExcludedDst(cfg, f.Dst) {
 			continue
@@ -160,10 +172,10 @@ func ClrFast(cfg *Config, state *State, flows []Flow, now time.Time) []Action {
 		case resetUnanswered(f.Flow):
 			reason, sure = ReasonClosedNoReply, true
 		}
-		if reason == "" || !candidateOK(state, f.Dst, now) || (reason == ReasonFirstSYN && !state.hasty.may(now)) {
+		if reason == "" || !candidateOK(state, f.Dst, now) || excludedSite(cfg, f) || (reason == ReasonFirstSYN && !state.hasty.may(now)) {
 			continue
 		}
-		actions = append(actions, promoteTest(cfg, state, f.Flow, now, reason, sure)...)
+		actions = append(actions, promoteTest(cfg, state, f, now, reason, sure)...)
 	}
 	return actions
 }
@@ -236,9 +248,9 @@ func ClrSoft(cfg *Config, state *State, flows []Flow, now time.Time) []Action {
 		}
 		switch {
 		case tcp && f.OP >= 5 && f.OB >= 1000 && f.RP <= 2 && silent(f.Flow):
-			if f.unanswered(cfg, now) && candidateOK(state, f.Dst, now) {
+			if f.unanswered(cfg, now) && candidateOK(state, f.Dst, now) && !excludedSite(cfg, f) {
 				sure := state.accepted(cfg, f, now) || state.witnessed(cfg, f)
-				actions = append(actions, promoteTest(cfg, state, f.Flow, now, ReasonTCPStall, sure)...)
+				actions = append(actions, promoteTest(cfg, state, f, now, ReasonTCPStall, sure)...)
 			}
 		case f.OP >= 8 && f.RP > 0:
 			actions = append(actions, lateStall(cfg, state, f, now)...)
@@ -280,10 +292,10 @@ func lateStall(cfg *Config, state *State, c directConn, now time.Time) []Action 
 		}
 		return nil
 	}
-	if c.due(cfg, now).Before(ends.Add(-cfg.WatchRetryBelow)) || c.abandoned(cfg, now) {
+	if c.due(cfg, now).Before(ends.Add(-cfg.WatchRetryBelow)) || c.abandoned(cfg, now) || excludedSite(cfg, c) {
 		return nil
 	}
-	return promoteTest(cfg, state, c.Flow, now, ReasonLateStall, state.witnessed(cfg, c))
+	return promoteTest(cfg, state, c, now, ReasonLateStall, state.witnessed(cfg, c))
 }
 
 // ClrJudge decides what became of the addresses in the redirect set: whether
@@ -321,6 +333,7 @@ func ClrJudge(cfg *Config, state *State, flows []Flow, now time.Time) []Action {
 	for _, n := range state.tunnel.news {
 		switch i, tier := state.tierOf(n.dst, now); tier {
 		case TierProbation:
+			actions = append(actions, state.used(cfg, n, now)...)
 			actions = append(actions, judgeTest(cfg, state, i, n, now)...)
 		case TierConfirmed:
 			actions = append(actions, judgeOK(cfg, state, i, n, now)...)
@@ -368,12 +381,24 @@ func judgeTest(cfg *Config, state *State, i int, n tunnelNews, now time.Time) []
 	return []Action{{Kind: ActionRemoveIP, IP: n.dst, Reason: ReasonJudgedFailed}}
 }
 
-// confirm moves dst from probation to the confirmed ones.
+// confirm moves dst from probation to the confirmed ones, and remembers the site.
+// Not if it was the site that has brought dst here: that would be going round in
+// circles. Nor if a check has found dst working lately: only the clients have
+// trouble with it then, and a check would go on to clear every new address.
 func (s *State) confirm(cfg *Config, i int, dst string, now time.Time) []Action {
+	d, c := s.doubts[dst], s.checks[dst]
 	s.drop(dst)
 	s.OK[i].add(dst, now, cfg.OKTTL)
 	s.OKSince[i][dst] = now // AR-05: see judgeOK's own doc comment
-	return []Action{{Kind: ActionAddIP, IP: dst, TTL: cfg.OKTTL, Tier: TierConfirmed, Reason: ReasonJudgedGood, Name: s.checks[dst].name}}
+	name := c.name
+	if name == "" {
+		name = d.name
+	}
+	actions := []Action{{Kind: ActionAddIP, IP: dst, TTL: cfg.OKTTL, Tier: TierConfirmed, Reason: ReasonJudgedGood, Name: name}}
+	if !d.byName && now.Sub(c.cleared) >= clearedFor {
+		actions = append(actions, s.learn(cfg, d.name, now)...)
+	}
+	return actions
 }
 
 // judgeOK judges a confirmed address. It is dropped only for silence that the
@@ -554,10 +579,22 @@ func ClrBlockPromote(cfg *Config, state *State, now time.Time) []Action {
 // the operator's list is swept -- the Russian-range veto is a classification
 // gate and never took entries back, which this does not change.
 func ClrPurgeExcluded(cfg *Config, state *State, now time.Time) []Action {
-	if cfg.UserExcluded == nil && cfg.UserExcludedOverlap == nil {
+	if cfg.UserExcluded == nil && cfg.UserExcludedOverlap == nil && cfg.UserExcludedName == nil {
 		return nil
 	}
 	var actions []Action
+	for name := range state.names {
+		if excludedName(cfg, name) {
+			actions = append(actions, state.forget(name, ReasonExcluded)...)
+		}
+	}
+	// siteExcluded: an address goes with its site, if that is known.
+	siteExcluded := func(addr string) bool {
+		if c := state.checks[addr]; c.nameSure && excludedName(cfg, c.name) {
+			return true
+		}
+		return excludedName(cfg, state.doubts[addr].name)
+	}
 	done := map[string]bool{}
 	take := func(entry string) {
 		if done[entry] {
@@ -567,11 +604,6 @@ func ClrPurgeExcluded(cfg *Config, state *State, now time.Time) []Action {
 		actions = append(actions,
 			Action{Kind: ActionRemoveIP, IP: entry, Reason: ReasonExcluded},
 			Action{Kind: ActionDeleteConntrackDst, IP: entry, Reason: ReasonExcluded})
-	}
-	for addr := range state.checks {
-		if userExcludedDst(cfg, addr) {
-			delete(state.checks, addr)
-		}
 	}
 	for i := 0; i < 2; i++ {
 		// Watch and Cooldown entries were never in the ipset: drop them so
@@ -585,7 +617,7 @@ func ClrPurgeExcluded(cfg *Config, state *State, now time.Time) []Action {
 		}
 		for _, set := range []ttlSet{state.Test[i], state.OK[i]} {
 			for addr := range set {
-				if !userExcludedDst(cfg, addr) {
+				if !userExcludedDst(cfg, addr) && !siteExcluded(addr) {
 					continue
 				}
 				if set.has(addr, now) {
@@ -603,6 +635,11 @@ func ClrPurgeExcluded(cfg *Config, state *State, now time.Time) []Action {
 				take(block)
 			}
 			delete(state.Blocks[i], block)
+		}
+	}
+	for addr := range state.checks {
+		if userExcludedDst(cfg, addr) || siteExcluded(addr) {
+			delete(state.checks, addr)
 		}
 	}
 	return actions

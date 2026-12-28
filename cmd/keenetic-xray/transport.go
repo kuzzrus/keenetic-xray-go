@@ -114,6 +114,7 @@ func printTransport(cfg *config.Config) {
 		fmt.Printf("адаптивная маршрутизация: вкл — порт :%d, TTL подтверждённых адресов %s, известных диапазонов %d\n",
 			cfg.AdaptiveRoute.EffectivePort(), cfg.AdaptiveRoute.EffectiveOKTTL(), knownranges.CurrentLen())
 		fmt.Println("  " + cfg.AdaptiveRoute.DirectCheckRU())
+		fmt.Println("  " + cfg.AdaptiveRoute.NamesRU())
 	} else {
 		fmt.Println("адаптивная маршрутизация: выкл")
 	}

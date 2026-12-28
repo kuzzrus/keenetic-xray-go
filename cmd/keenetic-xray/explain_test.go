@@ -247,6 +247,43 @@ func TestExplain_ExclusionsAndRussianRangesKeepAnAddressDirect(t *testing.T) {
 	mustHave(t, out, "Итог: напрямую: ни один список не покрывает, адаптивка этот адрес не заворачивала")
 }
 
+func TestExplain_ExcludedSite(t *testing.T) {
+	env := explainTestEnv()
+	env.exclusions = exclusionsFrom(t, "example.com\n")
+	env.sites = []adaptiveroute.KnownSite{{Name: "www.example.com", Proven: time.Now()}} // before the daemon has got to it
+	env.resolve = resolvesTo("198.51.100.1")
+	out := explainText(t, env, "www.example.com")
+	mustHave(t, out,
+		"Исключения: сайт в списке исключений (example.com) — адаптивка его не трогает",
+		"L7 (по имени): не трогает — сайт в списке исключений",
+		"Итог: напрямую: сайт в вашем списке исключений (example.com)")
+	mustNotHave(t, out, "Сайт не открывается?", "Память на сайты")
+	mustNotHave(t, explainText(t, env, "notexample.com"), "Исключения:", "в вашем списке исключений")
+
+	// Another site lives at the same address.
+	env.members = func(context.Context) ([]adaptiveroute.Member, error) {
+		return []adaptiveroute.Member{{Addr: "198.51.100.1", Left: time.Hour, HasTimeout: true}}, nil
+	}
+	mustHave(t, explainText(t, env, "www.example.com"), "Итог: в туннель: адаптивный набор", "хотя сайт в вашем списке исключений (example.com)", "исключите и сам адрес")
+}
+
+func TestExplain_RememberedSite(t *testing.T) {
+	env := explainTestEnv()
+	env.sites = []adaptiveroute.KnownSite{{Name: "blocked.example", Proven: time.Now().Add(-3*time.Hour - time.Second)}}
+	env.resolve = resolvesTo("198.51.100.1")
+	out := explainText(t, env, "blocked.example")
+	mustHave(t, out,
+		"Память на сайты: заблокирован, проверено 3ч назад",
+		"Итог: в туннель: адаптивка помнит, что сайт заблокирован")
+	mustNotHave(t, out, "Сайт не открывается?")
+	mustNotHave(t, explainText(t, env, "www.blocked.example"), "Память на сайты", "помнит")
+
+	env.ruRange = func(string) (string, bool) { return "5.8.0.0/16", true }
+	mustHave(t, explainText(t, env, "blocked.example"), "Итог: напрямую: российский диапазон")
+	env.cfg.AdaptiveRoute.Enabled = false
+	mustNotHave(t, explainText(t, env, "blocked.example"), "Память на сайты", "помнит")
+}
+
 func TestExplain_NothingFoundForAName_HintsWhatToDo(t *testing.T) {
 	env := explainTestEnv()
 	env.resolve = resolvesTo("198.51.100.1")

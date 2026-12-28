@@ -350,8 +350,14 @@ switch turns on is decided on the router (`RouterHandler.adaptiveRouteOn`): the
 packages it needs, the redirect, and L7 SNI too if the firmware has the NFLOG
 modules -- one command, at most one restart. An agent from before v0.32.136 turns
 on adaptive routing alone. `⚙️ Дополнительно` holds the rest (TTL, block size,
-width cap, direct check, the L7/QUIC screen, flush, the SSH commands); its buttons
-answer on the same screen, not on the router card.
+width cap, direct check, the memory for sites, the L7/QUIC screen, flush, the SSH
+commands); its buttons answer on the same screen, not on the router card.
+
+`🔖 Сайты в памяти` (`adxM:`, in `📋 Что в туннеле`) lists the sites that the
+router remembers as blocked (`adrt_names`; with `on` / `off` it is the switch,
+`adnam:`). An agent that has this memory adds a `#sites` line to `adrt_list`, and
+only then does the card of an address offer `🚫 Исключить сайт` (`adxE:…:s`): older
+ones can exclude addresses only.
 
 `📍 Маршруты` (`rtm:`) opens a screen for named DNS-route lists
 (KeeneticOS 5.0+): `➕ Добавить` / `➖ Убрать` start a two-step wizard

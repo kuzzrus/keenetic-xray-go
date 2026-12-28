@@ -1,6 +1,7 @@
 package adaptiveroute
 
 import (
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -42,6 +43,9 @@ const (
 	EventCleared
 	// EventUnclear: ... or could not tell.
 	EventUnclear
+	// EventNamed: somebody went to a site that is remembered as blocked, straight
+	// through the tunnel. Counted as an EventProbation as well.
+	EventNamed
 	// The bot and the router count on the order (parseCounts): new ones go last.
 	numEvents
 )
@@ -72,6 +76,7 @@ var stats struct {
 	total   Counts
 	buckets map[int64]*Counts // keyed by unix/600
 	notes   map[string]Note
+	sites   []KnownSite
 
 	// dirty: something changed since the last SnapshotIfDirty wrote the
 	// snapshot file; lastWrite: when that was.
@@ -87,6 +92,7 @@ func resetStats() {
 	stats.total = Counts{}
 	stats.buckets = map[int64]*Counts{}
 	stats.notes = map[string]Note{}
+	stats.sites = nil
 	stats.dirty = false
 	stats.lastWrite = time.Time{}
 	stats.mu.Unlock()
@@ -129,13 +135,14 @@ func RecordEvent(ev Event, at time.Time) {
 type StatsSnapshot struct {
 	Since            time.Time
 	Total, Hour, Day Counts
+	Sites            int // how many are remembered (KnownSites)
 }
 
 // Stats returns the current counters.
 func Stats(now time.Time) StatsSnapshot {
 	stats.mu.Lock()
 	defer stats.mu.Unlock()
-	s := StatsSnapshot{Since: stats.since, Total: stats.total}
+	s := StatsSnapshot{Since: stats.since, Total: stats.total, Sites: len(stats.sites)}
 	cur := bucketKey(now)
 	for k, b := range stats.buckets {
 		age := cur - k
@@ -152,13 +159,14 @@ func Stats(now time.Time) StatsSnapshot {
 	return s
 }
 
-// The tiers a Note can carry. The first three are the classifier's own
+// The tiers a Note can carry. The first four are the classifier's own
 // (classifier.Tier); l7sni is the other way into the redirect set: an address
 // the SNI/Host capture matched against the operator's routes lists.
 const (
 	TierProbation = "probation"
 	TierConfirmed = "confirmed"
 	TierBlock     = "block"
+	TierNamed     = "named"
 	TierL7SNI     = "l7sni"
 )
 
@@ -181,7 +189,7 @@ type Note struct {
 	Client string // LAN source of the triggering flow, "" when unknown
 	Proto  string // "tcp" | "udp", "" when unknown
 	DPort  uint
-	Host   string // the hostname the address was matched by (l7sni), or checked under
+	Host   string // the hostname the address was matched by (l7sni, named), or checked under
 	At     time.Time
 }
 
@@ -259,6 +267,31 @@ func ForgetNote(addr string) {
 		stats.dirty = true
 	}
 	stats.mu.Unlock()
+}
+
+// KnownSite is a site that has turned out to be blocked and is remembered by
+// name, see internal/classifier's names.go.
+type KnownSite struct {
+	Name   string    `json:"name"`
+	Proven time.Time `json:"proven"` // the latest time
+}
+
+// SetKnownSites replaces the list of them. The classify loop calls it now and
+// then, whether something has changed or not.
+func SetKnownSites(sites []KnownSite) {
+	stats.mu.Lock()
+	defer stats.mu.Unlock()
+	same := func(a, b KnownSite) bool { return a.Name == b.Name && a.Proven.Equal(b.Proven) }
+	if !slices.EqualFunc(sites, stats.sites, same) {
+		stats.sites, stats.dirty = slices.Clone(sites), true
+	}
+}
+
+// KnownSites are the sites that are remembered, the ones proven last first.
+func KnownSites() []KnownSite {
+	stats.mu.Lock()
+	defer stats.mu.Unlock()
+	return slices.Clone(stats.sites)
 }
 
 // allNotes returns a copy of every remembered note, oldest first.

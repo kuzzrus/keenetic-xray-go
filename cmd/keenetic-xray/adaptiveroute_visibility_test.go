@@ -269,13 +269,13 @@ func TestSummaryLineFor(t *testing.T) {
 	var h adaptiveroute.Counts
 	h[adaptiveroute.EventProbation], h[adaptiveroute.EventConfirmed], h[adaptiveroute.EventLapsed] = 5, 2, 3
 	line, ok := summaryLineFor(h)
-	want := "adaptive-route: last hour: 5 probations -> 2 confirmed, 3 lapsed without a verdict, 0 failed; 0 subnets widened, 0 excluded; 0 checked directly: 0 frozen, 0 taken back, 0 unclear"
+	want := "adaptive-route: last hour: 5 probations -> 2 confirmed, 3 lapsed without a verdict, 0 failed; 0 subnets widened, 0 excluded; 0 checked directly: 0 frozen, 0 taken back, 0 unclear; 0 to remembered sites"
 	if !ok || line != want {
 		t.Errorf("summary = %q, %v\nwant      %q", line, ok, want)
 	}
 	h[adaptiveroute.EventFailed], h[adaptiveroute.EventBlock], h[adaptiveroute.EventExcluded] = 1, 2, 4
-	h[adaptiveroute.EventCheck], h[adaptiveroute.EventFrozen], h[adaptiveroute.EventCleared], h[adaptiveroute.EventUnclear] = 20, 6, 7, 8
-	if line, _ := summaryLineFor(h); !strings.HasSuffix(line, "1 failed; 2 subnets widened, 4 excluded; 20 checked directly: 6 frozen, 7 taken back, 8 unclear") {
+	h[adaptiveroute.EventCheck], h[adaptiveroute.EventFrozen], h[adaptiveroute.EventCleared], h[adaptiveroute.EventUnclear], h[adaptiveroute.EventNamed] = 20, 6, 7, 8, 3
+	if line, _ := summaryLineFor(h); !strings.HasSuffix(line, "1 failed; 2 subnets widened, 4 excluded; 20 checked directly: 6 frozen, 7 taken back, 8 unclear; 3 to remembered sites") {
 		t.Errorf("summary = %q", line)
 	}
 }
@@ -447,5 +447,24 @@ func TestTransportAdaptive_NewSubcommandsAreDispatched(t *testing.T) {
 	}
 	if err := transportAdaptive(cfg, []string{"bogus"}); err == nil || !strings.Contains(err.Error(), "exclude") {
 		t.Errorf("unknown subcommand = %v, want a usage that names the new ones", err)
+	}
+}
+
+// An address that is redirected only because of its site, and that nobody has
+// used yet, is still that after a restart.
+func TestSeedAdaptiveNotes_WaitingForItsSite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	until := time.Now().Add(20 * time.Minute).Format(time.RFC3339Nano)
+	if err := os.WriteFile(path, []byte(`{"Version":2,"Test":[{"198.51.100.75":"`+until+`"},{}],"Unused":{"198.51.100.75":"www.site.example"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state, err := classifier.LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { adaptiveroute.ForgetNote("198.51.100.75") })
+	seedAdaptiveNotes(state, time.Now())
+	if n, ok := adaptiveroute.LookupNote("198.51.100.75"); !ok || n.Tier != adaptiveroute.TierNamed || n.Host != "www.site.example" {
+		t.Errorf("note = %+v, %v", n, ok)
 	}
 }

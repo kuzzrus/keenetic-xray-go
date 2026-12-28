@@ -118,7 +118,7 @@ func TestAdaptiveScreen_IsOnTheRouterCard(t *testing.T) {
 
 func TestAdaptiveMore_HasTheSettings(t *testing.T) {
 	cb := callbacks(adaptiveMoreKB("home"))
-	for _, want := range []string{"adttl:home:6", "adblk:home:-1", "adwid:home:18", "adchk:home:on", "adchk:home:off",
+	for _, want := range []string{"adttl:home:6", "adblk:home:-1", "adwid:home:18", "adchk:home:on", "adchk:home:off", "adnam:home:on", "adnam:home:off",
 		"adxQ:home", "act:adrt_flush:home", "adxA:home", "adrt:home"} {
 		if !cb[want] {
 			t.Errorf("no button %q: %v", want, cb)
@@ -128,7 +128,7 @@ func TestAdaptiveMore_HasTheSettings(t *testing.T) {
 		t.Errorf("the L7 switches have their own screen: %v", cb)
 	}
 	text := adaptiveMoreText("home", "")
-	for _, want := range []string{"TTL", "Блок", "Потолок", "Проверка напрямую", "L7 SNI и QUIC", "Очистить список",
+	for _, want := range []string{"TTL", "Блок", "Потолок", "Проверка напрямую", "Помнить сайты", "L7 SNI и QUIC", "Очистить список",
 		"transport adaptive list", "explain", "/why home"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("the text lacks %q", want)
@@ -142,9 +142,14 @@ func TestAdaptiveMore_HasTheSettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	stats := sampleStats()
+	stats.Sites = 512
+	for i := range stats.Hour {
+		stats.Hour[i], stats.Day[i] = 1000, 10000
+	}
 	show += "\nLAN: br0 (192.168.100.0/24)\n" + adaptiveShowNoRule + " (нужны 🩺 Doctor/реконсиляция)" +
 		"\nQUIC (UDP/443): правило не поставилось (" + strings.Repeat("x", 200) + ") — к таким адресам QUIC ждёт таймаут клиента" +
-		adaptiveActivityText(adaptiveroute.Tally{Total: 512, Probation: 100, Confirmed: 200, Block: 12, L7SNI: 100, Unknown: 100}, sampleStats(), 512)
+		adaptiveActivityText(adaptiveroute.Tally{Total: 612, Probation: 100, Confirmed: 200, Block: 12, L7SNI: 100, Named: 100, Unknown: 100}, stats, 512)
 	if n := len([]rune(adaptiveMoreText(strings.Repeat("a", maxRouterIDLen), show))); n > telegramTextLimit-100 {
 		t.Errorf("⚙️ Дополнительно is %d runes with the router's answer on top, limit %d", n, telegramTextLimit)
 	}
@@ -265,6 +270,7 @@ func TestTelegramBot_AdaptiveSettingsStayOnTheirScreen(t *testing.T) {
 		{"adblk:home:-1", ActionAdaptiveRouteSetBlockThreshold, []string{"-1"}, "укрупнение блоков отключено"},
 		{"adwid:home:20", ActionAdaptiveRouteSetKnownRangeWidth, []string{"20"}, "потолок расширения блока: /20"},
 		{"adchk:home:off", ActionAdaptiveRouteSetCheck, []string{"off"}, "проверка прямого пути: выкл"},
+		{"adnam:home:off", ActionAdaptiveRouteNames, []string{"off"}, "память на сайты: выкл"},
 		{"act:adrt_flush:home", ActionAdaptiveRouteFlush, nil, "Список перенаправляемых адресов очищен"},
 	}
 	var answers []Result
@@ -309,7 +315,7 @@ func TestTelegramBot_LateAdaptiveStateDoesNotRedrawAScreenTheOperatorLeft(t *tes
 
 func TestTelegramBot_AdaptiveButtonsOfAnUnknownRouter(t *testing.T) {
 	fake, store, msgID := adaptiveBot(t, time.Second)
-	for _, data := range []string{"adrt:nope", "act:adrt_on:nope", "adttl:nope:6", "adxA:nope"} {
+	for _, data := range []string{"adrt:nope", "act:adrt_on:nope", "adttl:nope:6", "adxA:nope", "adxM:nope"} {
 		fake.pushCallback(1, msgID, "help")
 		fake.waitForText(t, 1, msgID, "/add_router")
 		fake.pushCallback(1, msgID, data)

@@ -1,6 +1,7 @@
 package classifier
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -18,8 +19,8 @@ const stateVersion = 2
 // nothing keeping track of them.
 var ErrOldState = errors.New("classifier state was judged by an older version")
 
-// persistedState is State's on-disk shape. Only Test/OK/Cooldown carry
-// over a restart -- Watch is short-lived, SOFT-pass-scoped bookkeeping
+// persistedState is State's on-disk shape. Only Test/OK/Cooldown and the known
+// names carry over a restart -- Watch is short-lived, SOFT-pass-scoped bookkeeping
 // not worth persisting: a missed late-stall confirmation right after a
 // restart just means the next SOFT pass starts a fresh watch window,
 // costing at most one extra WatchTTL before catching it again. Blocks
@@ -31,16 +32,26 @@ var ErrOldState = errors.New("classifier state was judged by an older version")
 type persistedState struct {
 	Version            int
 	Test, OK, Cooldown [2]ttlSet
+	Names              map[string]KnownName `json:",omitempty"`
+	Unused             map[string]string    `json:",omitempty"` // the site by address, for those in Test that ClrNamed has put there
 }
 
 // SaveState writes state's Test/OK/Cooldown sets to path as JSON,
 // atomically (temp file + rename, same convention as config.Save) so a
 // crash mid-write never leaves a corrupt file.
 func SaveState(path string, state *State) error {
-	ps := persistedState{Version: stateVersion, Test: state.Test, OK: state.OK, Cooldown: state.Cooldown}
+	ps := persistedState{Version: stateVersion, Test: state.Test, OK: state.OK, Cooldown: state.Cooldown, Names: state.names, Unused: map[string]string{}}
+	for addr := range state.Test[0] {
+		if site := state.WaitingFor(addr); site != "" {
+			ps.Unused[addr] = site
+		}
+	}
 	data, err := json.MarshalIndent(ps, "", "  ")
 	if err != nil {
 		return err
+	}
+	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, data) {
+		return nil // all quiet, and the file is on a flash memory
 	}
 	tmp := path + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
@@ -76,6 +87,14 @@ func LoadState(path string) (*State, error) {
 		copyLive(state.Test[i], ps.Test[i], now)
 		copyLive(state.OK[i], ps.OK[i], now)
 		copyLive(state.Cooldown[i], ps.Cooldown[i], now)
+	}
+	for name, k := range ps.Names {
+		state.names[name] = k // KnownNames knows how long they are good for
+	}
+	for addr, site := range ps.Unused {
+		if state.Test[0].has(addr, now) {
+			state.doubts[addr] = waitingFor(site, now)
+		}
 	}
 	return state, nil
 }

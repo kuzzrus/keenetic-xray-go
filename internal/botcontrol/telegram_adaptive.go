@@ -32,11 +32,11 @@ type adaptiveListEntry struct {
 // adaptiveListData is the parsed answer: the counts and counters of the
 // header lines, then the entries in the router's display order.
 type adaptiveListData struct {
-	total, probation, confirmed, block, l7sni, unknown int
-	hour, day, all                                     adaptiveroute.Counts
-	since                                              time.Time
-	excluded                                           int
-	entries                                            []adaptiveListEntry
+	tally    adaptiveroute.Tally
+	stats    adaptiveroute.StatsSnapshot
+	excluded int
+	bySite   bool // the router can exclude a site, not just addresses
+	entries  []adaptiveListEntry
 }
 
 // adaptiveMenu is what the bot last showed one chat on these screens.
@@ -75,24 +75,32 @@ func parseAdaptiveList(out string) adaptiveListData {
 			switch f[0] {
 			case "#n":
 				if len(f) >= 7 {
-					d.total, d.probation, d.confirmed = atoiOr(f[1], 0), atoiOr(f[2], 0), atoiOr(f[3], 0)
-					d.block, d.l7sni, d.unknown = atoiOr(f[4], 0), atoiOr(f[5], 0), atoiOr(f[6], 0)
+					d.tally.Total, d.tally.Probation, d.tally.Confirmed = atoiOr(f[1], 0), atoiOr(f[2], 0), atoiOr(f[3], 0)
+					d.tally.Block, d.tally.L7SNI, d.tally.Unknown = atoiOr(f[4], 0), atoiOr(f[5], 0), atoiOr(f[6], 0)
+				}
+				if len(f) >= 8 {
+					d.tally.Named = atoiOr(f[7], 0)
 				}
 			case "#hour":
-				d.hour = parseCounts(f[1:])
+				d.stats.Hour = parseCounts(f[1:])
 			case "#day":
-				d.day = parseCounts(f[1:])
+				d.stats.Day = parseCounts(f[1:])
 			case "#total":
-				d.all = parseCounts(f[1:])
+				d.stats.Total = parseCounts(f[1:])
 			case "#since":
 				if len(f) >= 2 {
 					if n := atoiOr(f[1], 0); n > 0 {
-						d.since = time.Unix(int64(n), 0)
+						d.stats.Since = time.Unix(int64(n), 0)
 					}
 				}
 			case "#excl":
 				if len(f) >= 2 {
 					d.excluded = atoiOr(f[1], 0)
+				}
+			case "#sites": // from v0.32.138 on, and those can do the rest as well
+				d.bySite = true
+				if len(f) >= 2 {
+					d.stats.Sites = atoiOr(f[1], 0)
 				}
 			}
 			continue
@@ -224,10 +232,8 @@ func adaptiveListScreenText(id string, d adaptiveListData, page int, head string
 	}
 	fmt.Fprintf(&b, "📋 Что в туннеле — %s\n\nЗдесь адреса, которые роутер нашёл сам или узнал по имени. "+
 		"Остальное из ваших списков маршрутов идёт в туннель отдельно.\n", id)
-	t := adaptiveroute.Tally{Total: d.total, Probation: d.probation, Confirmed: d.confirmed, Block: d.block, L7SNI: d.l7sni, Unknown: d.unknown}
-	st := adaptiveroute.StatsSnapshot{Since: d.since, Total: d.all, Hour: d.hour, Day: d.day}
-	b.WriteString(adaptiveActivityText(t, st, d.excluded))
-	b.WriteString("\n\n🧪 проба · ✅ подтверждён · 🌐 подсеть · 🔍 по имени · ❔ без пометки\n")
+	b.WriteString(adaptiveActivityText(d.tally, d.stats, d.excluded))
+	b.WriteString("\n\n🧪 проба · ✅ подтверждён · 🌐 подсеть · 🔍 по имени · 🔖 по памяти · ❔ без пометки\n")
 
 	if len(d.entries) == 0 {
 		b.WriteString("\nСписок пуст — сейчас ничего не перенаправляется.")
@@ -235,8 +241,8 @@ func adaptiveListScreenText(id string, d adaptiveListData, page int, head string
 	}
 	_, from, to := pageBounds(len(d.entries), adaptiveListPageSize, page)
 	of := fmt.Sprintf("%d", len(d.entries))
-	if d.total > len(d.entries) {
-		of = fmt.Sprintf("%d (показаны первые %d)", d.total, len(d.entries))
+	if d.tally.Total > len(d.entries) {
+		of = fmt.Sprintf("%d (показаны первые %d)", d.tally.Total, len(d.entries))
 	}
 	fmt.Fprintf(&b, "\nАдреса %d–%d из %s:", from+1, to, of)
 	for i := from; i < to; i++ {
@@ -270,6 +276,9 @@ func adaptiveListKB(id string, d adaptiveListData, page int) inlineKeyboard {
 		}
 		rows = append(rows, nav)
 	}
+	if d.stats.Sites > 0 {
+		rows = append(rows, []inlineButton{{Text: fmt.Sprintf("🔖 Сайты в памяти (%d)", d.stats.Sites), CallbackData: "adxM:" + id}})
+	}
 	rows = append(rows,
 		[]inlineButton{
 			{Text: fmt.Sprintf("🚫 Исключения (%d)", d.excluded), CallbackData: "adxX:" + id},
@@ -291,11 +300,14 @@ func adaptiveTierNote(tier string) string {
 		return "Подсеть: в ней набралось несколько подтверждённых адресов, и её забрали в туннель целиком."
 	case adaptiveroute.TierL7SNI:
 		return "По имени: домен из твоих списков маршрутов, увиденный в TLS/HTTP."
+	case adaptiveroute.TierNamed:
+		return "По памяти: сайт уже был заблокирован, поэтому его новый адрес попал в список заранее. " +
+			"К нему ещё никто не обращался; не понадобится — исчезнет из списка сам."
 	}
 	return "Без пометки: демон не видел, как этот адрес попал в список (перезапуск демона или добавлено не им)."
 }
 
-func adaptiveItemText(e adaptiveListEntry) string {
+func adaptiveItemText(e adaptiveListEntry, bySite bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "🎯 %s\n\n%s %s", e.addr, adaptiveroute.TierIcon(e.tier), adaptiveroute.TierLabel(e.tier))
 	if e.leftSec >= 0 {
@@ -316,6 +328,9 @@ func adaptiveItemText(e adaptiveListEntry) string {
 	b.WriteString("\n\nЕсли этот адрес не должен идти через туннель — исключи его. Он больше не попадёт в перенаправление " +
 		"ни по классификатору, ни по l7sni, а открытые соединения к нему оборвутся и переподключатся напрямую. " +
 		"Вернуть можно на экране 🚫 Исключения.")
+	if bySite && e.host != "" {
+		b.WriteString("\n\nСайт можно исключить и целиком: тогда он пойдёт напрямую, какой бы адрес у него ни был.")
+	}
 	return b.String()
 }
 
@@ -332,7 +347,15 @@ func adaptiveNet24(addr string) (string, bool) {
 	return fmt.Sprintf("%d.%d.%d.0/24", v4[0], v4[1], v4[2]), true
 }
 
-func adaptiveItemKB(id string, idx int, e adaptiveListEntry) inlineKeyboard {
+// clip shortens s to n characters.
+func clip(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n-1]) + "…"
+	}
+	return s
+}
+
+func adaptiveItemKB(id string, idx int, e adaptiveListEntry, bySite bool) inlineKeyboard {
 	label := "🚫 Исключить адрес"
 	if strings.Contains(e.addr, "/") {
 		label = "🚫 Исключить подсеть"
@@ -340,6 +363,9 @@ func adaptiveItemKB(id string, idx int, e adaptiveListEntry) inlineKeyboard {
 	rows := [][]inlineButton{{{Text: label, CallbackData: fmt.Sprintf("adxE:%s:%d:a", id, idx)}}}
 	if n24, ok := adaptiveNet24(e.addr); ok {
 		rows = append(rows, []inlineButton{{Text: "🚫 Исключить всю " + n24, CallbackData: fmt.Sprintf("adxE:%s:%d:n", id, idx)}})
+	}
+	if bySite && e.host != "" {
+		rows = append(rows, []inlineButton{{Text: "🚫 Исключить сайт " + clip(e.host, 40), CallbackData: fmt.Sprintf("adxE:%s:%d:s", id, idx)}})
 	}
 	rows = append(rows, []inlineButton{{Text: "⬅️ К списку", CallbackData: "adxO:" + id}})
 	return inlineKeyboard{InlineKeyboard: rows}
@@ -351,13 +377,13 @@ func adaptiveExcludedText(id string, entries []string, skipped, page int, head s
 		b.WriteString(head + "\n\n")
 	}
 	fmt.Fprintf(&b, "🚫 Исключения — %s\n\n", id)
-	b.WriteString("Эти адреса и сети адаптивная маршрутизация не перенаправляет никогда: ни по классификатору, ни по l7sni.")
+	b.WriteString("Эти адреса, сети и сайты адаптивная маршрутизация не перенаправляет никогда: ни по классификатору, ни по l7sni.")
 	if skipped > 0 {
 		fmt.Fprintf(&b, "\n⚠️ В файле adaptive-exclude.txt строк, которые не удалось разобрать: %d — они игнорируются.", skipped)
 	}
 	if len(entries) == 0 {
 		b.WriteString("\n\nСписок пуст. Добавить адрес можно из карточки на экране «Что в туннеле» " +
-			"или командой `transport adaptive exclude <ip|сеть>`.")
+			"или командой `transport adaptive exclude <ip|сеть|сайт>`.")
 		return b.String()
 	}
 	_, from, to := pageBounds(len(entries), adaptiveExclPageSize, page)
@@ -365,7 +391,7 @@ func adaptiveExcludedText(id string, entries []string, skipped, page int, head s
 	for i := from; i < to; i++ {
 		fmt.Fprintf(&b, "\n%d. %s", i+1, entries[i])
 	}
-	b.WriteString("\n\nНажми номер — запись вернётся в игру: классификатор снова сможет ловить этот адрес.")
+	b.WriteString("\n\nНажми номер — запись вернётся в игру: классификатор снова сможет её ловить.")
 	return b.String()
 }
 
@@ -487,6 +513,17 @@ func (b *TelegramBot) adaptiveMutate(ctx context.Context, chatID int64, msgID in
 	}()
 }
 
+// showAdaptiveNames shows which sites the router remembers.
+func (b *TelegramBot) showAdaptiveNames(ctx context.Context, chatID int64, msgID int, id string) {
+	kb := inlineKeyboard{InlineKeyboard: [][]inlineButton{
+		{{Text: "🔄 Обновить", CallbackData: "adxM:" + id}, {Text: "⬅️ К списку", CallbackData: "adxO:" + id}},
+	}}
+	title := "🔖 Сайты в памяти — " + id + "\n\n"
+	b.runAndRedraw(ctx, chatID, msgID, id, ActionAdaptiveRouteNames, nil, title+"⏳ загружаю…", kb, func(res *Result) {
+		b.editMessageText(ctx, chatID, msgID, title+answerHead(res), kb)
+	})
+}
+
 // handleAdaptiveCallback routes every adx* button of the two screens.
 // Returns false if data is not one of ours.
 func (b *TelegramBot) handleAdaptiveCallback(ctx context.Context, cb tgCallbackQuery, data string) bool {
@@ -524,7 +561,7 @@ func (b *TelegramBot) handleAdaptiveCallback(ctx context.Context, cb tgCallbackQ
 			return true
 		}
 		e := m.list.entries[idx]
-		b.editCB(ctx, cb, adaptiveItemText(e), adaptiveItemKB(id, idx, e))
+		b.editCB(ctx, cb, adaptiveItemText(e, m.list.bySite), adaptiveItemKB(id, idx, e, m.list.bySite))
 	case strings.HasPrefix(data, "adxE:"): // exclude an entry
 		parts := strings.Split(strings.TrimPrefix(data, "adxE:"), ":")
 		if len(parts) != 3 {
@@ -539,15 +576,28 @@ func (b *TelegramBot) handleAdaptiveCallback(ctx context.Context, cb tgCallbackQ
 			return true
 		}
 		target := m.list.entries[idx].addr
-		if mode == "n" {
+		switch mode {
+		case "n":
 			n24, ok := adaptiveNet24(target)
 			if !ok {
 				b.editCB(ctx, cb, "для этой записи /24 не применима", adaptiveBackKB(id))
 				return true
 			}
 			target = n24
+		case "s":
+			if target = m.list.entries[idx].host; target == "" {
+				b.editCB(ctx, cb, "имя сайта у этой записи не известно", adaptiveBackKB(id))
+				return true
+			}
 		}
 		b.adaptiveMutate(ctx, chatID, msgID, id, ActionAdaptiveRouteExclude, []string{target}, b.showAdaptiveList)
+	case strings.HasPrefix(data, "adxM:"): // the sites that the router remembers
+		id := strings.TrimPrefix(data, "adxM:")
+		if !b.Store.HasRouter(id) {
+			b.editCB(ctx, cb, "нет такого роутера: "+id, b.routersListKB())
+			return true
+		}
+		b.showAdaptiveNames(ctx, chatID, msgID, id)
 	case strings.HasPrefix(data, "adxX:"): // open the exclusions screen
 		id := strings.TrimPrefix(data, "adxX:")
 		if !b.Store.HasRouter(id) {

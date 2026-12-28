@@ -130,6 +130,10 @@ func TestL7SNISnapshot_VetoWins(t *testing.T) {
 			t.Errorf("matchesName(%q) = %v, want %v", host, got, want)
 		}
 	}
+	snap.excluded = exclusionsFrom(t, "www.youtube.com\n")
+	if snap.matchesName("www.youtube.com") || snap.matchesName("m.www.youtube.com") || !snap.matchesName("cdn.example.com") {
+		t.Error("a site that the operator has excluded, and only that one, should be left alone")
+	}
 	if !snap.hasNames() || (l7sniSnapshot{}).hasNames() {
 		t.Error("hasNames: a snapshot with names says no, or an empty one says yes")
 	}

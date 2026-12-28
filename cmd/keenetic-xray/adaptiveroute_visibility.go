@@ -238,6 +238,12 @@ func applyExclusionChange(ctx context.Context, cfg *classifier.Config, state *cl
 	if err != nil {
 		logf("adaptive-route: sweeping excluded entries from the redirect set: %v", err)
 	}
+	// The sweep, whether this one or that of whoever has changed the list, goes by
+	// the notes. They may have a name for an address that the classifier is not
+	// sure enough of to go by.
+	if members, err := adaptiveroute.Members(sctx, adaptiveRouteIPSet); err == nil {
+		state.DropMissing(members)
+	}
 }
 
 // --- CLI: transport adaptive list | excluded | exclude | include ---

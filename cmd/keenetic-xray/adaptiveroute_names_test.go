@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -544,5 +545,54 @@ func TestTransportAdaptiveNames(t *testing.T) {
 		if strings.Contains(got, "a.example") || strings.Contains(got, "Сайтов в памяти") {
 			t.Errorf("%s:\n%s", what, got)
 		}
+	}
+}
+
+// The bot shows a name for an address that is no more than a guess, and the
+// operator excludes that site.
+func TestApplyExclusionChange_GuessedName(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a shell script in place of ipset")
+	}
+	const addr, other = "198.51.100.91", "198.51.100.92"
+	dir := t.TempDir()
+	set := filepath.Join(dir, "set")
+	script := `#!/bin/sh
+case "$1" in
+list) sed "s/^/add $2 /" "` + set + `" ;;
+del) grep -v "^$3 " "` + set + `" > "` + set + `.new"; mv "` + set + `.new" "` + set + `" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(dir, "ipset"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(set, []byte(addr+" timeout 900\n"+other+" timeout 900\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	state := classifier.NewState()
+	for _, a := range []string{addr, other} {
+		state.OK[0][a] = now.Add(time.Hour)
+	}
+	adaptiveroute.NoteAdded(adaptiveroute.Note{Addr: addr, Tier: adaptiveroute.TierConfirmed, Host: "www.site.example", At: now})
+	t.Cleanup(func() { adaptiveroute.ForgetNote(addr) })
+
+	path := filepath.Join(dir, "exclude.txt")
+	if _, _, err := adaptiveroute.AddExclusion(path, "site.example"); err != nil {
+		t.Fatal(err)
+	}
+	ex, err := adaptiveroute.LoadExclusions(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := classifier.DefaultConfig()
+	cfg.UserExcluded, cfg.UserExcludedOverlap, cfg.UserExcludedName = ex.Contains, ex.Overlaps, ex.HasSite
+	applyExclusionChange(context.Background(), &cfg, state, ex, now, t.Logf)
+	if left, _ := os.ReadFile(set); string(left) != other+" timeout 900\n" {
+		t.Errorf("the set holds %q", left)
+	}
+	if _, still := state.OK[0][addr]; still || len(state.OK[0]) != 1 {
+		t.Errorf("the classifier goes on taking %v for redirected", state.OK[0])
 	}
 }

@@ -154,6 +154,25 @@ func (s *State) drop(dst string) {
 	delete(s.doubts, dst)
 }
 
+// DropMissing forgets the addresses that are supposed to be in the redirect set
+// and are not among members, what it really holds. Somebody else has taken them
+// out, and as long as they counted as redirected nothing would put them back.
+func (s *State) DropMissing(members []string) {
+	in := make(map[string]bool, len(members))
+	for _, m := range members {
+		in[m] = true
+	}
+	for i := range s.Test {
+		for _, set := range []ttlSet{s.Test[i], s.OK[i]} {
+			for addr := range set {
+				if !in[addr] {
+					s.drop(addr)
+				}
+			}
+		}
+	}
+}
+
 // Lapsed is one entry State.Expire dropped because its TTL ran out with
 // nothing having moved or removed it first. Tier is where it sat: for
 // TierProbation that is the interesting case -- a provisional redirect that

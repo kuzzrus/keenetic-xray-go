@@ -574,3 +574,20 @@ func TestSaveState_KnownNames(t *testing.T) {
 		t.Error("not saved")
 	}
 }
+
+// An address may be taken out of the redirect set for a site that we are not sure
+// it belongs to. It must be possible to put it back for another one.
+func TestDropMissing(t *testing.T) {
+	const kept, gone = "198.51.100.1", "198.51.100.2"
+	s := newNamesSim(t)
+	s.known(site1)
+	for _, addr := range []string{kept, gone} {
+		s.state.OK[0].add(addr, s.now, time.Hour)
+	}
+	s.told(site1, newAddr)
+	s.state.DropMissing([]string{kept, "203.0.113.0/24"})
+	s.wantTier(kept, TierConfirmed)
+	s.wantTier(gone, "")
+	s.wantTier(newAddr, "")
+	wantKinds(t, "told again", s.told(site1, gone, newAddr), "+"+gone+" named/known-name, +"+newAddr+" named/known-name")
+}

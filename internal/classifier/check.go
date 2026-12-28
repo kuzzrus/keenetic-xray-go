@@ -302,8 +302,10 @@ func ClrChecked(cfg *Config, state *State, r CheckResult, now time.Time) []Actio
 		d := state.doubts[dst]
 		d.proven = true
 		state.doubts[dst] = d
-	case verdict == directpath.Works && c.disproved() && (c.reason == ReasonFirstSYN || c.reason == ReasonKnownName || now.Sub(c.cleared) >= clearedFor):
-		c.cleared = now
+	case verdict == directpath.Works && c.disproved() && (c.tentative() || now.Sub(c.cleared) >= clearedFor):
+		if !c.tentative() { // those must not spoil the next one's chance
+			c.cleared = now
+		}
 		state.checks[dst] = c
 		state.drop(dst)
 		state.leaveAlone(r, now)
@@ -326,6 +328,12 @@ func ClrChecked(cfg *Config, state *State, r CheckResult, now time.Time) []Actio
 		actions = append(actions, Action{Kind: ActionAddIP, IP: dst, TTL: cfg.ProvenTTL, Tier: TierProbation, Reason: ReasonProven, Name: c.name})
 	}
 	return actions
+}
+
+// tentative reports whether c is accused on so little that being cleared of it
+// means nothing for the next time.
+func (c check) tentative() bool {
+	return c.reason == ReasonFirstSYN || c.reason == ReasonKnownName
 }
 
 // disproved reports whether the direct path working for us means that c's

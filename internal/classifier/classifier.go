@@ -112,7 +112,9 @@ func promoteTest(cfg *Config, state *State, f directConn, now time.Time, reason 
 	state.Test[i].add(f.Dst, now, cfg.TestTTL)
 	state.Watch[i].remove(f.Dst)
 	helped := state.doubts[f.Dst].helped
-	d := doubt{begun: now, unsure: !sure, helped: helped, again: !helped.IsZero()}
+	// Two lost SYNs are no better than one, see ClrFast.
+	again := !helped.IsZero() && reason != ReasonFirstSYN
+	d := doubt{begun: now, unsure: !sure, helped: helped, again: again}
 	if cfg.WANAddr != "" && f.RDst == cfg.WANAddr { // or it says nothing about the direct path
 		d.name = sureName(cfg, f)
 	}

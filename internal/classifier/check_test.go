@@ -513,6 +513,7 @@ func TestClrChecked_NoConnectNeedsAWitness(t *testing.T) {
 func TestClrChecked_SecondAnswerInARowCounts(t *testing.T) {
 	s := newCheckSim(t)
 	for round := 1; round <= 2; round++ {
+		s.state.hasty.until = s.now.Add(time.Minute) // or the first SYN would do
 		var a Action
 		for i := 0; i < 20 && a.IP == ""; i++ {
 			s.tick(leaving(accused[ReasonSilentSYN](i)))
@@ -616,6 +617,27 @@ func TestClrChecked_TheFirstSYN(t *testing.T) {
 	s.state.checking[blockedDst] = checkRun{since: s.now}
 	s.othersAnswered(0, 4*time.Second)
 	s.wantOne(s.answer(a, directpath.NoConnect, "", false), ActionAddIP, TierConfirmed, ReasonJudgedGood, s.cfg.OKTTL)
+}
+
+// Nor do two of them, when the check could not tell either time.
+func TestClrChecked_TheFirstSYNTwice(t *testing.T) {
+	s := newCheckSim(t)
+	for i := 0; i < 2; i++ {
+		s.answer(s.accuse(ReasonFirstSYN), directpath.Unknown, "", false)
+		s.wantNothing(s.tick(toward(answeredFlow(3), blockedDst, 41000)), "the check could not tell")
+		s.wantTier(blockedDst, TierProbation)
+		s.idle(s.cfg.TestTTL)
+		s.wantTier(blockedDst, "")
+		clear(s.state.checking) // the second check of that probation, which nobody has answered
+	}
+}
+
+// A site that a SYN to got lost can still be cleared of the next accusation.
+func TestClrChecked_TheFirstSYNLeavesTheClearance(t *testing.T) {
+	s := newCheckSim(t)
+	s.wantOne(s.answer(s.accuse(ReasonFirstSYN), directpath.Works, "", false), ActionRemoveIP, "", ReasonWorksDirectly, 0)
+	s.idle(5 * time.Second)
+	s.wantOne(s.answer(s.accuse(ReasonTCPStall), directpath.Works, "site.example", true), ActionRemoveIP, "", ReasonWorksDirectly, 0)
 }
 
 // On a line where a single SYN often means nothing, it takes two again.

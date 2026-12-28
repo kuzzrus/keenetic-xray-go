@@ -932,3 +932,63 @@ separate program next to the running v0.32.133:
   hardware NAT keeps them from moving, a long download seems to fall silent
   after a few packets. The check then finds that the site works, at the price of
   one connection.
+
+## 2026-12-28 -- the first unanswered SYN is enough
+
+A client repeats its SYN after 1, 3 and 7 seconds (Linux since 6.5 after 1, 2, 3
+and 4), and only the one that follows the redirect goes into the tunnel. Waiting
+for the second SYN to stay without an answer meant that the third one got through
+at best, two or three seconds into the connection. Now that the router can check
+the direct path itself, a doubtful address is given back within a second or so,
+and it pays to act on the first SYN already (`first-syn` in the log).
+
+**Is one SYN enough?** 40 minutes of the SYNs and their answers on the LAN side
+of a real router (aarch64, KeeneticOS 5.2): 1300 new connections to ports 80 and
+443, 362 of them to foreign addresses that were not in the redirect set. 109 of
+those were answered in under a millisecond, too soon for anything but the router
+itself, which sends some names through its own proxy interface. The others:
+
+| | |
+|---|---|
+| answered within 5, 50, 100, 200 ms | 89, 200, 239, 250 |
+| the slowest answer | 254 ms |
+| never answered | 2 |
+| the second SYN, after the first (12 seen) | 1.00 to 1.06 s |
+
+So the rule is: one SYN, no answer for 0.4 s. The loop looks twice a second,
+hence the address is in the redirect set 0.5 to 1 s after the SYN, just before
+the second one.
+
+**What keeps it honest.** One lost packet looks the same, so:
+
+- It applies only where the check of the section above can be made: the checks
+  are on, and the connection leaves the way that the router's own would.
+- An answer through the tunnel never confirms such an address by itself. The
+  check has to say that the direct path is blocked.
+- `works` gives the address back every time, not just once in 24 hours.
+- Three mistakes in a row within an hour, and it takes two SYNs again for 10
+  minutes, then for 1 and 6 hours. One hit starts the count anew.
+- No more than 30 addresses at once, then one more every 2 seconds. Some programs
+  call on dozens of servers at the same time and use the first that answers; the
+  rest of those wait for their second SYN.
+- Connections that were there when the daemon started, or that turned up while
+  the loop was held up, may be of any age, and need two SYNs.
+
+**Measured** on the bench of the sections above, two runs of each version. Its
+clients are Linux 6.8, so for most devices it would be 3.4 s before:
+
+| | v0.32.137 | now |
+|---|---|---|
+| a page whose provider drops the SYN (2) | 2.4 s | 1.4 s |
+| healthy sites in the tunnel at the end (60) | 0 | 0 |
+| ... that were out of order for their first 9 s (4) | 0 | 1 |
+| a look at 84 sites' connections | 1.1 ms | 1.1 to 1.2 ms |
+
+The one that stayed had been checked while it really was out of order, and gets
+its next check after half an hour, as before; which of the four it hits, if any,
+is a matter of a second or so.
+
+On the router, 33 minutes of deciding without doing: the rule fired once, for a
+server that did not answer on port 80 at all. The check said the same
+(`no-connect`), the tunnel did not help either, and the address was out again
+after 9 seconds.

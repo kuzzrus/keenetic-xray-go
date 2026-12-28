@@ -888,7 +888,12 @@ func describeTransition(t failover.Transition) string {
 	case t.To == failover.StateActiveBackup && t.From == failover.StateConfirmingRecovery:
 		return "откат на backup" + stay + " — primary не удержался"
 	case t.To == failover.StateActiveBackup && t.From == failover.StateTestingRecovery:
-		return "backup снова работает, остаюсь на нём"
+		// Backup answers again before the wait is over, or the operator
+		// switched to it: the transition doesn't tell which.
+		if t.Wait > 0 {
+			return "остаюсь на backup ещё " + waitText(t.Wait)
+		}
+		return "остаюсь на backup"
 	case t.To == failover.StateActiveBackup && t.From == failover.StateCooldown:
 		return "работаю через backup, primary пока не трогаю"
 	case t.To == failover.StateActiveBackup:

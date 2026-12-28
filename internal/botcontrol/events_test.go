@@ -309,6 +309,19 @@ func TestRenderFailoverEvent_SaysHowLongItStaysOnBackup(t *testing.T) {
 	}
 }
 
+// The operator's switch to backup while primary is being tested makes the same
+// transition as a backup that answers again: the words have to fit both.
+func TestDescribeTransition_StayingOnBackup(t *testing.T) {
+	tr := failover.Transition{From: failover.StateTestingRecovery, To: failover.StateActiveBackup, Wait: 5 * time.Minute}
+	if got, want := describeTransition(tr), "остаюсь на backup ещё 5 мин"; got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	tr.Wait = 0
+	if got, want := describeTransition(tr), "остаюсь на backup"; got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+}
+
 func TestWaitLine(t *testing.T) {
 	if got, want := waitLine(7*time.Minute, 2), "⏳ primary падает раз за разом: на backup ещё 7 мин, потом проверю его снова"; got != want {
 		t.Errorf("got  %q\nwant %q", got, want)

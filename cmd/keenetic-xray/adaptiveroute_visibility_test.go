@@ -449,3 +449,22 @@ func TestTransportAdaptive_NewSubcommandsAreDispatched(t *testing.T) {
 		t.Errorf("unknown subcommand = %v, want a usage that names the new ones", err)
 	}
 }
+
+// An address that is redirected only because of its site, and that nobody has
+// used yet, is still that after a restart.
+func TestSeedAdaptiveNotes_WaitingForItsSite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	until := time.Now().Add(20 * time.Minute).Format(time.RFC3339Nano)
+	if err := os.WriteFile(path, []byte(`{"Version":2,"Test":[{"198.51.100.75":"`+until+`"},{}],"Unused":{"198.51.100.75":"www.site.example"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	state, err := classifier.LoadState(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { adaptiveroute.ForgetNote("198.51.100.75") })
+	seedAdaptiveNotes(state, time.Now())
+	if n, ok := adaptiveroute.LookupNote("198.51.100.75"); !ok || n.Tier != adaptiveroute.TierNamed || n.Host != "www.site.example" {
+		t.Errorf("note = %+v, %v", n, ok)
+	}
+}

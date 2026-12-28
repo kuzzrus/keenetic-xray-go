@@ -29,6 +29,7 @@ type RouterInfo struct {
 	Pending      int
 	LastStatus   string    // rendered snapshot from the agent's last heartbeat
 	LastStatusAt time.Time // when that snapshot arrived
+	Dials        string    // the address it has for this server, host:port, or "" if it has never connected
 }
 
 // maxRouterIDLen bounds ValidRouterID (BOT-04): router IDs get embedded
@@ -288,6 +289,7 @@ func (s *Store) Routers() []RouterInfo {
 			info.Pending = len(rs.Pending)
 			info.LastStatus = rs.LastStatus
 			info.LastStatusAt = rs.LastStatusAt
+			info.Dials = rs.Dials
 		}
 		out = append(out, info)
 	}

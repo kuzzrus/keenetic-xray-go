@@ -239,6 +239,9 @@ func (b *TelegramBot) Run(ctx context.Context) error {
 		}
 
 		for _, u := range updates {
+			if ctx.Err() != nil {
+				return ctx.Err() // this one and the rest are for the next process
+			}
 			if u.UpdateID >= offset {
 				offset = u.UpdateID + 1
 			}

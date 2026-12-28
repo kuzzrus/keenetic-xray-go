@@ -142,10 +142,85 @@ func TestCopy_HandedOut(t *testing.T) {
 	}
 }
 
+// A copy is not for a router, even if the dialog for its .conf is open.
+func TestCopy_SentToTheSourceDialog(t *testing.T) {
+	b, fake, _ := copyBot(t)
+	mustRegister(t, b.Store, "home")
+	fake.pushCallback(1, 7, "srcp:home")
+	waitSent(t, fake, 5*time.Second, "vless://")
+	fake.pushDocument(1, "f1", "a.json", []byte("copy A"))
+	question(t, fake, "copy A")
+	if n := b.Store.PendingCount("home"); n != 0 {
+		t.Errorf("%d commands for the router", n)
+	}
+}
+
+func TestCopy_NamesThoseThatDialAnIP(t *testing.T) {
+	b, fake, _ := copyBot(t)
+	for id, address := range map[string]string{"home": "bot.example.com:8443", "dacha": "198.51.100.7:8443", "flat": "198.51.100.7", "never": ""} {
+		mustRegister(t, b.Store, id)
+		b.Store.NoteDials(id, address)
+	}
+	fake.pushCallback(1, 7, "cpysend")
+	fake.waitForText(t, 1, 7, "Копия отправлена", "подключены: dacha, flat.")
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if caption := fake.documents[0].Caption; !strings.Contains(caption, "подключённым по IP (2)") {
+		t.Errorf("caption: %s", caption)
+	}
+}
+
+func TestPoll_NotesTheAddress(t *testing.T) {
+	store := newBotStore(t)
+	token, err := store.AddRouter("home", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "https://bot.example.com:8443/agent/poll", nil)
+	req.Header.Set(RouterIDHeader, "home")
+	req.Header.Set("Authorization", "Bearer "+token)
+	NewServer(ServerConfig{Store: store, Auth: store}).ServeHTTP(httptest.NewRecorder(), req)
+	if got := store.Routers()[0].Dials; got != "bot.example.com:8443" {
+		t.Errorf("address: %q", got)
+	}
+}
+
+// What has not been begun when the server is stopped is for the next process.
+func TestRun_StoppedInMidBatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var mu sync.Mutex
+	var asked []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/editMessageText"):
+			cancel()
+		case strings.HasSuffix(r.URL.Path, "/getUpdates"):
+			mu.Lock()
+			asked = append(asked, r.URL.Query().Get("offset"))
+			mu.Unlock()
+			tap := &tgCallbackQuery{Data: "menu", Message: &tgMessage{MessageID: 7, Chat: tgChat{ID: 1}}}
+			_ = json.NewEncoder(w).Encode(tgGetUpdatesResponse{OK: true, Result: []tgUpdate{{UpdateID: 5, CallbackQuery: tap}, {UpdateID: 6, CallbackQuery: tap}}})
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok": true}`))
+	}))
+	defer srv.Close()
+	b := &TelegramBot{Token: "t", AllowedChats: map[int64]bool{1: true}, Store: newBotStore(t), APIBase: srv.URL}
+	_ = b.Run(ctx)
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(asked, []string{"0", "6"}) {
+		t.Errorf("getUpdates was asked for updates from %v, want 0 and then 6", asked)
+	}
+}
+
 // Telegram takes 1024 units, and the end is about the keys.
 func TestCopyCaption_Fits(t *testing.T) {
 	for _, url := range []string{"https://198.51.100.7:8443", "https://" + strings.Repeat("long-label.", 9) + "example.com:8443"} {
 		b := &TelegramBot{Store: newBotStore(t), ServerURL: url}
+		mustRegister(t, b.Store, "home")
+		b.Store.NoteDials("home", "198.51.100.7:8443")
 		caption := b.copyCaption(-1001234567890123, time.Now())
 		if n := len(utf16.Encode([]rune(caption))); n > 1000 || !strings.HasSuffix(caption, "не пересылай.") {
 			t.Errorf("%s: %d units:\n%s", url, n, caption)

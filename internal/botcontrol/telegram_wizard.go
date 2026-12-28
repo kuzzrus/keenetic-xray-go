@@ -303,6 +303,10 @@ func (b *TelegramBot) handleWizardDocument(ctx context.Context, chatID int64, st
 		return true // consumed -- wizard stays armed, same as a bad pasted link
 	}
 
+	if b.Settings != nil && b.offerCopy(ctx, chatID, data) {
+		return true // it has the keys of all routers, and must not go to one of them
+	}
+
 	if len(data) > maxConfFile {
 		b.sendMessage(ctx, chatID, "это не похоже на .conf AmneziaWG: файл слишком большой. Ещё раз или /cancel")
 		return true

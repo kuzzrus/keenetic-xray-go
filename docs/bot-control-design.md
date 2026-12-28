@@ -742,7 +742,10 @@ router has ever connected to the server that gets the file:
 
 An IP address stays with its machine. If the routers were configured with one, they are
 taken over, but each needs its `agent configure` line again (`📦 Установка агента`): a
-domain makes a move much easier.
+domain makes a move much easier. The same goes for single routers that were connected by
+the IP address before the server had a domain: the server notes which address each
+router dials (`RouterState.Dials`), and the bot names these when it makes a copy and
+after a restore.
 
 Each router that arrives is announced with `🟢 … снова на связи`. The details that took
 some thought: a tap on a file older than two days comes without the file, so the bot

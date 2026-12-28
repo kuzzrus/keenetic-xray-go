@@ -32,6 +32,7 @@ type chatTelegram struct {
 	lastID   int
 	messages []chatMessage
 	files    map[string][]byte
+	leaving  func() // called when a server says goodbye
 }
 
 type chatMessage struct {
@@ -101,6 +102,9 @@ func (tg *chatTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var result any = true
 	switch method {
 	case "getUpdates":
+		if tg.leaving != nil && r.URL.Query().Get("timeout") == "0" {
+			tg.leaving()
+		}
 		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 		tg.updates = slices.DeleteFunc(tg.updates, func(u map[string]any) bool { return u["update_id"].(int) < offset })
 		result = slices.Clone(tg.updates)
@@ -477,7 +481,7 @@ func TestRestore_ServerInUse(t *testing.T) {
 	if err != nil || then != nil {
 		t.Fatalf("restore: %v, restart: %v", err, then != nil)
 	}
-	for _, part := range []string{"dacha", e2eDomain, "203.0.113.5", "Установка агента"} {
+	for _, part := range []string{"добавлены: dacha.", "Сами сюда не придут: dacha.", "Установка агента"} {
 		if !strings.Contains(text, part) {
 			t.Errorf("no %s in %q", part, text)
 		}
@@ -534,10 +538,141 @@ func TestRestore_WhatIsLeft(t *testing.T) {
 		{"https://203.0.113.5:8443", "203.0.113.5:8443", nil, "Адрес сервера прежний"},
 	} {
 		resolveTo(t, tc.dns...)
-		p := &move{from: &serverCopy{PublicURL: tc.old}, next: settings{ListenAddr: tc.here}}
+		p := &move{from: &serverCopy{PublicURL: tc.old, Routers: map[string]botcontrol.RouterRecord{"home": {}}},
+			next: settings{ListenAddr: tc.here, PublicURL: tc.old}, known: true}
+		if strings.Contains(tc.want, "выполни") {
+			p.next.PublicURL = ""
+		}
 		if got := p.whatIsLeft(); !strings.Contains(got, tc.want) {
 			t.Errorf("%s, now %s, DNS %v: %q, want %q", tc.old, tc.here, tc.dns, got, tc.want)
 		}
+	}
+}
+
+// The machine was installed anew and has kept its IP address, but not the port.
+func TestRestore_SameIPOtherPort(t *testing.T) {
+	from := newMover(t, "", "home")
+	file := from.mustMake(t)
+	m := newMover(t, "")
+	if _, _, err := m.Restore(context.Background(), file); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadSettings(m.configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ListenAddr != from.cfg.ListenAddr || got.PublicURL != from.url() {
+		t.Errorf("settings: %+v, want the address %s", got, from.cfg.ListenAddr)
+	}
+	if note := takeNote(m.notePath); !strings.Contains(note, "Адрес сервера прежний") {
+		t.Errorf("note: %s", note)
+	}
+}
+
+// Some routers were connected by the IP address before the server had a domain.
+func TestRestore_SomeDialTheIP(t *testing.T) {
+	resolveTo(t, "198.51.100.7")
+	from := newMover(t, "", "home", "dacha", "never")
+	from.cfg.Domain = e2eDomain // and no public_url, which is optional
+	_, port, _ := net.SplitHostPort(from.cfg.ListenAddr)
+	from.store.NoteDials("home", strings.ToUpper(e2eDomain)+":"+port)
+	from.store.NoteDials("dacha", "198.51.100.7:"+port)
+	file := from.mustMake(t)
+	m := newMover(t, "")
+	if _, _, err := m.Restore(context.Background(), file); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadSettings(m.configPath); err != nil || got.Domain != e2eDomain || got.PublicURL != "https://"+e2eDomain+":"+port {
+		t.Errorf("settings: %+v, %v", got, err)
+	}
+	note := takeNote(m.notePath)
+	for _, part := range []string{"Сами сюда не придут: dacha. ", "A-запись домена " + e2eDomain, "остальные роутеры подключатся сами. Порт " + port} {
+		if !strings.Contains(note, part) {
+			t.Errorf("no %q in the note:\n%s", part, note)
+		}
+	}
+	for _, id := range []string{"home", "never"} {
+		from.store.NoteDials(id, "198.51.100.7")
+	}
+	if _, _, err := m.Restore(context.Background(), from.mustMake(t)); err != nil {
+		t.Fatal(err)
+	}
+	if note := takeNote(m.notePath); !strings.Contains(note, "Сами сюда не придут: dacha, home, never. ") || !strings.Contains(note, "эта строка сработает") {
+		t.Errorf("note when it is all of them:\n%s", note)
+	}
+}
+
+// Routers that are added to a server in use come by themselves only if they know its
+// certificate.
+func TestRestore_ServerInUse_WhoComes(t *testing.T) {
+	const url = "https://" + e2eDomain + ":8443"
+	for name, tc := range map[string]struct {
+		domain, dials string
+		sameCert      bool
+		come          bool
+	}{
+		"pinned to another certificate": {},
+		"pinned to this one":            {sameCert: true, come: true},
+		"by the domain":                 {domain: e2eDomain, come: true},
+		"by the domain, another port":   {domain: e2eDomain, dials: e2eDomain + ":9443"},
+		"pinned, by an old IP":          {sameCert: true, dials: "198.51.100.7:8443"},
+	} {
+		from, m := newMover(t, url, "home", "new"), newMover(t, url, "home")
+		from.cfg.Domain, m.cfg.Domain = tc.domain, tc.domain
+		if err := m.cfg.save(m.configPath); err != nil {
+			t.Fatal(err)
+		}
+		if tc.dials != "" {
+			from.store.NoteDials("new", tc.dials)
+		}
+		if tc.sameCert {
+			for to, path := range map[string]string{m.cfg.CertPath: from.cfg.CertPath, m.cfg.KeyPath: from.cfg.KeyPath} {
+				data, err := os.ReadFile(path)
+				if err := errors.Join(err, os.WriteFile(to, data, 0o600)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if _, err := m.store.Dequeue("home"); err != nil {
+			t.Fatal(err)
+		}
+		text, _, err := m.Restore(context.Background(), from.mustMake(t))
+		if err != nil || strings.Contains(text, "Подключатся сами") != tc.come {
+			t.Errorf("%s: %s, %v", name, text, err)
+		}
+	}
+}
+
+// What setup has changed since the server was started stays.
+func TestRestore_KeepsWhatSetupHasChanged(t *testing.T) {
+	file := newMover(t, "https://"+e2eDomain+":8443", "home").mustMake(t)
+	m := newMover(t, "")
+	edited := m.cfg
+	edited.TelegramToken, edited.AllowedChatIDs = "2:new", []int64{chat, 7}
+	if err := edited.save(m.configPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m.Restore(context.Background(), file); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := loadSettings(m.configPath); err != nil || got.TelegramToken != "2:new" || !slices.Equal(got.AllowedChatIDs, []int64{chat, 7}) {
+		t.Errorf("settings: %+v, %v", got, err)
+	}
+}
+
+// Whoever stops the server while it restarts means it.
+func TestRestore_StoppedMeanwhile(t *testing.T) {
+	tg := newChatTelegram(t, "127.0.0.1:0")
+	resolveTo(t)
+	s := newTestServer(t, chat)
+	s.start(t)
+	tg.mu.Lock()
+	tg.leaving = s.stop
+	tg.mu.Unlock()
+	tg.send("copy.json", newMover(t, "https://"+e2eDomain+":8443", "home").mustMake(t))
+	tg.tap(t, tg.see(t, "Восстановить настройки"), "cpyyes")
+	if err := s.wait(t); err != nil {
+		t.Errorf("serve: %v", err)
 	}
 }
 

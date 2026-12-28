@@ -30,6 +30,7 @@ type RouterState struct {
 	LastStatus   string    `json:"last_status,omitempty"`   // rendered snapshot from the agent's heartbeat
 	LastStatusAt time.Time `json:"last_status_at,omitzero"` // when that snapshot was received
 	Offline      bool      `json:"offline,omitempty"`       // OfflineWatcher has reported it as gone, and not as back yet
+	Dials        string    `json:"dials,omitempty"`         // the address it has for this server, host:port
 
 	// results is a small, newest-last, size-bounded history (maxRecentResults) --
 	// so a command whose caller is still polling AwaitResult for it can still be
@@ -254,6 +255,17 @@ func (s *Store) Dequeue(routerID string) (*Command, error) {
 		return nil, err
 	}
 	return &cmd, nil
+}
+
+// NoteDials notes down by which address routerID has reached the server. Not all of
+// them need to have the same one.
+func (s *Store) NoteDials(routerID, address string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rs := s.routerLocked(routerID); rs.Dials != address && len(address) <= 262 { // a name, a colon and a port
+		rs.Dials = address
+		s.dirty = true
+	}
 }
 
 // SetStatus stores the rendered status snapshot from a router's

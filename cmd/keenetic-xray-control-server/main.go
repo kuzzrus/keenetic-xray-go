@@ -167,6 +167,7 @@ func serve(ctx context.Context, configPath string) error {
 		OnEvent:     bot.NotifyEvent,
 	})
 
+	told := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	errCh := make(chan error, 2)
@@ -211,6 +212,9 @@ func serve(ctx context.Context, configPath string) error {
 	}
 	if err := store.Flush(); err != nil {
 		logger.Println("saving the queue store:", err)
+	}
+	if result == errRestart && told.Err() != nil {
+		return nil // whoever has told it to stop meanwhile would wait for ever
 	}
 	return result
 }

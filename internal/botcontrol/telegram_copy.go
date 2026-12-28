@@ -74,6 +74,9 @@ func (b *TelegramBot) copyCaption(chatID int64, now time.Time) string {
 	last := "На каждом роутере выполни строку, которую даст бот: 📡 Роутеры → роутер → 📦 Установка агента."
 	if u, err := url.Parse(b.serverURL()); err == nil && net.ParseIP(u.Hostname()) == nil {
 		last = "Поменяй A-запись домена " + u.Hostname() + " на адрес нового сервера."
+		if n := len(b.dialAnIP()); n > 0 {
+			last += fmt.Sprintf(" Роутерам, подключённым по IP (%d), нужна ещё строка из 📦 Установка агента.", n)
+		}
 	}
 	return fmt.Sprintf("💾 Настройки сервера бота, %s. Роутеров: %d.\n\n"+
 		"Переезд на новый сервер:\n"+
@@ -83,6 +86,22 @@ func (b *TelegramBot) copyCaption(chatID int64, now time.Time) string {
 		"4. %s\n\n"+
 		"⚠️ Внутри ключи роутеров: никому не пересылай.",
 		now.Format("02.01.2006"), len(b.Store.Routers()), StopServer, chatID, serverInstall, last)
+}
+
+// dialAnIP returns the names of the routers that do not look for the server by a
+// domain: an A record does not move these.
+func (b *TelegramBot) dialAnIP() []string {
+	var names []string
+	for _, r := range b.Store.Routers() {
+		host, _, err := net.SplitHostPort(r.Dials)
+		if err != nil { // the port of https is left out
+			host = strings.Trim(r.Dials, "[]")
+		}
+		if net.ParseIP(host) != nil {
+			names = append(names, shortName(r))
+		}
+	}
+	return names
 }
 
 func (b *TelegramBot) handleCopyCallback(ctx context.Context, cb tgCallbackQuery, data string) bool {
@@ -124,7 +143,14 @@ func (b *TelegramBot) sendCopy(ctx context.Context, cb tgCallbackQuery) {
 		b.editCB(ctx, cb, "⚠️ Копия не получилась: "+b.scrubToken(err), backKB("cpy"))
 		return
 	}
-	b.editCB(ctx, cb, "✅ Копия отправлена в этот чат. Как ей пользоваться, написано под файлом.", backKB("menu"))
+	text := "✅ Копия отправлена в этот чат. Как ей пользоваться, написано под файлом."
+	if u, err := url.Parse(b.serverURL()); err == nil && net.ParseIP(u.Hostname()) == nil {
+		if names := b.dialAnIP(); len(names) > 0 {
+			text += "\n\n⚠️ По IP-адресу, а не по домену, подключены: " + strings.Join(names, ", ") + ". При переезде сами они новый сервер не найдут. " +
+				"Чтобы перевести роутер на домен, выполни на нём строку, которую даёт бот: 📡 Роутеры → роутер → 📦 Установка агента."
+		}
+	}
+	b.editCB(ctx, cb, text, backKB("menu"))
 }
 
 // takeFile is for a file that no dialog has asked for.

@@ -49,7 +49,8 @@ type serverCopy struct {
 	Domain         string                             `json:"domain,omitempty"`
 	AllowedChatIDs []int64                            `json:"allowed_chat_ids"`
 	Routers        map[string]botcontrol.RouterRecord `json:"routers"`
-	Cert           string                             `json:"cert"` // self-signed, known by its fingerprint
+	Dials          map[string]string                  `json:"dials,omitempty"` // the address that each of them has for the server, host:port, as far as known
+	Cert           string                             `json:"cert"`            // self-signed, known by its fingerprint
 	Key            string                             `json:"key"`
 	DomainCert     string                             `json:"domain_cert,omitempty"` // as autocert keeps it, with its key
 }
@@ -94,11 +95,17 @@ func (m *mover) Make(ctx context.Context) ([]byte, error) {
 	c := serverCopy{
 		Note: copyNote, Format: copyFormat, Version: copyVersion, Created: time.Now().UTC().Truncate(time.Second), Server: version.Version,
 		ListenAddr: m.cfg.ListenAddr, PublicURL: m.url(), Domain: m.cfg.Domain,
-		AllowedChatIDs: m.cfg.AllowedChatIDs, Routers: map[string]botcontrol.RouterRecord{},
+		AllowedChatIDs: m.cfg.AllowedChatIDs, Routers: map[string]botcontrol.RouterRecord{}, Dials: map[string]string{},
+	}
+	if c.Domain != "" && normalizeDomain(hostOf(c.PublicURL)) != c.Domain { // public_url may be left out
+		c.PublicURL = "https://" + net.JoinHostPort(c.Domain, listenPort(c.ListenAddr))
 	}
 	for _, r := range m.store.Routers() {
 		if token, ok := m.store.TokenFor(r.ID); ok {
 			c.Routers[r.ID] = botcontrol.RouterRecord{Token: token, Name: r.Name, AddedAt: r.AddedAt}
+			if r.Dials != "" {
+				c.Dials[r.ID] = r.Dials
+			}
 		}
 	}
 	cert, err := os.ReadFile(m.cfg.CertPath)
@@ -135,7 +142,9 @@ type move struct {
 	// would lose it.
 	whole bool
 	same  bool     // there is nothing to do
-	next  settings // what it is to run with
+	was   settings // what it is to run with now, by the file on disk
+	next  settings // and after the restore
+	known bool     // its self-signed certificate is, or will be, the one in the copy
 	chats []string // those that get access to the bot
 }
 
@@ -144,24 +153,43 @@ func (m *mover) plan(file []byte) (*move, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &move{from: c, adopt: m.store.Adoptable(c.Routers), next: m.cfg}
+	was, err := loadSettings(m.configPath) // setup may have changed it since the start
+	if err != nil {
+		return nil, err
+	}
+	p := &move{from: c, adopt: m.store.Adoptable(c.Routers), was: was, next: was}
+	cert, _ := os.ReadFile(was.CertPath)
+	p.known = string(cert) == c.Cert
 	p.whole = !slices.ContainsFunc(m.store.Routers(), func(r botcontrol.RouterInfo) bool { return !r.LastPollAt.IsZero() })
 	p.same = len(p.adopt) == 0
 	if !p.whole {
 		return p, nil
 	}
 
-	// The address moves along if it is a name. An IP address stays with its machine.
-	if host := hostOf(c.PublicURL); net.ParseIP(host) == nil {
-		p.next.Domain, p.next.PublicURL = normalizeDomain(c.Domain), c.PublicURL
-		if port := listenPort(c.ListenAddr); port != listenPort(m.cfg.ListenAddr) {
-			host, _, _ := net.SplitHostPort(m.cfg.ListenAddr)
+	// The address moves along if it is a name. An IP address stays with its machine,
+	// which may be this one, installed anew.
+	host := hostOf(c.PublicURL)
+	name := net.ParseIP(host) == nil
+	if name || ownIP(was, host) {
+		port := listenPort(c.ListenAddr)
+		if port != listenPort(was.ListenAddr) {
+			host, _, _ := net.SplitHostPort(was.ListenAddr)
 			p.next.ListenAddr = net.JoinHostPort(host, port)
+		}
+		if port != listenPort(m.cfg.ListenAddr) { // that one is this process
 			l, err := net.Listen("tcp", p.next.ListenAddr)
 			if err != nil {
 				return nil, fmt.Errorf("роутеры из неё подключаются к порту %s, а здесь его занять нельзя (%w)", port, err)
 			}
 			l.Close()
+		}
+		switch {
+		case name:
+			p.next.Domain, p.next.PublicURL = normalizeDomain(c.Domain), c.PublicURL
+		case was.Domain == "":
+			p.next.PublicURL = c.PublicURL
+		case p.next.ListenAddr != was.ListenAddr: // it has got a domain, and keeps it
+			p.next.PublicURL = "https://" + net.JoinHostPort(was.Domain, port)
 		}
 	}
 	for _, id := range c.AllowedChatIDs {
@@ -173,10 +201,56 @@ func (m *mover) plan(file []byte) (*move, error) {
 	if err := p.next.validate(); err != nil {
 		return nil, fmt.Errorf("файл повреждён (%w)", err)
 	}
-	cert, _ := os.ReadFile(m.cfg.CertPath)
-	p.same = p.same && string(cert) == c.Cert && p.next.Domain == m.cfg.Domain && p.next.PublicURL == m.cfg.PublicURL &&
-		p.next.ListenAddr == m.cfg.ListenAddr && len(p.chats) == 0
+	p.same = p.same && p.known && p.next.Domain == was.Domain && p.next.PublicURL == was.PublicURL &&
+		p.next.ListenAddr == was.ListenAddr && len(p.chats) == 0
+	p.known = true
 	return p, nil
+}
+
+// ownIP reports whether host is an IP address of the machine that a server with cfg
+// runs on, as far as that can be told.
+func ownIP(cfg settings, host string) bool {
+	ip := net.ParseIP(host)
+	return ip != nil && (ip.Equal(net.ParseIP(hostOf(cfg.PublicURL))) || ip.Equal(net.ParseIP(hostOf(botcontrol.RouterURL("", cfg.ListenAddr)))))
+}
+
+// lost returns those of the routers that will not come by themselves, once the A
+// record is right: they look for another address, or know the server by a certificate
+// that this one does not have.
+func (p *move) lost(ids []string) []string {
+	return slices.DeleteFunc(slices.Clone(ids), func(id string) bool {
+		address := p.from.Dials[id]
+		if address == "" { // it has never connected, so it has what the bot gives out
+			address = addressOf(p.from.PublicURL)
+		}
+		host, port, err := net.SplitHostPort(address)
+		if err != nil { // the port of https is left out
+			host, port = strings.Trim(address, "[]"), "443"
+		}
+		ours := addressOf(p.next.PublicURL)
+		if ours == "" {
+			ours = addressOf(botcontrol.RouterURL("", p.next.ListenAddr))
+		}
+		ourHost, ourPort, _ := net.SplitHostPort(ours)
+		name := normalizeDomain(host)
+		here := port == ourPort || port == listenPort(p.next.ListenAddr)
+		here = here && (name == normalizeDomain(ourHost) || ownIP(p.next, host))
+		byDomain := p.next.Domain != "" && name == p.next.Domain && p.next.Domain == normalizeDomain(p.from.Domain)
+		return here && (p.known || byDomain)
+	})
+}
+
+// addressOf is the host:port that a client of rawURL connects to.
+func addressOf(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return ""
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	return net.JoinHostPort(u.Hostname(), port)
 }
 
 func (m *mover) Plan(_ context.Context, file []byte) (string, bool, error) {
@@ -195,8 +269,8 @@ func (m *mover) Plan(_ context.Context, file []byte) (string, bool, error) {
 		return s.String(), true, nil
 	}
 	fmt.Fprintf(&s, "Восстановить настройки из %s?\n\nРоутеры: %s.\n", of, p.names(slices.Collect(maps.Keys(p.from.Routers))))
-	if p.next.PublicURL != m.cfg.PublicURL || p.next.ListenAddr != m.cfg.ListenAddr {
-		fmt.Fprintf(&s, "Адрес, по которому они ищут сервер: %s\n", p.next.PublicURL)
+	if p.next.PublicURL != p.was.PublicURL || p.next.ListenAddr != p.was.ListenAddr {
+		fmt.Fprintf(&s, "Адрес, по которому они ищут сервер: %s\n", p.from.PublicURL)
 	}
 	s.WriteString("Сертификаты сервера станут как в копии: по ним роутеры его узнают.\n")
 	if len(p.chats) > 0 {
@@ -218,11 +292,12 @@ func (m *mover) Restore(ctx context.Context, file []byte) (string, func(), error
 	}
 	if !p.whole {
 		text := fmt.Sprintf("✅ Роутеры добавлены: %s.\n\n", p.names(p.adopt))
-		if hostOf(p.from.PublicURL) == hostOf(m.url()) {
+		lost := p.lost(p.adopt)
+		if len(lost) == 0 {
 			return text + "Подключатся сами. Напишу про каждый, который выйдет на связь.", nil, nil
 		}
-		return text + fmt.Sprintf("Они ищут сервер по адресу %s, а этот отвечает по %s. Чтобы они перешли сюда, выполни на каждом строку, которую даёт бот: 📡 Роутеры → роутер → 📦 Установка агента.",
-			p.from.PublicURL, m.url()), nil, nil
+		return text + "Сами сюда не придут: " + p.names(lost) + ". Они ищут сервер по другому адресу или знают его по другому сертификату. " + byHand +
+			"\n\nНапишу про каждый роутер, который выйдет на связь.", nil, nil
 	}
 
 	if p.next.Domain != "" {
@@ -237,35 +312,50 @@ func (m *mover) Restore(ctx context.Context, file []byte) (string, func(), error
 	note := fmt.Sprintf("✅ Настройки восстановлены из копии от %s. Роутеров: %d.\n\n%s Порт %s здесь должен быть открыт снаружи.\n\n"+
 		"Про каждый роутер, который подключится, я напишу. Старый сервер, если он ещё работает, выключи:\n%s",
 		p.from.Created.Format("02.01.2006"), len(p.from.Routers), p.whatIsLeft(), listenPort(p.next.ListenAddr), botcontrol.StopServer)
-	if err := replaceFiles([]newFile{{m.notePath, []byte(note)}, {m.cfg.KeyPath, []byte(p.from.Key)}, {m.cfg.CertPath, []byte(p.from.Cert)}, {m.configPath, config}}); err != nil {
+	if err := replaceFiles([]newFile{{m.notePath, []byte(note)}, {p.next.KeyPath, []byte(p.from.Key)}, {p.next.CertPath, []byte(p.from.Cert)}, {m.configPath, config}}); err != nil {
 		return "", nil, err
 	}
 	return "♻️ Настройки восстановлены, перезапускаюсь. Через несколько секунд напишу, что осталось сделать.", m.restart, nil
 }
 
+const byHand = "На каждом выполни строку, которую даёт бот: 📡 Роутеры → роутер → 📦 Установка агента."
+
 // whatIsLeft is what the operator has to do for the routers to come here.
 func (p *move) whatIsLeft() string {
-	const byThemselves = "роутеры подключатся сами"
+	if name := hostOf(p.from.PublicURL); net.ParseIP(name) != nil && !ownIP(p.next, name) {
+		return "Роутеры ищут старый сервер по IP-адресу " + name + ", сами они сюда не придут. " + byHand
+	}
+	lost := p.lost(slices.Collect(maps.Keys(p.from.Routers)))
+	text := "Сами сюда не придут: " + p.names(lost) + ". У них записан другой адрес старого сервера. " + byHand + "\n\n"
+	switch len(lost) {
+	case 0:
+		return p.addressLeft("роутеры подключатся сами")
+	case len(p.from.Routers):
+		return text + p.addressLeft("эта строка сработает")
+	}
+	return text + p.addressLeft("остальные роутеры подключатся сами")
+}
+
+// addressLeft is what is left to do about the address of the old server for what
+// follows to come true.
+func (p *move) addressLeft(follows string) string {
 	here := net.ParseIP(hostOf(botcontrol.RouterURL("", p.next.ListenAddr)))
 	name := hostOf(p.from.PublicURL)
-	if old := net.ParseIP(name); old != nil {
-		if old.Equal(here) {
-			return "Адрес сервера прежний, так что " + byThemselves + "."
-		}
-		return "Роутеры ищут старый сервер по IP-адресу " + name + ", сами они сюда не придут. На каждом выполни строку, которую даёт бот: 📡 Роутеры → роутер → 📦 Установка агента."
+	if net.ParseIP(name) != nil {
+		return "Адрес сервера прежний, так что " + follows + "."
 	}
 	if here == nil || here.IsPrivate() || here.IsLoopback() || here.IsUnspecified() { // behind NAT, for one
-		return "Проверь, что A-запись домена " + name + " ведёт на этот сервер, тогда " + byThemselves + "."
+		return "Проверь, что A-запись домена " + name + " ведёт на этот сервер, тогда " + follows + "."
 	}
 	addrs, _ := lookupHost(name)
 	if slices.ContainsFunc(addrs, func(a string) bool { return here.Equal(net.ParseIP(a)) }) {
-		return "Домен " + name + " уже ведёт сюда, так что " + byThemselves + "."
+		return "Домен " + name + " уже ведёт сюда, так что " + follows + "."
 	}
 	text := "Осталось поменять A-запись домена " + name + " на адрес этого сервера: " + here.String() + "."
 	if len(addrs) > 0 {
 		text += " Сейчас она ведёт на " + strings.Join(addrs, ", ") + "."
 	}
-	return text + " Когда новая запись разойдётся по DNS, " + byThemselves + "."
+	return text + " Когда новая запись разойдётся по DNS, " + follows + "."
 }
 
 // names lists routers of the copy as the operator calls them.

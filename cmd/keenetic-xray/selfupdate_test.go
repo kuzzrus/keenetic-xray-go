@@ -67,6 +67,22 @@ func TestWatchPostUpdate_Healthy(t *testing.T) {
 	}
 }
 
+// Primary happens to be down right after the update, and the router works
+// through its backup: up is up.
+func TestWatchPostUpdate_HealthyOnBackup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "self-update.json")
+	if err := selfupdate.WriteMarker(path, selfupdate.Marker{
+		PrevVersion: "0.26.6", IPKURL: "https://h/x.ipk", Arch: "aarch64-3.10", StartedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out := make(chan botcontrol.Event, 1)
+	watchPostUpdate(context.Background(), fixedState(failover.StateTestingRecovery), probeOK, path, out, func(string, ...any) {})
+	if ev, ok := drainOne(t, out); !ok || !strings.Contains(ev.Text, "✅") {
+		t.Errorf("want a ✅ confirmation event, got %+v ok=%v", ev, ok)
+	}
+}
+
 func TestWatchPostUpdate_Unhealthy_KeepsMarkerAndWarns(t *testing.T) {
 	defer func(w, p time.Duration) { postUpdateWindow, postUpdatePoll = w, p }(postUpdateWindow, postUpdatePoll)
 	postUpdateWindow, postUpdatePoll = 40*time.Millisecond, 10*time.Millisecond

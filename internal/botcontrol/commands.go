@@ -480,6 +480,10 @@ func (h *RouterHandler) status(ctx context.Context) string {
 			fmt.Fprintf(&b, "последнее переключение: %s назад — %s\n",
 				shortDur(time.Since(last.At)), describeTransition(last))
 		}
+		if snap.Wait > 0 {
+			b.WriteString(waitLine(snap.Wait, snap.Relapses))
+			b.WriteByte('\n')
+		}
 		if drops := countPrimaryDrops(snap.Transitions, time.Now().Add(-time.Hour)); drops >= 2 {
 			fmt.Fprintf(&b, "⚠️ primary нестабилен: %d переключений за час\n", drops)
 		}
@@ -857,11 +861,36 @@ func countPrimaryDrops(transitions []failover.Transition, since time.Time) int {
 	return n
 }
 
+// waitLine says why production is still on backup and until when.
+func waitLine(wait time.Duration, relapses int) string {
+	if relapses > 0 {
+		return fmt.Sprintf("⏳ primary падает раз за разом: на backup ещё %s, потом проверю его снова", waitText(wait))
+	}
+	return fmt.Sprintf("⏳ на backup ещё %s, потом проверю primary", waitText(wait))
+}
+
+// waitText is subscription.HumanDuration that also works for less than a
+// minute: rollback_backoff_seconds can be set to anything.
+func waitText(d time.Duration) string {
+	if d < time.Minute {
+		return fmt.Sprintf("%d с", int(d.Round(time.Second).Seconds()))
+	}
+	return subscription.HumanDuration(d)
+}
+
 // describeTransition glosses a state change in one Russian phrase.
 func describeTransition(t failover.Transition) string {
+	stay := "" // on backup
+	if t.Wait > 0 {
+		stay = " на " + waitText(t.Wait)
+	}
 	switch {
 	case t.To == failover.StateActiveBackup && t.From == failover.StateConfirmingRecovery:
-		return "откат на backup — primary не удержался"
+		return "откат на backup" + stay + " — primary не удержался"
+	case t.To == failover.StateActiveBackup && t.From == failover.StateTestingRecovery:
+		return "backup снова работает, остаюсь на нём"
+	case t.To == failover.StateActiveBackup && t.From == failover.StateCooldown:
+		return "работаю через backup, primary пока не трогаю"
 	case t.To == failover.StateActiveBackup:
 		return "переключение на backup"
 	case t.To == failover.StateConfirmingRecovery:
@@ -870,6 +899,8 @@ func describeTransition(t failover.Transition) string {
 		return "возврат на primary"
 	case t.To == failover.StateTestingRecovery:
 		return "проверка восстановления primary"
+	case t.To == failover.StateCooldown && t.From == failover.StateActivePrimary && t.Wait > 0:
+		return "primary снова недоступен — уход на backup" + stay
 	case t.To == failover.StateCooldown && t.From == failover.StateActivePrimary:
 		return "primary недоступен — уход на backup"
 	case t.To == failover.StateCooldown && t.From == failover.StateConfirmingRecovery:

@@ -140,8 +140,7 @@ func WatchStuckPrimary(ctx context.Context, snap func(context.Context) (failover
 				send(Event{
 					Kind: "primary_stuck",
 					Text: fmt.Sprintf("⚠️ primary недоступен уже %s — трафик держит backup. "+
-						"Детали: /doctor. Закрепить backup: /switch <роутер> backup, "+
-						"либо поменять местами источники в 🔗 Источники.", shortDur(time.Since(since))),
+						"Детали: /doctor. Если это надолго, поменяй источники местами в 🔗 Источники.", shortDur(time.Since(since))),
 					Time: time.Now(),
 				})
 			}
@@ -150,27 +149,9 @@ func WatchStuckPrimary(ctx context.Context, snap func(context.Context) (failover
 	return out
 }
 
-// backupSince is when production was last pointed at backup: the `.At` of
-// the most recent transition leaving StateActivePrimary, unless the
-// history shows a return to primary after it. Falls back to the daemon
-// start time (history truncated / on backup since boot).
+// backupSince is when production was last pointed at backup.
 func backupSince(s failover.Snapshot) (time.Time, bool) {
-	if s.LiveRole != failover.RoleBackup {
-		return time.Time{}, false
-	}
-	for i := len(s.Transitions) - 1; i >= 0; i-- {
-		tr := s.Transitions[i]
-		if tr.To == failover.StateActivePrimary {
-			break
-		}
-		if tr.From == failover.StateActivePrimary {
-			return tr.At, true
-		}
-	}
-	if !s.StartedAt.IsZero() {
-		return s.StartedAt, true
-	}
-	return time.Time{}, false
+	return s.LeftPrimaryAt, s.LiveRole == failover.RoleBackup && !s.LeftPrimaryAt.IsZero()
 }
 
 // withReason appends the classified probe-failure reason in parens, if
@@ -212,7 +193,7 @@ func renderFailoverEvent(fe failover.Event, leftPrimaryAt *time.Time) (Event, bo
 		return Event{Kind: "unknown", Text: fe.From.String() + " → " + fe.To.String(), Time: fe.At}, true
 	}
 
-	tr := failover.Transition{At: fe.At, From: fe.From, To: fe.To}
+	tr := failover.Transition{At: fe.At, From: fe.From, To: fe.To, Wait: fe.Wait}
 	switch {
 	case tr.From == failover.StateActivePrimary && tr.To == failover.StateCooldown:
 		// Primary failed its live checks; production is now on backup.

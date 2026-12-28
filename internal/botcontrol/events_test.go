@@ -60,11 +60,9 @@ func TestWatchStuckPrimary(t *testing.T) {
 	role.Store(int32(failover.RoleBackup))
 	snap := func(context.Context) (failover.Snapshot, bool) {
 		return failover.Snapshot{
-			LiveRole:  failover.Role(role.Load()),
-			StartedAt: time.Now().Add(-time.Hour),
-			Transitions: []failover.Transition{
-				{At: t0, From: failover.StateActivePrimary, To: failover.StateCooldown},
-			},
+			LiveRole:      failover.Role(role.Load()),
+			StartedAt:     time.Now().Add(-time.Hour),
+			LeftPrimaryAt: t0,
 		}, true
 	}
 
@@ -272,6 +270,51 @@ func TestRenderFailoverEvent_AppendsReason(t *testing.T) {
 	}, &leftAt)
 	if strings.Contains(ev3.Text, "(") {
 		t.Errorf("no Detail -> no parens, got %q", ev3.Text)
+	}
+}
+
+// A primary that failed again soon after a return: the message says how long
+// the router stays away from it this time.
+func TestRenderFailoverEvent_SaysHowLongItStaysOnBackup(t *testing.T) {
+	for _, c := range []struct {
+		from, to failover.State
+		wait     time.Duration
+		want     string
+	}{
+		{failover.StateActivePrimary, failover.StateCooldown, 0, "⚡ primary недоступен — уход на backup (таймаут)"},
+		{failover.StateActivePrimary, failover.StateCooldown, 10*time.Minute - time.Millisecond, "⚡ primary снова недоступен — уход на backup на 10 мин (таймаут)"},
+		{failover.StateActivePrimary, failover.StateCooldown, 30 * time.Second, "⚡ primary снова недоступен — уход на backup на 30 с (таймаут)"},
+		{failover.StateConfirmingRecovery, failover.StateActiveBackup, 5 * time.Minute, "⚡ откат на backup на 5 мин — primary не удержался (таймаут)"},
+		{failover.StateConfirmingRecovery, failover.StateActiveBackup, 0, "⚡ откат на backup — primary не удержался (таймаут)"},
+	} {
+		var leftAt time.Time
+		ev, _ := renderFailoverEvent(failover.Event{
+			Kind: failover.EventFailover, From: c.from, To: c.to, Wait: c.wait, Detail: "таймаут",
+		}, &leftAt)
+		if ev.Text != c.want {
+			t.Errorf("got  %q\nwant %q", ev.Text, c.want)
+		}
+	}
+
+	// What happens in between stays out of the chat.
+	for _, tr := range [][2]failover.State{
+		{failover.StateCooldown, failover.StateActiveBackup},
+		{failover.StateActiveBackup, failover.StateTestingRecovery},
+		{failover.StateTestingRecovery, failover.StateActiveBackup},
+	} {
+		leftAt := time.Now()
+		if ev, fwd := renderFailoverEvent(failover.Event{Kind: failover.EventFailover, From: tr[0], To: tr[1], Wait: time.Minute}, &leftAt); fwd {
+			t.Errorf("%s -> %s is sent to the chat: %q", tr[0], tr[1], ev.Text)
+		}
+	}
+}
+
+func TestWaitLine(t *testing.T) {
+	if got, want := waitLine(7*time.Minute, 2), "⏳ primary падает раз за разом: на backup ещё 7 мин, потом проверю его снова"; got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+	if got, want := waitLine(40*time.Second, 0), "⏳ на backup ещё 40 с, потом проверю primary"; got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
 	}
 }
 

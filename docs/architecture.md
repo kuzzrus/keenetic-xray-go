@@ -107,8 +107,8 @@ not just structurally inspected.
 
 ## Failover state machine
 
-Four states: `ACTIVE_PRIMARY`, `ACTIVE_BACKUP` (reached only after a
-failed recovery confirmation, waiting out a backoff), `TESTING_RECOVERY`,
+Five states: `ACTIVE_PRIMARY`, `ACTIVE_BACKUP` (primary is left alone for a
+while, see below), `TESTING_RECOVERY`, `CONFIRMING_RECOVERY`,
 `COOLDOWN`. Health checks are a real HTTP GET through the live SOCKS5
 proxy, never bare ICMP or a raw TCP connect -- those don't prove the
 VLESS/TLS/auth path actually works, and ICMP is frequently filtered
@@ -121,9 +121,19 @@ live-probe failures, with no pre-test, since there's nothing to protect
 by double-checking a path already known to be bad. Failing back to
 primary requires 3 consecutive successes against an *isolated, zero-risk*
 throwaway `xray` instance before production traffic is touched at all,
-then one live confirmation check -- and rolls back with a 5-minute
-backoff if that confirmation fails, rather than retrying against a
-flapping primary every 30 seconds.
+then one live confirmation check -- and rolls back if that fails.
+
+A return that doesn't last costs more than it brings: leaving and coming
+back are two restarts of `xray`, and each cuts every open connection. So a
+primary that fails its confirmation, or fails again within an hour of a
+return (`relapseWindow`), is left alone in `ACTIVE_BACKUP` for
+`rollback_backoff_seconds` (5 minutes), then for twice and four times that
+(`Machine.primaryLost`). The wait is only worth it on a backup that works:
+backup is probed all the while, and when it fails too, `TESTING_RECOVERY`
+starts early. There primary and backup are asked at the same time, so that a
+dead backup is no obstacle to going back; if instead backup, or another
+server from the pool, works again, the rest of the wait goes on. An operator's
+switch to primary, or another server as primary, ends it.
 
 ## What this project deliberately does not do
 

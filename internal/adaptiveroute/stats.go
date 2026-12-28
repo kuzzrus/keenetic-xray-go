@@ -135,13 +135,14 @@ func RecordEvent(ev Event, at time.Time) {
 type StatsSnapshot struct {
 	Since            time.Time
 	Total, Hour, Day Counts
+	Sites            int // how many are remembered (KnownSites)
 }
 
 // Stats returns the current counters.
 func Stats(now time.Time) StatsSnapshot {
 	stats.mu.Lock()
 	defer stats.mu.Unlock()
-	s := StatsSnapshot{Since: stats.since, Total: stats.total}
+	s := StatsSnapshot{Since: stats.since, Total: stats.total, Sites: len(stats.sites)}
 	cur := bucketKey(now)
 	for k, b := range stats.buckets {
 		age := cur - k

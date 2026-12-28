@@ -33,15 +33,16 @@ func tsvField(s string) string {
 
 // formatAdaptiveList renders the router's answer to adrt_list.
 //
-//	#n   total  probation confirmed block l7sni unknown
+//	#n   total  probation confirmed block l7sni unknown named(since v0.32.138)
 //	#hour/#day/#total   one count per adaptiveroute.Event, in its order
 //	#since  unix time of the first event the daemon recorded, 0 if none
 //	#excl   how many entries the never-route list holds
+//	#sites  how many sites are remembered as blocked
 //	addr  tier  seconds-left(-1: never expires)  reason  client  proto  dport  host
 func formatAdaptiveList(entries []adaptiveroute.Entry, st adaptiveroute.StatsSnapshot, excluded int) string {
 	var b strings.Builder
 	t := adaptiveroute.TallyEntries(entries)
-	fmt.Fprintf(&b, "#n\t%d\t%d\t%d\t%d\t%d\t%d\n", t.Total, t.Probation, t.Confirmed, t.Block, t.L7SNI, t.Unknown)
+	fmt.Fprintf(&b, "#n\t%d\t%d\t%d\t%d\t%d\t%d\t%d\n", t.Total, t.Probation, t.Confirmed, t.Block, t.L7SNI, t.Unknown, t.Named)
 	for _, w := range []struct {
 		name string
 		c    adaptiveroute.Counts
@@ -56,7 +57,7 @@ func formatAdaptiveList(entries []adaptiveroute.Entry, st adaptiveroute.StatsSna
 	if !st.Since.IsZero() {
 		since = st.Since.Unix()
 	}
-	fmt.Fprintf(&b, "#since\t%d\n#excl\t%d\n", since, excluded)
+	fmt.Fprintf(&b, "#since\t%d\n#excl\t%d\n#sites\t%d\n", since, excluded, st.Sites)
 
 	for i, e := range entries {
 		if i >= adaptiveListMaxRows {
@@ -115,7 +116,7 @@ func (h *RouterHandler) adaptiveRouteList(ctx context.Context) (string, error) {
 // l7sni capture reads the list too.
 func (h *RouterHandler) adaptiveRouteExclude(ctx context.Context, args []string) (string, error) {
 	if len(args) == 0 {
-		return "", fmt.Errorf("usage: adrt_excl <ip|a.b.c.d/nn>")
+		return "", fmt.Errorf("usage: adrt_excl <ip|a.b.c.d/nn|сайт>")
 	}
 	path, err := h.excludedPath()
 	if err != nil {
@@ -152,7 +153,7 @@ func (h *RouterHandler) adaptiveRouteExclude(ctx context.Context, args []string)
 // address again if it looks blocked.
 func (h *RouterHandler) adaptiveRouteInclude(args []string) (string, error) {
 	if len(args) == 0 {
-		return "", fmt.Errorf("usage: adrt_incl <ip|a.b.c.d/nn>")
+		return "", fmt.Errorf("usage: adrt_incl <ip|a.b.c.d/nn|сайт>")
 	}
 	path, err := h.excludedPath()
 	if err != nil {
@@ -198,9 +199,15 @@ func adaptiveActivityText(t adaptiveroute.Tally, st adaptiveroute.StatsSnapshot,
 		if t.L7SNI > 0 {
 			fmt.Fprintf(&b, " · по имени %d", t.L7SNI)
 		}
+		if t.Named > 0 {
+			fmt.Fprintf(&b, " · по памяти %d", t.Named)
+		}
 		if t.Unknown > 0 {
 			fmt.Fprintf(&b, " · без пометки %d", t.Unknown)
 		}
+	}
+	if st.Sites > 0 {
+		fmt.Fprintf(&b, "\nСайтов в памяти: %d", st.Sites)
 	}
 	if st.Since.IsZero() {
 		b.WriteString("\nС запуска демона классификатор ничего не ловил")

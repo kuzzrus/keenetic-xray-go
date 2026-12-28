@@ -109,7 +109,7 @@ func (h *RouterHandler) adaptiveRouteShow(ctx context.Context) (string, error) {
 	} else {
 		b.WriteString(", укрупнение блоков: выкл")
 	}
-	b.WriteString("\n" + a.DirectCheckRU())
+	b.WriteString("\n" + a.DirectCheckRU() + "\n" + a.NamesRU())
 	b.WriteString(l7sniLine)
 
 	if !keenetic.Available() {
@@ -446,6 +446,46 @@ func (h *RouterHandler) adaptiveRouteSetCheck(args []string) (string, error) {
 		return "", err
 	}
 	return h.Config.AdaptiveRoute.DirectCheckRU(), nil
+}
+
+// adaptiveNamesMaxRows caps the list of remembered sites, which goes into one
+// message.
+const adaptiveNamesMaxRows = 60
+
+// adaptiveRouteNames switches the memory for sites (AdaptiveRoute.DisableNames),
+// live like the settings around it, or lists what is in it.
+func (h *RouterHandler) adaptiveRouteNames(args []string) (string, error) {
+	switch {
+	case len(args) == 0:
+		return adaptiveNamesText(h.Config.AdaptiveRoute, adaptiveroute.KnownSites(), time.Now()), nil
+	case len(args) > 1 || (args[0] != "on" && args[0] != "off"):
+		return "", fmt.Errorf("usage: adrt_names [on|off]")
+	}
+	h.Config.AdaptiveRoute.DisableNames = args[0] == "off"
+	if err := h.Config.Save(h.ConfigPath); err != nil {
+		return "", err
+	}
+	return h.Config.AdaptiveRoute.NamesRU(), nil
+}
+
+func adaptiveNamesText(a config.AdaptiveRouteConfig, sites []adaptiveroute.KnownSite, now time.Time) string {
+	if a.DisableNames {
+		return a.NamesRU()
+	}
+	if len(sites) == 0 {
+		return "Пока ни одного: роутер запоминает сайт, когда сам убедился, что напрямую тот не открывается."
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Напрямую не открываются: %d. Какой бы адрес им ни дали, он сразу уходит в туннель. "+
+		"Сайт, который неделю не подтверждался, роутер забывает.\n", len(sites))
+	for i, s := range sites {
+		if i == adaptiveNamesMaxRows {
+			fmt.Fprintf(&b, "\n…и ещё %d", len(sites)-i)
+			break
+		}
+		fmt.Fprintf(&b, "\n%s · проверен %s назад", s.Name, adaptiveroute.FormatLeft(now.Sub(s.Proven)))
+	}
+	return b.String()
 }
 
 // adaptiveRouteSetKnownRangeWidth caps how wide a promoted block may

@@ -269,13 +269,13 @@ func TestSummaryLineFor(t *testing.T) {
 	var h adaptiveroute.Counts
 	h[adaptiveroute.EventProbation], h[adaptiveroute.EventConfirmed], h[adaptiveroute.EventLapsed] = 5, 2, 3
 	line, ok := summaryLineFor(h)
-	want := "adaptive-route: last hour: 5 probations -> 2 confirmed, 3 lapsed without a verdict, 0 failed; 0 subnets widened, 0 excluded; 0 checked directly: 0 frozen, 0 taken back, 0 unclear"
+	want := "adaptive-route: last hour: 5 probations -> 2 confirmed, 3 lapsed without a verdict, 0 failed; 0 subnets widened, 0 excluded; 0 checked directly: 0 frozen, 0 taken back, 0 unclear; 0 to remembered sites"
 	if !ok || line != want {
 		t.Errorf("summary = %q, %v\nwant      %q", line, ok, want)
 	}
 	h[adaptiveroute.EventFailed], h[adaptiveroute.EventBlock], h[adaptiveroute.EventExcluded] = 1, 2, 4
-	h[adaptiveroute.EventCheck], h[adaptiveroute.EventFrozen], h[adaptiveroute.EventCleared], h[adaptiveroute.EventUnclear] = 20, 6, 7, 8
-	if line, _ := summaryLineFor(h); !strings.HasSuffix(line, "1 failed; 2 subnets widened, 4 excluded; 20 checked directly: 6 frozen, 7 taken back, 8 unclear") {
+	h[adaptiveroute.EventCheck], h[adaptiveroute.EventFrozen], h[adaptiveroute.EventCleared], h[adaptiveroute.EventUnclear], h[adaptiveroute.EventNamed] = 20, 6, 7, 8, 3
+	if line, _ := summaryLineFor(h); !strings.HasSuffix(line, "1 failed; 2 subnets widened, 4 excluded; 20 checked directly: 6 frozen, 7 taken back, 8 unclear; 3 to remembered sites") {
 		t.Errorf("summary = %q", line)
 	}
 }

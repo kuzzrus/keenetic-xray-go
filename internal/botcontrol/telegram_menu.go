@@ -515,9 +515,9 @@ func (b *TelegramBot) handleCallback(ctx context.Context, cb tgCallbackQuery) {
 		}
 		b.editCB(ctx, cb, tunTransportScreenText(id), tunTransportScreenKB(id))
 	case b.handleAdaptiveSwitch(ctx, cb, data):
-		// the 🎯 Адаптивная маршрутизация screen: adrt, act:adrt_*, adttl/adblk/adwid/adchk
+		// the 🎯 Адаптивная маршрутизация screen: adrt, act:adrt_*, adttl/adblk/adwid/adchk/adnam
 	case strings.HasPrefix(data, "adx") && b.handleAdaptiveCallback(ctx, cb, data):
-		// its lists: что в туннеле / исключения (adxO/adxL/adxI/adxE/adxX/adxP/adxR),
+		// its lists: что в туннеле / сайты в памяти / исключения (adxO/adxL/adxI/adxE/adxM/adxX/adxP/adxR),
 		// ⚙️ Дополнительно (adxA) and the 🔍 L7 SNI и QUIC screen (adxQ/adxS)
 	case strings.HasPrefix(data, "diagf:"):
 		go b.sendDiagFile(ctx, cb.Message.Chat.ID, strings.TrimPrefix(data, "diagf:"))

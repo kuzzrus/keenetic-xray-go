@@ -118,6 +118,10 @@ const (
 	// ActionAdaptiveRouteSetCheck: args[0] = "on" or "off" -- whether the
 	// router tries the direct path itself. Live within one classify tick.
 	ActionAdaptiveRouteSetCheck = "adrt_check"
+	// ActionAdaptiveRouteNames: args[0] = "on" or "off" -- whether the router
+	// remembers the sites that have turned out to be blocked, live within one
+	// classify tick; no args -> which ones it remembers (human text).
+	ActionAdaptiveRouteNames = "adrt_names"
 	// ActionAdaptiveRouteList: no args -> what is in the redirect set right
 	// now and why, as "#" header lines (counts, counters) plus one
 	// tab-separated line per entry. Machine-readable, for the bot's
@@ -127,7 +131,7 @@ const (
 	// file next to config.json. Exclude/Include take effect on the classify
 	// loop and the l7sni capture within a tick; Exclude also takes the
 	// entry out of the redirect set at once.
-	ActionAdaptiveRouteExclude  = "adrt_excl"   // args[0] = an IPv4 address or a.b.c.d/nn
+	ActionAdaptiveRouteExclude  = "adrt_excl"   // args[0] = an IPv4 address, a.b.c.d/nn or (since v0.32.138) a site
 	ActionAdaptiveRouteInclude  = "adrt_incl"   // args[0] = an entry of the list
 	ActionAdaptiveRouteExcluded = "adrt_exlist" // no args -> "#excl <count> <skipped>", then one entry per line
 	// L7 SNI hostname detection, a companion to adaptive routing above --

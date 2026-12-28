@@ -18,9 +18,9 @@ import (
 //
 // Callback data: "adrt:<router>" opens the screen, "act:adrt_on:<router>" and
 // "act:adrt_off:<router>" are the switch. "adxA:<router>" opens ⚙️ Дополнительно,
-// whose buttons are "adttl:", "adblk:", "adwid:", "adchk:" and
-// "act:adrt_flush:<router>". All but adxA are older than this layout: buttons in
-// messages from before it keep working.
+// whose buttons are "adttl:", "adblk:", "adwid:", "adchk:", "adnam:" and
+// "act:adrt_flush:<router>". All but adxA and adnam are older than this layout:
+// buttons in messages from before it keep working.
 
 // adaptiveState is where the switch stands, as far as the router said.
 type adaptiveState struct {
@@ -126,6 +126,8 @@ func adaptiveMoreText(id, head string) string {
 		"вместе с нужным уходит и соседнее. «Откл» — только сами адреса.\n"+
 		"• Потолок — самая большая сеть, которую можно забрать целиком: /24 — маленькая, /16 — огромная.\n"+
 		"• Проверка напрямую — роутер сам пробует открыть адрес мимо туннеля: открылся — туннель не нужен.\n"+
+		"• Помнить сайты — сайт, который оказался заблокирован, роутер запоминает по имени: сменит адрес, а "+
+		"в туннель всё равно пойдёт сразу. Имена он узнаёт из DNS-ответов домашним устройствам и никуда не отправляет.\n"+
 		"• L7 SNI и QUIC — узнавать сайты из ваших списков по имени, даже если устройство спрашивает "+
 		"не тот DNS, что стоит на роутере. L7 SNI включается вместе с адаптивной маршрутизацией, QUIC — отдельно.\n"+
 		"• Очистить список — забыть всё найденное и начать заново; программа на роутере перезапустится.\n\n"+
@@ -146,6 +148,7 @@ func adaptiveMoreKB(id string) inlineKeyboard {
 		{{Text: "Потолок: /24", CallbackData: "adwid:" + id + ":24"}, {Text: "/20", CallbackData: "adwid:" + id + ":20"},
 			{Text: "/18 (по умолч.)", CallbackData: "adwid:" + id + ":18"}, {Text: "/16", CallbackData: "adwid:" + id + ":16"}},
 		{{Text: "Проверка напрямую: вкл", CallbackData: "adchk:" + id + ":on"}, {Text: "Откл", CallbackData: "adchk:" + id + ":off"}},
+		{{Text: "Помнить сайты: вкл", CallbackData: "adnam:" + id + ":on"}, {Text: "Откл", CallbackData: "adnam:" + id + ":off"}},
 		{{Text: "🔍 L7 SNI и QUIC", CallbackData: "adxQ:" + id}},
 		{{Text: "🧹 Очистить список", CallbackData: "act:adrt_flush:" + id}},
 		{{Text: "🔄 Обновить", CallbackData: "adxA:" + id}, {Text: "⬅️ Назад", CallbackData: "adrt:" + id}},
@@ -232,6 +235,7 @@ var adaptiveSettings = map[string]string{
 	"adblk": ActionAdaptiveRouteSetBlockThreshold,
 	"adwid": ActionAdaptiveRouteSetKnownRangeWidth,
 	"adchk": ActionAdaptiveRouteSetCheck,
+	"adnam": ActionAdaptiveRouteNames,
 }
 
 // handleAdaptiveSwitch routes the buttons of the screen and of ⚙️ Дополнительно

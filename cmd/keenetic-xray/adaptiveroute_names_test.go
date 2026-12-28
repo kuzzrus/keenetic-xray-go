@@ -299,6 +299,7 @@ type memoryRig struct {
 	state *classifier.State
 	log   safeLog
 	now   time.Time
+	slow  chan struct{} // unless nil: reading the router's lists takes until it is closed
 }
 
 func newMemoryRig(t *testing.T, routes ...keenetic.LiveRoute) *memoryRig {
@@ -311,6 +312,9 @@ func newMemoryRig(t *testing.T, routes ...keenetic.LiveRoute) *memoryRig {
 	t.Setenv("KEENETIC_XRAY_CONFIG", path)
 	oldRead := l7sniReadRoutes
 	l7sniReadRoutes = func(context.Context) ([]keenetic.LiveRoute, error) {
+		if r.slow != nil {
+			<-r.slow
+		}
 		if routes == nil {
 			return nil, errors.New("not now")
 		}
@@ -375,10 +379,12 @@ func (r *memoryRig) listed() string {
 func TestSiteMemory(t *testing.T) {
 	r := newMemoryRig(t, keenetic.LiveRoute{Group: "domain-list1", Iface: "UsbLte0", Entries: []string{"b.example"}})
 	r.blocked("a.example", "www.b.example", "c.example")
+	r.slow = make(chan struct{})
 	r.tick()
 	if r.waitsFor() != "" || r.listed() != "a.example www.b.example c.example" {
 		t.Errorf("waits for %q, lists %q before the router's own lists have been read", r.waitsFor(), r.listed())
 	}
+	close(r.slow)
 	eventually(t, "the router's lists", func() bool { return l7sniRouterCache.Load() != nil })
 	r.tick()
 	if r.waitsFor() != "a.example c.example" || r.listed() != "a.example c.example" {

@@ -45,13 +45,11 @@ type OfflineWatcher struct {
 	Interval  time.Duration // 0 -> DefaultOfflineCheckInterval
 	Notify    func(routerID string, online bool)
 
-	online map[string]bool // routerID -> last known online state
+	started time.Time
+	online  map[string]bool // routerID -> last known online state
 }
 
-// Run checks on a ticker until ctx is cancelled. The first check seeds
-// state from the current registry without notifying, so a control-server
-// restart doesn't spray "offline"/"online" messages for the existing
-// routers.
+// Run checks on a ticker until ctx is cancelled.
 func (w *OfflineWatcher) Run(ctx context.Context) {
 	threshold := w.Threshold
 	if threshold <= 0 {
@@ -62,9 +60,7 @@ func (w *OfflineWatcher) Run(ctx context.Context) {
 		interval = DefaultOfflineCheckInterval
 	}
 
-	w.online = map[string]bool{}
-	w.scan(threshold, false) // seed, don't notify
-
+	w.begin(threshold)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -72,22 +68,45 @@ func (w *OfflineWatcher) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			w.scan(threshold, true)
+			w.scan(threshold)
 		}
 	}
 }
 
-func (w *OfflineWatcher) scan(threshold time.Duration, notify bool) {
+// begin takes over from the previous process of the server: which routers were
+// online when that one stopped, which may be a while ago. That is no news now, but
+// those have had nothing to poll since, so they get the threshold once more from
+// here on: long enough to be back unnoticed, and one that does not come back is
+// reported.
+func (w *OfflineWatcher) begin(threshold time.Duration) {
+	w.started = time.Now()
+	w.online = map[string]bool{}
+	stopped := w.Store.LoadedAt()
+	if stopped.IsZero() {
+		stopped = w.started
+	}
+	for _, r := range w.Store.Routers() {
+		if !r.LastPollAt.IsZero() {
+			w.online[r.ID] = stopped.Sub(r.LastPollAt) < threshold
+		}
+	}
+}
+
+func (w *OfflineWatcher) scan(threshold time.Duration) {
 	seen := map[string]bool{}
 	for _, r := range w.Store.Routers() {
 		seen[r.ID] = true
 		if r.LastPollAt.IsZero() {
 			continue // never connected -- not "offline"
 		}
-		up := time.Since(r.LastPollAt) < threshold
 		prev, known := w.online[r.ID]
+		last := r.LastPollAt
+		if prev && last.Before(w.started) {
+			last = w.started
+		}
+		up := time.Since(last) < threshold
 		w.online[r.ID] = up
-		if notify && known && prev != up && w.Notify != nil {
+		if known && prev != up && w.Notify != nil {
 			w.Notify(r.ID, up)
 		}
 	}

@@ -256,7 +256,7 @@ func (b *TelegramBot) scanStart(ctx context.Context, chatID int64, msgID int, to
 	}
 	b.editMessageText(ctx, chatID, msgID,
 		"🔎 Читаю "+strings.Join(seeds, ", ")+" через туннель и проверяю найденные домены — напрямую и через туннель…\n⏳ до минуты", inlineKeyboard{})
-	go func() {
+	b.inBackground(chatID, func() {
 		res, ok := b.Store.AwaitResult(ctx, routerID, cmdID, b.scanTimeout())
 		switch {
 		case !ok:
@@ -292,7 +292,7 @@ func (b *TelegramBot) scanStart(ctx context.Context, chatID int64, msgID int, to
 			return // closed while it ran
 		}
 		b.editMessageText(ctx, chatID, msgID, text, kb)
-	}()
+	})
 }
 
 // scanAdd adds the ticked hosts to the list with the ordinary routes_add.
@@ -326,7 +326,7 @@ func (b *TelegramBot) scanAdd(ctx context.Context, chatID int64, msgID int, tok 
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, fmt.Sprintf("➕ Добавляю в список %q: доменов %d, IP-адресов %d…", list, len(hosts), len(ips)), inlineKeyboard{})
-	go func() {
+	b.inBackground(chatID, func() {
 		var parts []string
 		okSoFar, ipsAdded := true, false
 		if len(hosts) > 0 {
@@ -358,7 +358,7 @@ func (b *TelegramBot) scanAdd(ctx context.Context, chatID int64, msgID int, tok 
 			b.dropScan(tok)
 		}
 		b.editMessageText(ctx, chatID, msgID, msg, backKB("rtm:"+routerID))
-	}()
+	})
 }
 
 // view is the hosts the operator can tick right now: the recommended ones,

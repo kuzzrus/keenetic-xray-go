@@ -166,7 +166,7 @@ func (b *TelegramBot) openPresetCategoriesScreen(ctx context.Context, cb tgCallb
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "📦 Готовые списки "+id+"\n\n⏳ загружаю…", routesBackKB(id))
-	go func() {
+	b.inBackground(chatID, func() {
 		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
 		if !ok {
 			b.editMessageText(ctx, chatID, msgID, "📦 Готовые списки "+id+"\n\n⌛ роутер не ответил", routesBackKB(id))
@@ -184,7 +184,7 @@ func (b *TelegramBot) openPresetCategoriesScreen(ctx context.Context, cb tgCallb
 		}
 		b.setPresetMenu(chatID, pm)
 		b.editMessageText(ctx, chatID, msgID, presetCategoriesText(id, pm), presetCategoriesKB(id, pm))
-	}()
+	})
 }
 
 func presetCategoriesText(id string, pm presetMenu) string {
@@ -313,7 +313,7 @@ func (b *TelegramBot) enqueuePresetAction(ctx context.Context, cb tgCallbackQuer
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "📦 Готовые списки "+id+"\n\n⏳ …", routesBackKB(id))
-	go func() {
+	b.inBackground(chatID, func() {
 		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
 		head := "✅ готово"
 		switch {
@@ -360,7 +360,7 @@ func (b *TelegramBot) enqueuePresetAction(ctx context.Context, cb tgCallbackQuer
 		}
 		rows = append(rows, []inlineButton{{Text: "⬅️ Категории", CallbackData: "rtp:" + id}})
 		b.editMessageText(ctx, chatID, msgID, head+"\n\n📦 "+cat, inlineKeyboard{InlineKeyboard: rows})
-	}()
+	})
 }
 
 // handlePresetCallback handles every rtp* callback. Returns false if data

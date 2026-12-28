@@ -189,7 +189,7 @@ func (b *TelegramBot) showAdaptiveScreen(ctx context.Context, chatID int64, msgI
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, withHead(head, adaptiveScreenTitle(id)+"\n\n⏳ спрашиваю роутер…"), backKB("router:"+id))
-	go func() {
+	b.inBackground(chatID, func() {
 		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
 		if b.screens.current(chatID, msgID) != tap {
 			return
@@ -202,7 +202,7 @@ func (b *TelegramBot) showAdaptiveScreen(ctx context.Context, chatID int64, msgI
 		default:
 			draw(parseAdaptiveShow(res.Output), head)
 		}
-	}()
+	})
 }
 
 // switchAdaptive presses the switch and draws the screen as it is afterwards.
@@ -316,13 +316,13 @@ func (b *TelegramBot) runAndRedraw(ctx context.Context, chatID int64, msgID int,
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, wait, kb)
-	go func() {
+	b.inBackground(chatID, func() {
 		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.waitFor(action))
 		if !ok {
 			res = nil
 		}
 		done(res)
-	}()
+	})
 }
 
 // headFromRouter asks the router for the text that belongs on top of a screen
@@ -342,7 +342,7 @@ func (b *TelegramBot) headFromRouter(ctx context.Context, cb tgCallbackQuery, id
 	if err != nil {
 		return
 	}
-	go func() {
+	b.inBackground(chatID, func() {
 		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
 		if !ok || res.Err != "" || b.screens.current(chatID, msgID) != tap {
 			return
@@ -350,5 +350,5 @@ func (b *TelegramBot) headFromRouter(ctx context.Context, cb tgCallbackQuery, id
 		if head := strings.TrimSpace(res.Output); head != "" {
 			draw(head)
 		}
-	}()
+	})
 }

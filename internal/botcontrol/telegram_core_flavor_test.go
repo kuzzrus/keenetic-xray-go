@@ -99,7 +99,7 @@ func TestTelegramBot_CoreScreen_FlavorButtonsEnqueueUpdateCore(t *testing.T) {
 		for time.Now().Before(deadline) && got == nil {
 			if cmd, _ := store.Dequeue("r1"); cmd != nil {
 				got = cmd
-				_ = store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "xray-core обновлён"})
+				store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "xray-core обновлён"})
 			} else {
 				time.Sleep(20 * time.Millisecond)
 			}

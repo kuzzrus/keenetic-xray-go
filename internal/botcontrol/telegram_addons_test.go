@@ -126,7 +126,7 @@ func TestTelegramBot_AddonsScreen_ConfigureWizard(t *testing.T) {
 			if len(cmd.Args) != 3 || cmd.Args[0] != "nfqws2" || cmd.Args[1] != "mode=list" || cmd.Args[2] != "tcp_ports=443,80" {
 				t.Fatalf("args = %v, want [nfqws2 mode=list tcp_ports=443,80]", cmd.Args)
 			}
-			_ = store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "nfqws2: настройки применены"})
+			store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "nfqws2: настройки применены"})
 			break
 		}
 		time.Sleep(20 * time.Millisecond)

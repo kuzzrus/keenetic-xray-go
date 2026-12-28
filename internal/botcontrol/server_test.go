@@ -17,6 +17,7 @@ func testServer(t *testing.T) (*httptest.Server, *Store) {
 	if err != nil {
 		t.Fatalf("LoadStore: %v", err)
 	}
+	mustRegister(t, store, "router-1")
 	auth := StaticRouterAuth{"router-1": "token-1"}
 	srv := NewServer(ServerConfig{Store: store, Auth: auth, Fingerprint: "deadbeef"})
 	ts := httptest.NewServer(srv)
@@ -315,5 +316,25 @@ func TestListenAndServeTLS_ShutsDownOnContextCancel(t *testing.T) {
 		}
 	case <-time.After(6 * time.Second):
 		t.Fatal("ListenAndServeTLS did not shut down within 6s of context cancellation")
+	}
+}
+
+// An agent before v0.32.141 sends its answer whole, and would send it again and
+// again if it was refused.
+func TestServer_Result_LongAnswerIsCut(t *testing.T) {
+	ts, store := testServer(t)
+	log := "first line\n" + strings.Repeat("строка\n", 100_000) + "last line"
+	body, err := json.Marshal(Result{CommandID: "cmd-1", Output: log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp := doAuthed(t, ts, "/agent/result", "router-1", "token-1", body)
+	defer resp.Body.Close()
+	got := store.ResultFor("router-1", "cmd-1")
+	if resp.StatusCode != http.StatusOK || got == nil {
+		t.Fatalf("status = %d, result %v; want 200 and a result", resp.StatusCode, got != nil)
+	}
+	if n := len(got.Output); n > maxResultBytes+200 || !strings.HasPrefix(got.Output, "first line") || !strings.HasSuffix(got.Output, "last line") {
+		t.Errorf("%d bytes kept, %q … %q", n, got.Output[:20], got.Output[n-20:])
 	}
 }

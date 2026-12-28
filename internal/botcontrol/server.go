@@ -13,11 +13,15 @@ import (
 	"time"
 )
 
-// maxResultBytes caps an /agent/result request body. A command result is
-// a short status string; this just stops a misbehaving or hostile agent
-// (one holding a valid token) from streaming an unbounded body into the
-// decoder.
+// maxResultBytes is as much of a command's answer as anybody gets to see. The
+// agent cuts it down to that before it sends it (resultBody).
 const maxResultBytes = 256 * 1024
+
+// maxBodyBytes caps a request body, to stop a misbehaving or hostile agent (one
+// holding a valid token) from streaming an unbounded one into the decoder. It is
+// far above maxResultBytes for agents before v0.32.141: those send an answer whole,
+// and if it is refused they send it again, forever, and do nothing else.
+const maxBodyBytes = 4 << 20
 
 // RouterAuth resolves a router ID to its expected bearer token, and
 // reports whether that router is known at all. Separated from Server so
@@ -130,22 +134,19 @@ func (s *Server) handlePoll(w http.ResponseWriter, _ *http.Request, routerID str
 }
 
 func (s *Server) handleResult(w http.ResponseWriter, r *http.Request, routerID string) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxResultBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	var result Result
 	if err := json.NewDecoder(r.Body).Decode(&result); err != nil {
 		http.Error(w, "invalid body", http.StatusBadRequest)
 		return
 	}
-	if err := s.cfg.Store.RecordResult(routerID, result); err != nil {
-		s.cfg.Logger.Printf("record result for %s: %v", routerID, err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
+	result.Output, result.Err = cutMiddle(result.Output, maxResultBytes), cutMiddle(result.Err, maxResultBytes)
+	s.cfg.Store.RecordResult(routerID, result)
 	w.WriteHeader(http.StatusOK)
 }
 
 func (s *Server) handleEvent(w http.ResponseWriter, r *http.Request, routerID string) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxResultBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	var ev Event
 	if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
 		http.Error(w, "invalid body", http.StatusBadRequest)
@@ -158,17 +159,13 @@ func (s *Server) handleEvent(w http.ResponseWriter, r *http.Request, routerID st
 }
 
 func (s *Server) handleHeartbeat(w http.ResponseWriter, r *http.Request, routerID string) {
-	r.Body = http.MaxBytesReader(w, r.Body, maxResultBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 	var hb Heartbeat
 	if err := json.NewDecoder(r.Body).Decode(&hb); err != nil {
 		http.Error(w, "invalid body", http.StatusBadRequest)
 		return
 	}
-	if err := s.cfg.Store.SetStatus(routerID, hb.Status); err != nil {
-		s.cfg.Logger.Printf("set status for %s: %v", routerID, err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
-	}
+	s.cfg.Store.SetStatus(routerID, hb.Status)
 	w.WriteHeader(http.StatusOK)
 }
 

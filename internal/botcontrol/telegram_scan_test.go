@@ -39,7 +39,7 @@ func startScanAgent(t *testing.T, store *Store, handle func(Command) (out, errTe
 			a.cmds = append(a.cmds, *cmd)
 			a.mu.Unlock()
 			out, errText := handle(*cmd)
-			_ = store.RecordResult("r1", Result{CommandID: cmd.ID, Output: out, Err: errText})
+			store.RecordResult("r1", Result{CommandID: cmd.ID, Output: out, Err: errText})
 		}
 	}()
 	return a

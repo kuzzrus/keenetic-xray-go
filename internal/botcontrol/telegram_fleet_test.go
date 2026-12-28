@@ -27,9 +27,7 @@ func fleetBot(t *testing.T) (*TelegramBot, *fakeTelegram) {
 		if _, err := store.AddRouter(r.id, r.name); err != nil {
 			t.Fatal(err)
 		}
-		if err := store.SetStatus(r.id, "agent: "+r.agent+" (abc1234)\nvariant: full\n"); err != nil {
-			t.Fatal(err)
-		}
+		store.SetStatus(r.id, "agent: "+r.agent+" (abc1234)\nvariant: full\n")
 		store.state.Routers[r.id].LastPollAt = time.Now().Add(-r.silent)
 	}
 	mustRegister(t, store, "spare")
@@ -202,10 +200,10 @@ func TestUpdateAll_FollowsEveryRouter(t *testing.T) {
 	if err != nil || cmd == nil || cmd.Action != ActionSelfUpdate {
 		t.Fatalf("home fetched %+v, %v", cmd, err)
 	}
-	_ = b.Store.RecordResult("home", Result{CommandID: cmd.ID, Output: "обновление агента запущено"})
+	b.Store.RecordResult("home", Result{CommandID: cmd.ID, Output: "обновление агента запущено"})
 	fake.waitForText(t, 1, 7, "Дом — 🔄 обновляется")
 	b.NotifyEvent("home", Event{Kind: "daemon_start", Text: "▶️ демон запущен"})
-	_ = b.Store.SetStatus("home", "agent: 0.32.131 (def5678)\n")
+	b.Store.SetStatus("home", "agent: 0.32.131 (def5678)\n")
 	fake.waitForText(t, 1, 7, "Дом — 🔄 0.32.131 установлен")
 	b.NotifyEvent("home", Event{Kind: "self_update", Text: "✅ обновление 0.32.130 → 0.32.131: демон в эфире"})
 
@@ -228,7 +226,7 @@ func TestUpdateAll_FollowsEveryRouter(t *testing.T) {
 	if sent := fake.sentTo(1); len(sent) != 2 || !strings.Contains(sent[1].Text, "Дача") || !strings.Contains(sent[1].Text, "0.32.128 → 0.32.131") {
 		t.Errorf("sent %+v, want the news of the router that has come back", sent)
 	}
-	_ = b.Store.SetStatus("dacha", "agent: 0.32.131 (def5678)\n")
+	b.Store.SetStatus("dacha", "agent: 0.32.131 (def5678)\n")
 
 	// The question in another place, answered when there is nothing left to do.
 	fake.pushCallback(2, 9, "updallyes")
@@ -320,10 +318,10 @@ func TestFleetLine(t *testing.T) {
 			}
 			if tc.result != nil {
 				tc.result.CommandID = row.cmd
-				_ = b.Store.RecordResult("home", *tc.result)
+				b.Store.RecordResult("home", *tc.result)
 			}
 			if tc.agent != "" {
-				_ = b.Store.SetStatus("home", "agent: "+tc.agent+" (def5678)\n")
+				b.Store.SetStatus("home", "agent: "+tc.agent+" (def5678)\n")
 			}
 			b.Store.state.Routers["home"].LastPollAt = time.Now().Add(-tc.silent)
 			i := slices.IndexFunc(b.Store.Routers(), func(r RouterInfo) bool { return r.ID == "home" })

@@ -32,6 +32,7 @@ func TestIntegration_AgentAndServerRealTLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadStore: %v", err)
 	}
+	mustRegister(t, store, "router-1")
 	auth := StaticRouterAuth{"router-1": "secret-token"}
 	server := NewServer(ServerConfig{Store: store, Auth: auth, Fingerprint: fingerprint})
 
@@ -104,6 +105,7 @@ func TestIntegration_AgentRejectsWrongFingerprintAgainstRealServer(t *testing.T)
 	if err != nil {
 		t.Fatalf("LoadStore: %v", err)
 	}
+	mustRegister(t, store, "router-1")
 	auth := StaticRouterAuth{"router-1": "secret-token"}
 	server := NewServer(ServerConfig{Store: store, Auth: auth, Fingerprint: "irrelevant"})
 

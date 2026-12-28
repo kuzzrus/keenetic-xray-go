@@ -46,7 +46,7 @@ func (b *TelegramBot) openRoutesScreen(ctx context.Context, cb tgCallbackQuery, 
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "📍 Маршруты "+id+"\n\n⏳ загружаю списки…", routesBackKB(id))
-	go func() {
+	b.inBackground(chatID, func() {
 		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
 		if !ok {
 			b.editMessageText(ctx, chatID, msgID, "📍 Маршруты "+id+"\n\n⌛ роутер не ответил", routesBackKB(id))
@@ -59,7 +59,7 @@ func (b *TelegramBot) openRoutesScreen(ctx context.Context, cb tgCallbackQuery, 
 		items := parseRouteNames(res.Output)
 		b.setRouteMenu(chatID, routeMenu{routerID: id, items: items})
 		b.editMessageText(ctx, chatID, msgID, routesListText(id, items), routesListKB(id, items))
-	}()
+	})
 }
 
 func parseRouteNames(out string) []routeItem {
@@ -306,7 +306,7 @@ func (b *TelegramBot) enqueueRouteAction(ctx context.Context, cb tgCallbackQuery
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "📍 Маршруты "+id+"\n\n⏳ …", routesBackKB(id))
-	go func() {
+	b.inBackground(chatID, func() {
 		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
 		head := "✅ готово"
 		switch {
@@ -331,7 +331,7 @@ func (b *TelegramBot) enqueueRouteAction(ctx context.Context, cb tgCallbackQuery
 		items := parseRouteNames(nr.Output)
 		b.setRouteMenu(chatID, routeMenu{routerID: id, items: items})
 		b.editMessageText(ctx, chatID, msgID, head+"\n\n"+routesListText(id, items), routesListKB(id, items))
-	}()
+	})
 }
 
 // enqueueRoutesStatus runs the router-vs-config drift check and shows the
@@ -348,17 +348,19 @@ func (b *TelegramBot) enqueueRoutesStatus(ctx context.Context, cb tgCallbackQuer
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "📍 Маршруты "+id+"\n\n⏳ …", routesBackKB(id))
-	go func() {
+	b.inBackground(chatID, func() {
 		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
-		body := res.Output
+		var body string
 		switch {
 		case !ok:
 			body = "⌛ роутер не ответил"
 		case res.Err != "":
 			body = "⚠️ " + res.Err
+		default:
+			body = res.Output
 		}
 		b.editMessageText(ctx, chatID, msgID, "📍 Маршруты "+id+"\n\n"+body, routesBackKB(id))
-	}()
+	})
 }
 
 // enqueueRoutesManual reports the operator's own (non-keenetic-xray)
@@ -373,17 +375,19 @@ func (b *TelegramBot) enqueueRoutesManual(ctx context.Context, cb tgCallbackQuer
 		return
 	}
 	b.editMessageText(ctx, chatID, msgID, "📍 Маршруты "+id+"\n\n⏳ …", routesBackKB(id))
-	go func() {
+	b.inBackground(chatID, func() {
 		res, ok := b.Store.AwaitResult(ctx, id, cmdID, b.resultTimeout())
-		body := res.Output
+		var body string
 		switch {
 		case !ok:
 			body = "⌛ роутер не ответил"
 		case res.Err != "":
 			body = "⚠️ " + res.Err
+		default:
+			body = res.Output
 		}
 		b.editMessageText(ctx, chatID, msgID, "📍 Маршруты "+id+"\n\n"+body, routesBackKB(id))
-	}()
+	})
 }
 
 // startRouteEntriesForList jumps straight to the "paste domains/subnets"

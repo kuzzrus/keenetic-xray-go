@@ -9,10 +9,13 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // DefaultPollInterval is how often the agent asks the control server for
@@ -228,7 +231,8 @@ func commandTimeout(action string, def time.Duration) time.Duration {
 // a previous call's failed postResult) before asking for new work, then
 // executes at most one newly-dequeued command. It returns the result
 // that still needs delivering on the *next* call -- nil once everything
-// in flight has actually reached the control server.
+// in flight has actually reached the control server, or was turned down
+// there for good (see refusedForGood).
 //
 // Retrying the delivery, not the command: a command that already ran
 // must never run a second time just because its result got lost in
@@ -245,7 +249,7 @@ func pollOnce(ctx context.Context, client *http.Client, opts AgentOptions, handl
 	if unposted != nil {
 		var stillUnposted *Result
 		runBounded(ctx, resultTimeout, func(c context.Context) {
-			if err := postResult(c, client, opts, *unposted); err != nil {
+			if err := postResult(c, client, opts, *unposted); err != nil && !refusedForGood(err) {
 				stillUnposted = unposted // still not delivered -- retry again next tick
 			}
 		})
@@ -264,7 +268,7 @@ func pollOnce(ctx context.Context, client *http.Client, opts AgentOptions, handl
 
 	var result Result
 	runBounded(ctx, commandTimeout(cmd.Action, cmdTimeout), func(c context.Context) {
-		output, err := handle.Handle(c, *cmd)
+		output, err := handleCommand(c, handle, *cmd)
 		result = Result{CommandID: cmd.ID, Output: output, Completed: time.Now()}
 		if err != nil {
 			result.Err = err.Error()
@@ -273,11 +277,23 @@ func pollOnce(ctx context.Context, client *http.Client, opts AgentOptions, handl
 
 	var unpostedResult *Result
 	runBounded(ctx, resultTimeout, func(c context.Context) {
-		if perr := postResult(c, client, opts, result); perr != nil {
+		if perr := postResult(c, client, opts, result); perr != nil && !refusedForGood(perr) {
 			unpostedResult = &result
 		}
 	})
 	return unpostedResult
+}
+
+// handleCommand is handle.Handle with a panic turned into an error: the agent
+// shares its process with the tunnel, and a mistake in one command must not take
+// that down.
+func handleCommand(ctx context.Context, handle Handler, cmd Command) (output string, err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			output, err = "", fmt.Errorf("внутренняя ошибка на роутере: %v\n\n%s", p, debug.Stack())
+		}
+	}()
+	return handle.Handle(ctx, cmd)
 }
 
 func poll(ctx context.Context, client *http.Client, opts AgentOptions) (*Command, error) {
@@ -289,11 +305,58 @@ func poll(ctx context.Context, client *http.Client, opts AgentOptions) (*Command
 }
 
 func postResult(ctx context.Context, client *http.Client, opts AgentOptions, result Result) error {
-	body, err := json.Marshal(result)
+	body, err := resultBody(result)
 	if err != nil {
 		return err
 	}
 	return doJSON(ctx, client, opts, "/agent/result", body, nil)
+}
+
+// resultBody is result as JSON, cut down to what the control server takes.
+func resultBody(result Result) ([]byte, error) {
+	output, errText := result.Output, result.Err
+	for limit := maxResultBytes / 2; ; limit /= 2 {
+		body, err := json.Marshal(result)
+		if err != nil || len(body) <= maxResultBytes {
+			return body, err
+		}
+		result.Output, result.Err = cutMiddle(output, limit), cutMiddle(errText, limit)
+	}
+}
+
+// cutMiddle leaves the beginning and the end of s, some limit bytes together: a
+// report starts with what it is about, and a log ends with the news.
+func cutMiddle(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	head, tail := limit/2, len(s)-limit/2
+	for head > 0 && !utf8.RuneStart(s[head]) {
+		head--
+	}
+	for tail < len(s) && !utf8.RuneStart(s[tail]) {
+		tail++
+	}
+	return fmt.Sprintf("%s\n\n… (вырезано %d КБ: ответ слишком длинный) …\n\n%s", s[:head], (tail-head)>>10, s[tail:])
+}
+
+// statusError is an answer other than 200 from the control server.
+type statusError struct {
+	path, status string
+	code         int
+}
+
+func (e *statusError) Error() string {
+	return fmt.Sprintf("POST %s: unexpected status %s", e.path, e.status)
+}
+
+// refusedForGood reports whether the control server has turned the request itself
+// down, and would again. Work has to go on without a result of that kind: until it
+// is delivered the agent fetches nothing else. A 401 is about who is asking, and
+// may pass.
+func refusedForGood(err error) bool {
+	var e *statusError
+	return errors.As(err, &e) && (e.code == http.StatusBadRequest || e.code == http.StatusRequestEntityTooLarge)
 }
 
 func doJSON(ctx context.Context, client *http.Client, opts AgentOptions, path string, body []byte, out any) error {
@@ -313,7 +376,7 @@ func doJSON(ctx context.Context, client *http.Client, opts AgentOptions, path st
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("POST %s: unexpected status %s", path, resp.Status)
+		return &statusError{path: path, status: resp.Status, code: resp.StatusCode}
 	}
 	if out == nil {
 		return nil

@@ -36,7 +36,7 @@ func TestTelegramBot_RoutesStatusStaysOnRoutesScreen(t *testing.T) {
 			deadline := time.Now().Add(3 * time.Second)
 			for time.Now().Before(deadline) {
 				if cmd, _ := store.Dequeue("home"); cmd != nil {
-					_ = store.RecordResult("home", Result{CommandID: cmd.ID, Output: out})
+					store.RecordResult("home", Result{CommandID: cmd.ID, Output: out})
 					break
 				}
 				time.Sleep(20 * time.Millisecond)
@@ -93,7 +93,7 @@ func TestTelegramBot_RoutesManualStaysOnRoutesScreen(t *testing.T) {
 			deadline := time.Now().Add(3 * time.Second)
 			for time.Now().Before(deadline) {
 				if cmd, _ := store.Dequeue("home"); cmd != nil {
-					_ = store.RecordResult("home", Result{CommandID: cmd.ID, Output: out})
+					store.RecordResult("home", Result{CommandID: cmd.ID, Output: out})
 					break
 				}
 				time.Sleep(20 * time.Millisecond)

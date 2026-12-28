@@ -41,9 +41,7 @@ func TestAgentTooOldForCore(t *testing.T) {
 			id := fmt.Sprintf("r%d", i)
 			mustRegister(t, store, id)
 			if c.status != "" {
-				if err := store.SetStatus(id, c.status); err != nil {
-					t.Fatal(err)
-				}
+				store.SetStatus(id, c.status)
 			}
 			why := bot.agentTooOldForCore(id, c.args)
 			if (why != "") != (c.needs != "") || !strings.Contains(why, c.needs) {
@@ -62,9 +60,7 @@ func TestTelegramBot_AnOldAgentIsNotSentOntoAFlatOnlyCore(t *testing.T) {
 	srv, fake := newFakeTelegram(t)
 	store := newBotStore(t)
 	mustRegister(t, store, "r1")
-	if err := store.SetStatus("r1", "agent: v0.32.122 (abc1234)\n"); err != nil {
-		t.Fatal(err)
-	}
+	store.SetStatus("r1", "agent: v0.32.122 (abc1234)\n")
 	bot := &TelegramBot{Token: "t", AllowedChats: map[int64]bool{1: true}, Store: store, APIBase: srv.URL, ResultTimeout: 2 * time.Second}
 	runBotInBackground(t, bot)
 

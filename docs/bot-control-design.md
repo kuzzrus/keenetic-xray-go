@@ -52,7 +52,11 @@ PollResponse { command? }   // at most one command per poll
   queued. The agent executes at most one command per poll and always
   posts a `Result` before polling again -- no batching.
 - `POST /agent/result` -- router posts the `Result` of the command it
-  just ran, as the raw JSON body (no wrapper type).
+  just ran, as the raw JSON body (no wrapper type). A result that could
+  not be delivered is sent again until it is, before anything new is
+  fetched. The agent cuts an answer to 256 KB, from the middle; if the
+  server turns a result down for good (400, 413) the agent drops it and
+  goes on.
 - `POST /agent/heartbeat` -- every `HeartbeatInterval` (30s) the agent
   pushes a `Heartbeat` (`{status, time}`) whose `status` is the rendered
   `keenetic-xray status` text (active profile, failover state, agent and
@@ -104,9 +108,20 @@ Offline detection is server-side and needs no agent cooperation:
 `OfflineWatcher` (a goroutine in the control server) scans the registry
 every 30s and calls `bot.NotifyOffline` when a router that had been
 polling goes silent past `DefaultOfflineThreshold` (90s), and again when
-it resumes. Its first scan only seeds state, so a control-server restart
-doesn't spray messages; a router that has never polled is "not set up
-yet", not offline, and is skipped.
+it resumes. A router that has never polled is "not set up yet", not
+offline, and is skipped.
+
+- **After a restart of the server** the watcher starts from who was there
+  when the server went down (the store knows when that was). Such a router
+  gets the 90 s once more, so one that is still there causes no message and
+  one that has died in the meantime is reported; one that was already
+  offline is reported when it comes back.
+- **A busy router is not offline.** An agent does one thing at a time and
+  does not poll while it runs a command, which may take minutes (a core
+  update, a package install). The store remembers what the router has
+  fetched and not answered yet (`RouterState.Running`) and counts it as
+  there for as long as the agent lets such a command take
+  (`commandTimeout`).
 
 **Router identity is a header, not a body field**
 (`RouterIDHeader = "X-Router-Id"`, in `protocol.go`): the server's auth
@@ -213,15 +228,32 @@ often the same domain may be (re-)issued.
 
 ## Command queue and persistence (`queue.go`)
 
-`Store` holds one FIFO of pending commands and one most-recent `Result`
-per router ID, persisted to a JSON file via write-temp-then-rename on
-every mutation -- a control-server crash or restart mid-command can't
-lose a queued command or leave a truncated file behind. `AwaitResult`
-polls the in-memory store every 200ms for a specific command ID to
-appear as some router's latest result: cheap and simple for what is a
-low-traffic, personal-scale control server, and correct by construction
-(no missed-wakeup window the way a subscribe-after-the-fact channel
-could have).
+`Store` holds the registered routers and, per router, a FIFO of pending
+commands, the command it is running and the time it was last heard from, in
+one JSON file. What must not get lost -- a router, a command that is queued or
+handed out -- is on disk before the call returns (temp file, fsync, rename), and
+undone in memory if that fails. What changes with every request (the last poll,
+the heartbeat's status) is only marked, and written once a minute and at
+shutdown: writing the file for each poll came to 60,000 times a day with three
+routers. An empty poll therefore works even if the disk does not.
+
+- **Results are in memory only**, the last eight per router. Who waits for one
+  is a goroutine of the same process, and answers hold logs and configs.
+  `AwaitResult` waits for a specific command ID.
+- **Every command that is fetched gets an outcome.** An agent delivers an answer
+  it still has before it polls again, so a poll while the last command is
+  unanswered means that there will be no answer (the connection broke, or the
+  program was restarted): the store records an error that says so.
+- **Commands are for registered routers only.** A button can outlive its router,
+  and what it queued would run when one of that name is added again.
+- **`queue.json.registry` is a second copy of the registry.** If `queue.json`
+  cannot be read, the routers come from there and the bot says so; the damaged
+  file is kept as `queue.json.damaged`. Without it, every router would have to be
+  configured again, on the spot.
+
+A panic while the bot handles an update, or waits for an answer in the background,
+is logged with its stack and reported in the chat (`TelegramBot.survive`): the
+server is the only link to every router and must not go down with one screen.
 
 ## Telegram bot (`telegram.go`, `telegram_menu.go`, `telegram_wizard.go`)
 

@@ -23,7 +23,7 @@ type RouterInfo struct {
 	ID           string
 	Name         string
 	AddedAt      time.Time
-	LastPollAt   time.Time // zero if the router has never polled
+	LastPollAt   time.Time // when it was last heard from, zero if never: now while it is busy (RouterState.lastSeen)
 	Pending      int
 	LastStatus   string    // rendered snapshot from the agent's last heartbeat
 	LastStatusAt time.Time // when that snapshot arrived
@@ -84,7 +84,8 @@ func (s *Store) AddRouter(routerID, name string) (string, error) {
 		return "", fmt.Errorf("router %q is already registered", routerID)
 	}
 	s.state.Registry[routerID] = &RouterRecord{Token: token, Name: name, AddedAt: time.Now()}
-	if err := s.saveLocked(); err != nil {
+	delete(s.state.Routers, routerID) // what one of that name has left behind is not for this one
+	if err := s.saveRegistryLocked(); err != nil {
 		delete(s.state.Registry, routerID)
 		return "", err
 	}
@@ -101,7 +102,7 @@ func (s *Store) SeedRouter(routerID, token, name string) error {
 		return err
 	}
 	if changed {
-		return s.saveLocked()
+		return s.saveRegistryLocked()
 	}
 	return nil
 }
@@ -148,7 +149,7 @@ func (s *Store) SeedRoutersFromConfig(routers map[string]string) error {
 	// config.Routers: it's the ConfigRoutersSeeded flag itself that must
 	// be saved so this doesn't run again next startup.
 	s.state.ConfigRoutersSeeded = true
-	return s.saveLocked()
+	return s.saveRegistryLocked()
 }
 
 // RenameRouter changes a registered router's display name (an empty name
@@ -163,7 +164,7 @@ func (s *Store) RenameRouter(routerID, name string) error {
 	}
 	prev := rec.Name
 	rec.Name = name
-	if err := s.saveLocked(); err != nil {
+	if err := s.saveRegistryLocked(); err != nil {
 		rec.Name = prev
 		return err
 	}
@@ -182,7 +183,7 @@ func (s *Store) RemoveRouter(routerID string) error {
 	queue := s.state.Routers[routerID]
 	delete(s.state.Registry, routerID)
 	delete(s.state.Routers, routerID)
-	if err := s.saveLocked(); err != nil {
+	if err := s.saveRegistryLocked(); err != nil {
 		s.state.Registry[routerID] = record
 		if queue != nil {
 			s.state.Routers[routerID] = queue
@@ -229,7 +230,7 @@ func (s *Store) Routers() []RouterInfo {
 	for id, rec := range s.state.Registry {
 		info := RouterInfo{ID: id, Name: rec.Name, AddedAt: rec.AddedAt}
 		if rs := s.state.Routers[id]; rs != nil {
-			info.LastPollAt = rs.LastPollAt
+			info.LastPollAt = rs.lastSeen(time.Now())
 			info.Pending = len(rs.Pending)
 			info.LastStatus = rs.LastStatus
 			info.LastStatusAt = rs.LastStatusAt

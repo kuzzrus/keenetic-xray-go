@@ -62,9 +62,7 @@ func TestAppUpdateWatcher_Run_LeavesOutWhatHasBeenAnnounced(t *testing.T) {
 	store := newBotStore(t)
 	for _, id := range []string{"asked", "missed"} {
 		mustRegister(t, store, id)
-		if err := store.SetStatus(id, "agent: 0.29.0 (aaa)\n"); err != nil {
-			t.Fatal(err)
-		}
+		store.SetStatus(id, "agent: 0.29.0 (aaa)\n")
 	}
 	calls := make(chan string, 4)
 	run := func(announced string) {
@@ -128,12 +126,8 @@ func TestAppUpdateWatcher_Check_NotifiesServerAndOutdatedRouter(t *testing.T) {
 	mustRegister(t, store, "r-old")
 	mustRegister(t, store, "r-current")
 	mustRegister(t, store, "r-never-polled")
-	if err := store.SetStatus("r-old", "agent: v0.29.0 (aaa)\nvariant: full\n"); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SetStatus("r-current", "agent: v0.29.3 (bbb)\nvariant: full\n"); err != nil {
-		t.Fatal(err)
-	}
+	store.SetStatus("r-old", "agent: v0.29.0 (aaa)\nvariant: full\n")
+	store.SetStatus("r-current", "agent: v0.29.3 (bbb)\nvariant: full\n")
 	// r-never-polled has no heartbeat at all -- LastStatus is "".
 
 	checker := &updatecheck.Checker{BaseURL: fakeAppReleaseServer(t, "v0.29.3")}
@@ -174,9 +168,7 @@ func TestAppUpdateWatcher_Check_NotifiesServerAndOutdatedRouter(t *testing.T) {
 func TestAppUpdateWatcher_Check_NothingOutdatedNotifiesNothing(t *testing.T) {
 	store := newBotStore(t)
 	mustRegister(t, store, "r1")
-	if err := store.SetStatus("r1", "agent: v0.29.3 (bbb)\n"); err != nil {
-		t.Fatal(err)
-	}
+	store.SetStatus("r1", "agent: v0.29.3 (bbb)\n")
 
 	checker := &updatecheck.Checker{BaseURL: fakeAppReleaseServer(t, "v0.29.3")}
 	notified := false

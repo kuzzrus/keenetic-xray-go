@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/botcontrol"
 	"github.com/kuzzrus/keenetic-xray-go/internal/updatecheck"
@@ -112,6 +113,12 @@ func run(args []string) error {
 		UpdateChecker:  &updatecheck.Checker{},
 	}
 
+	if err := store.Restored(); err != nil {
+		logger.Println("queue store:", err)
+		bot.NotifyServer(fmt.Sprintf("⚠️ Файл с роутерами и очередью команд не прочитался, роутеры взяты из запасной копии. "+
+			"Команды, которые ждали в очереди, потеряны.\n\n%v", err))
+	}
+
 	// Best-effort: announce a just-completed self-update (see
 	// notifyIfUpdated) -- never fatal to starting up.
 	versionFile := filepath.Join(filepath.Dir(cfg.QueuePath), "last_version.txt")
@@ -143,6 +150,7 @@ func run(args []string) error {
 	errCh := make(chan error, 2)
 	go func() { errCh <- botcontrol.ListenAndServeTLSDynamic(ctx, cfg.ListenAddr, tlsConfig, server) }()
 	go func() { errCh <- bot.Run(ctx) }()
+	go store.KeepFlushed(ctx, time.Minute, logger.Printf)
 	go (&botcontrol.OfflineWatcher{Store: store, Notify: bot.NotifyOffline}).Run(ctx)
 	go func() {
 		// The agents come after the server: the bot asks first, and the watcher
@@ -167,6 +175,9 @@ func run(args []string) error {
 	shuttingDown := ctx.Err() != nil // true if the signal handler already cancelled ctx
 	cancel()
 	<-errCh // wait for the other goroutine to notice cancellation and exit before returning
+	if err := store.Flush(); err != nil {
+		logger.Println("saving the queue store:", err)
+	}
 
 	if firstErr != nil && !shuttingDown {
 		return firstErr

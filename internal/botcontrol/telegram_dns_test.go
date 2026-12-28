@@ -143,7 +143,7 @@ func TestTelegramBot_DNSApplyWholeTop(t *testing.T) {
 				mu.Unlock()
 				out = "DNS → ControlD Malware, DNS4EU"
 			}
-			_ = store.RecordResult("r1", Result{CommandID: cmd.ID, Output: out})
+			store.RecordResult("r1", Result{CommandID: cmd.ID, Output: out})
 		}
 	}()
 

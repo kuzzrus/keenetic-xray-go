@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,12 +22,14 @@ type RouterState struct {
 	Pending []Command `json:"pending,omitempty"`
 	// Running is the command the router fetched last and has not answered yet,
 	// RunningSince when that was. An agent does one thing at a time: until it is
-	// done it neither polls nor sends heartbeats (see lastSeen).
+	// done it neither polls nor sends heartbeats (see lastSeen). Its arguments are
+	// not kept: they may be secrets, which leave the file once they are fetched.
 	Running      *Command  `json:"running,omitempty"`
 	RunningSince time.Time `json:"running_since,omitzero"`
 	LastPollAt   time.Time `json:"last_poll_at,omitzero"`   // or its last other request: see lastSeen
 	LastStatus   string    `json:"last_status,omitempty"`   // rendered snapshot from the agent's heartbeat
 	LastStatusAt time.Time `json:"last_status_at,omitzero"` // when that snapshot was received
+	Offline      bool      `json:"offline,omitempty"`       // OfflineWatcher has reported it as gone, and not as back yet
 
 	// results is a small, newest-last, size-bounded history (maxRecentResults) --
 	// so a command whose caller is still polling AwaitResult for it can still be
@@ -70,8 +73,7 @@ type storeState struct {
 // for each of them, some 60,000 times a day with three routers.
 type Store struct {
 	path     string
-	loadedAt time.Time // when the file it was loaded from had been written, zero without one
-	restored error     // see Restored
+	restored error // see Restored
 
 	mu       sync.Mutex
 	state    storeState
@@ -112,11 +114,7 @@ func LoadStore(path string) (*Store, error) {
 	state, err := readStoreState(path)
 	if err == nil {
 		s.state = state
-		if fi, err := os.Stat(path); err == nil {
-			s.loadedAt = fi.ModTime()
-		}
-		_, err := os.Stat(path + registryCopy)
-		s.copyDue = errors.Is(err, fs.ErrNotExist) // a store from before there was one
+		s.copyDue = true // a version that writes none may have run in between
 		return s, nil
 	}
 	missing := errors.Is(err, fs.ErrNotExist)
@@ -163,10 +161,6 @@ func newStoreState() storeState {
 // from the second copy of the registry, or nil. Commands that were waiting in the
 // file are lost then.
 func (s *Store) Restored() error { return s.restored }
-
-// LoadedAt is when the file that the store was loaded from had been written: about
-// when the server was last up. Zero if there was none.
-func (s *Store) LoadedAt() time.Time { return s.loadedAt }
 
 // Enqueue appends a command to routerID's pending queue and returns the
 // command's assigned ID. The router must be registered: a button may be older than
@@ -243,7 +237,7 @@ func (s *Store) Dequeue(routerID string) (*Command, error) {
 	// nowhere -- worse than just "not yet delivered").
 	prevPending := rs.Pending
 	rs.Pending = rs.Pending[1:]
-	rs.Running, rs.RunningSince = &cmd, rs.LastPollAt
+	rs.Running, rs.RunningSince = &Command{ID: cmd.ID, Action: cmd.Action, Queued: cmd.Queued}, rs.LastPollAt
 	if err := s.saveLocked(); err != nil {
 		rs.Pending, rs.Running = prevPending, nil
 		return nil, err
@@ -339,18 +333,34 @@ func (s *Store) LastPollAt(routerID string) time.Time {
 	return time.Time{}
 }
 
-// seenAt is when each registered router was last heard from (see lastSeen), as of
-// the time now. One that never has been is not in it.
-func (s *Store) seenAt(now time.Time) map[string]time.Time {
+// offlineChanges returns the registered routers that have gone silent for threshold
+// or been heard from again since the last call, sorted, and notes it down. One that
+// has never connected is neither. The server is listening since started: a router
+// that was there before gets the threshold from then on.
+func (s *Store) offlineChanges(now, started time.Time, threshold time.Duration) (gone, back []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	seen := map[string]time.Time{}
-	for id := range s.state.Registry {
-		if rs := s.state.Routers[id]; rs != nil && !rs.LastPollAt.IsZero() {
-			seen[id] = rs.lastSeen(now)
+	for _, id := range slices.Sorted(maps.Keys(s.state.Registry)) {
+		rs := s.state.Routers[id]
+		if rs == nil || rs.LastPollAt.IsZero() {
+			continue
 		}
+		last := rs.lastSeen(now)
+		if !rs.Offline && last.Before(started) {
+			last = started
+		}
+		switch offline := now.Sub(last) >= threshold; {
+		case offline == rs.Offline:
+			continue
+		case offline:
+			gone = append(gone, id)
+		default:
+			back = append(back, id)
+		}
+		rs.Offline = !rs.Offline
+		s.dirty = true
 	}
-	return seen
+	return gone, back
 }
 
 // PendingCount returns how many commands are queued but not yet

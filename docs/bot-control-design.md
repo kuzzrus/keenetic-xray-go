@@ -111,11 +111,11 @@ polling goes silent past `DefaultOfflineThreshold` (90s), and again when
 it resumes. A router that has never polled is "not set up yet", not
 offline, and is skipped.
 
-- **After a restart of the server** the watcher starts from who was there
-  when the server went down (the store knows when that was). Such a router
-  gets the 90 s once more, so one that is still there causes no message and
-  one that has died in the meantime is reported; one that was already
-  offline is reported when it comes back.
+- **What has been reported is in the store** (`RouterState.Offline`), so a
+  restart of the server changes nothing: a router that was there before gets
+  the 90 s once more, which causes no message if it is still there and one if
+  it has died in the meantime; one that was reported offline is reported when
+  it comes back.
 - **A busy router is not offline.** An agent does one thing at a time and
   does not poll while it runs a command, which may take minutes (a core
   update, a package install). The store remembers what the router has

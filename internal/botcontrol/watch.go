@@ -2,8 +2,6 @@ package botcontrol
 
 import (
 	"context"
-	"maps"
-	"slices"
 	"time"
 )
 
@@ -48,7 +46,6 @@ type OfflineWatcher struct {
 	Notify    func(routerID string, online bool)
 
 	started time.Time
-	online  map[string]bool // routerID -> last known online state
 }
 
 // Run checks on a ticker until ctx is cancelled.
@@ -62,7 +59,7 @@ func (w *OfflineWatcher) Run(ctx context.Context) {
 		interval = DefaultOfflineCheckInterval
 	}
 
-	w.begin(threshold)
+	w.started = time.Now()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -75,40 +72,18 @@ func (w *OfflineWatcher) Run(ctx context.Context) {
 	}
 }
 
-// begin takes over from the previous process of the server: which routers were
-// online when that one stopped, which may be a while ago. That is no news now, but
-// those have had nothing to poll since, so they get the threshold once more from
-// here on: long enough to be back unnoticed, and one that does not come back is
-// reported.
-func (w *OfflineWatcher) begin(threshold time.Duration) {
-	w.started = time.Now()
-	w.online = map[string]bool{}
-	stopped := w.Store.LoadedAt()
-	if stopped.IsZero() {
-		stopped = w.started
-	}
-	for id, last := range w.Store.seenAt(stopped) {
-		w.online[id] = stopped.Sub(last) < threshold
-	}
-}
-
+// scan compares with what has been reported so far, which the store keeps: a router
+// that dies while the server itself is down or being restarted is reported by the
+// next process, and one that was there all along is no news.
 func (w *OfflineWatcher) scan(threshold time.Duration) {
-	now := time.Now()
-	seen := w.Store.seenAt(now)
-	for _, id := range slices.Sorted(maps.Keys(seen)) {
-		prev, known := w.online[id]
-		last := seen[id]
-		if prev && last.Before(w.started) {
-			last = w.started
-		}
-		up := now.Sub(last) < threshold
-		w.online[id] = up
-		if known && prev != up && w.Notify != nil {
-			w.Notify(id, up)
-		}
+	gone, back := w.Store.offlineChanges(time.Now(), w.started, threshold)
+	if w.Notify == nil {
+		return
 	}
-
-	// Drop state for routers removed from the registry so a re-add
-	// starts fresh.
-	maps.DeleteFunc(w.online, func(id string, _ bool) bool { return seen[id].IsZero() })
+	for _, id := range gone {
+		w.Notify(id, false)
+	}
+	for _, id := range back {
+		w.Notify(id, true)
+	}
 }

@@ -2,7 +2,6 @@ package botcontrol
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -36,7 +35,7 @@ func watch(t *testing.T, store *Store) *watched {
 	w.OfflineWatcher = &OfflineWatcher{Store: store, Notify: func(id string, online bool) {
 		w.said = append(w.said, fmt.Sprint(id, " ", online))
 	}}
-	w.begin(testThreshold)
+	w.started = time.Now()
 	return w
 }
 
@@ -48,7 +47,7 @@ func (w *watched) expect(t *testing.T, when string, want ...string) {
 	}
 }
 
-// ago is when the router was last heard from.
+// lastHeard sets when the router was last heard from.
 func lastHeard(s *Store, id string, ago time.Duration) {
 	s.state.Routers[id].LastPollAt = time.Now().Add(-ago)
 }
@@ -83,61 +82,64 @@ func TestOfflineWatcher_IgnoresNeverConnectedRouter(t *testing.T) {
 	w := watch(t, store)
 	w.started = w.started.Add(-time.Hour)
 	w.expect(t, "never connected")
-	if _, tracked := w.online["r-new"]; tracked {
-		t.Error("a never-connected router should not be tracked")
-	}
 }
 
-func TestOfflineWatcher_DropsStateForRemovedRouter(t *testing.T) {
+func TestOfflineWatcher_ForgetsARemovedRouter(t *testing.T) {
 	store := newBotStore(t)
-	mustRegister(t, store, "gone")
-	polls(t, store, "gone")
+	mustRegister(t, store, "r1")
+	polls(t, store, "r1")
 	w := watch(t, store)
-	if _, ok := w.online["gone"]; !ok {
-		t.Fatal("precondition: router should be tracked from the start")
-	}
-	if err := store.RemoveRouter("gone"); err != nil {
+	w.started = w.started.Add(-time.Hour)
+	lastHeard(store, "r1", time.Hour)
+	w.expect(t, "gone", "r1 false")
+	if err := store.RemoveRouter("r1"); err != nil {
 		t.Fatalf("RemoveRouter: %v", err)
 	}
-	w.expect(t, "removed")
-	if _, ok := w.online["gone"]; ok {
-		t.Error("state for a removed router should be dropped")
-	}
+	w.expect(t, "removed", "r1 false")
+	mustRegister(t, store, "r1")
+	polls(t, store, "r1")
+	w.expect(t, "another one of that name", "r1 false")
 }
 
-// The server itself was down for an hour. Which of the routers were there before
-// that is what decides who is news now.
+// The server itself was down for an hour, and is restarted once more right after that.
 func TestOfflineWatcher_ServerWasDown(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "queue.json")
-	before, err := LoadStore(path)
-	if err != nil {
-		t.Fatal(err)
+	load := func() *Store {
+		t.Helper()
+		s, err := LoadStore(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
 	}
-	const down = time.Hour
-	for id, silent := range map[string]time.Duration{"stays": 0, "dies": 0, "returns": 5 * time.Hour, "is-away": 5 * time.Hour, "was-busy": 4 * time.Minute} {
-		mustRegister(t, before, id)
-		polls(t, before, id)
-		lastHeard(before, id, down+silent)
+	store := load()
+	for id, silent := range map[string]time.Duration{"dies": 0, "is-away": 5 * time.Hour, "returns": 5 * time.Hour, "stays": 0, "was-busy": 4 * time.Minute} {
+		mustRegister(t, store, id)
+		polls(t, store, id)
+		lastHeard(store, id, silent)
 	}
-	before.state.Routers["was-busy"].Running = &Command{ID: "1", Action: ActionUpdateCore}
-	before.state.Routers["was-busy"].RunningSince = time.Now().Add(-down - 4*time.Minute)
-	if err := before.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	stopped := time.Now().Add(-down)
-	if err := os.Chtimes(path, stopped, stopped); err != nil {
-		t.Fatal(err)
-	}
-
-	store, err := LoadStore(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	store.state.Routers["was-busy"].Running = &Command{ID: "1", Action: ActionUpdateCore}
+	store.state.Routers["was-busy"].RunningSince = time.Now().Add(-4 * time.Minute)
 	w := watch(t, store)
-	w.expect(t, "right after the start")
-	polls(t, store, "stays")
-	polls(t, store, "was-busy")
-	w.expect(t, "those that were there poll again")
+	w.started = w.started.Add(-10 * time.Hour)
+	w.expect(t, "before it goes down", "is-away false", "returns false")
+
+	const down = time.Hour
+	for _, rs := range store.state.Routers {
+		rs.LastPollAt = rs.LastPollAt.Add(-down)
+		rs.RunningSince = rs.RunningSince.Add(-down)
+	}
+	for _, start := range []string{"first", "second"} {
+		if err := store.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		store = load()
+		w = watch(t, store)
+		w.expect(t, "right after the "+start+" start")
+		polls(t, store, "stays")
+		polls(t, store, "was-busy")
+		w.expect(t, "those that were there poll again")
+	}
 	polls(t, store, "returns")
 	w.expect(t, "one that was away polls again", "returns true")
 	w.started = w.started.Add(-2 * testThreshold)

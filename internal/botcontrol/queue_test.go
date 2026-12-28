@@ -422,8 +422,8 @@ func TestStore_PollsDoNotWrite(t *testing.T) {
 	if r.LastPollAt.IsZero() || r.LastStatus != "agent: v1.2.3" {
 		t.Errorf("after a restart: %+v, want the time of the last poll and the status", r)
 	}
-	if again.LoadedAt().IsZero() || again.Restored() != nil {
-		t.Errorf("LoadedAt = %v, Restored = %v", again.LoadedAt(), again.Restored())
+	if err := again.Restored(); err != nil {
+		t.Errorf("Restored = %v", err)
 	}
 }
 
@@ -540,5 +540,51 @@ func TestStore_CommandWithoutAnOutcome(t *testing.T) {
 	polls(t, s, "home")
 	if r := s.ResultFor("home", id); r == nil || r.Err != "" || r.Output != "fine" {
 		t.Errorf("an answered command after the next poll: %+v", r)
+	}
+}
+
+// A router's admin token or a link with a key is in the file for as long as it waits
+// for the router, and not a moment longer.
+func TestStore_FetchedSecretLeavesTheFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.json")
+	s, err := LoadStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustRegister(t, s, "home")
+	if _, err := s.Enqueue("home", ActionRCIToken, []string{"made-up-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	cmd, err := s.Dequeue("home")
+	if err != nil || len(cmd.Args) != 1 || cmd.Args[0] != "made-up-secret" {
+		t.Fatalf("Dequeue = %+v, %v; want the token", cmd, err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(data), "made-up-secret") || !strings.Contains(string(data), cmd.ID) {
+		t.Errorf("the file after the router has fetched it (%v):\n%s\nwant the command without its arguments", err, data)
+	}
+}
+
+// An older version, back for a while after a failed update, writes no second copy.
+func TestStore_CopyCatchesUp(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.json")
+	s, err := LoadStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustRegister(t, s, "home")
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	mustRegister(t, s, "added-by-the-old-one") // and no Flush, which writes the copy
+	if s, err = LoadStore(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := os.ReadFile(path + registryCopy)
+	if err != nil || !strings.Contains(string(second), "added-by-the-old-one") {
+		t.Errorf("the second copy after the next start (%v):\n%s", err, second)
 	}
 }

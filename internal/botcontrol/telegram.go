@@ -297,6 +297,12 @@ func (b *TelegramBot) initClient() {
 	})
 }
 
+// httpClient is for whoever calls Telegram: a background answer may be the first.
+func (b *TelegramBot) httpClient() *http.Client {
+	b.initClient()
+	return b.client
+}
+
 // notify DMs every allowed chat one line about routerID, prefixed with
 // the router's name.
 func (b *TelegramBot) notify(routerID, body string) {
@@ -530,7 +536,7 @@ func (b *TelegramBot) getUpdates(ctx context.Context, offset int64) ([]tgUpdate,
 	if err != nil {
 		return nil, err
 	}
-	resp, err := b.client.Do(req)
+	resp, err := b.httpClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -609,7 +615,7 @@ func (b *TelegramBot) apiPostOnce(ctx context.Context, method string, body []byt
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := b.client.Do(req)
+	resp, err := b.httpClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -650,7 +656,7 @@ func (b *TelegramBot) sendDocument(ctx context.Context, chatID int64, name strin
 		return err
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	resp, err := b.client.Do(req)
+	resp, err := b.httpClient().Do(req)
 	if err != nil {
 		return errors.New(b.scrubToken(err))
 	}
@@ -705,7 +711,7 @@ func (b *TelegramBot) downloadFile(ctx context.Context, fileID string) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
-	resp, err := b.client.Do(req)
+	resp, err := b.httpClient().Do(req)
 	if err != nil {
 		return nil, err
 	}

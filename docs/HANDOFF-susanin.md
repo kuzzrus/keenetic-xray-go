@@ -992,3 +992,74 @@ On the router, 33 minutes of deciding without doing: the rule fired once, for a
 server that did not answer on port 80 at all. The check said the same
 (`no-connect`), the tunnel did not help either, and the address was out again
 after 9 seconds.
+
+## 2026-12-28 -- the memory for sites
+
+What the provider blocks is a site, and what the redirect set holds are
+addresses. A site that has moved, or that answers with another of its many
+addresses, had to prove itself all over again, each time with somebody waiting.
+On a real router, one day brought 81 blocked addresses, 45 of them with a name,
+under 33 names. So the router now remembers names as well (`known-name` in the
+log, `internal/classifier/names.go`).
+
+**Learning.** The site of an address that has just been confirmed is remembered,
+if there is no doubt which one that is: 512 names, exact ones, for a week since
+they were last found blocked, or for as long as a confirmed address if the
+checks are off. Three checks in a row that find the site working, and it is
+forgotten. Sites on a list that leads elsewhere are never remembered.
+
+**Where the names come from:** the DNS answers on their way to the clients
+(`internal/dnswatch`), and the first packets of connections, if the L7 capture
+is on. The first of the two is a packet socket on the LAN bridge with a filter
+in the kernel. It has to be one for all protocols: a socket for IPv4 alone is
+not shown what the router itself sends, and most answers come from there.
+
+**Using them.** Once a client is told an address of such a site, every address
+in that answer goes into the redirect set for half an hour. Nothing is claimed
+about them yet. The first connection to one starts a probation like any other,
+with the check of the direct path under that name first, so an address that
+works is given back. Connections that were quicker than that are torn down as
+soon as they get stuck, or right away if the L7 capture sees the name in them.
+
+**Is there enough time?** 40 minutes on a real router (aarch64, KeeneticOS 5.2,
+the clients mostly on Wi-Fi): 4173 answers over IPv4, none over IPv6; 1222 of
+1300 new connections to ports 80 and 443 went to an address that an answer had
+named.
+
+| from the answer to the SYN | |
+|---|---|
+| under 1 ms | 5.5 % |
+| under 2 ms | 13 % |
+| under 10 ms | 20.5 % |
+| half of them | over 450 ms |
+
+The `ipset` tool takes 1 to 2.5 ms to start, so the daemon talks to the kernel
+itself (`ipset_linux.go`), with the tool as the fallback. On the bench it takes
+0.1 to 0.2 ms from the answer to the address being in the set. How long it takes
+on a router has not been measured.
+
+**Measured** on the bench: sites that move to another address before each visit,
+six visits each. Three are blocked in one way each, one is healthy. Seconds
+until the page is there, for the first visit and for the other five:
+
+| | first | without the memory | with it |
+|---|---|---|---|
+| the SYN is dropped | 1.4 | 1.4 | 0.4 |
+| the hello is dropped | 2.3 | 2.3 to 3.4 | 0.4 |
+| the download freezes | 11.4 | 11.4 | 0.4 |
+| healthy, all of it directly | 0.4 | 0.4 | 0.4 |
+
+It makes no difference whether the L7 capture is on. The home network has a
+delay of 0.5 or 1 ms there. With none, the SYN is on its way 0.2 to 0.3 ms after
+the answer and wins one time in three (16 of 45); the visit then takes 0.4 to
+1.6 s with the capture on, and as long as without the memory with it off.
+
+**What it still does not see:**
+
+- Clients that ask a DNS server of their own over TLS or HTTPS. Only the L7
+  capture helps there, and it takes one lost packet.
+- Sites that hide their name (ECH) from the capture, for the same clients.
+- Other names of the same site: `cdn.example.com` is not `example.com`.
+- Healthy sites that share an address with a blocked one go into the tunnel
+  along with it, as they always have. Never-route entries can be sites now, but
+  what counts in the end is still the address.

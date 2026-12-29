@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-28",
+  "generated": "2026-12-29",
   "categories": [
     "Мессенджеры",
     "Видео",
@@ -129,8 +129,8 @@
       "title": "Microsoft Azure",
       "category": "CDN и инфраструктура",
       "kind": "domains",
-      "count": 88,
-      "rev": "6bc67cec14c6",
+      "count": 90,
+      "rev": "5ae5c642aa87",
       "sources": [
         "Geo-Aggregator: azure"
       ]
@@ -430,8 +430,8 @@
       "title": "GitHub",
       "category": "Разработка",
       "kind": "domains",
-      "count": 60,
-      "rev": "9642bbc9a253",
+      "count": 40,
+      "rev": "3888c3909efc",
       "sources": [
         "Geo-Aggregator: github"
       ]
@@ -479,8 +479,8 @@
       "title": "Google Gemini",
       "category": "Искусственный интеллект",
       "kind": "domains",
-      "count": 63,
-      "rev": "faa9f5d42f50",
+      "count": 64,
+      "rev": "4b709ad3058b",
       "sources": [
         "Geo-Aggregator: google-gemini"
       ]
@@ -696,11 +696,11 @@
       "category": "Работа и инструменты",
       "kind": "domains",
       "count": 250,
-      "rev": "5625105f7c01",
+      "rev": "ee247b9d304d",
       "sources": [
         "Geo-Aggregator: microsoft"
       ],
-      "source_count": 529
+      "source_count": 533
     },
     {
       "name": "minecraft",
@@ -1092,8 +1092,8 @@
       "title": "Telegram",
       "category": "Мессенджеры",
       "kind": "domains",
-      "count": 21,
-      "rev": "f6192e5d6802",
+      "count": 22,
+      "rev": "495e97598352",
       "sources": [
         "Geo-Aggregator: telegram"
       ]
@@ -1285,8 +1285,8 @@
       "title": "X (Twitter)",
       "category": "Соцсети",
       "kind": "domains",
-      "count": 28,
-      "rev": "dd06d8dc70cc",
+      "count": 29,
+      "rev": "a77555bfcaea",
       "sources": [
         "Geo-Aggregator: x"
       ]

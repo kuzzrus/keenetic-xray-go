@@ -8,11 +8,13 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,8 +24,15 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 )
 
+// telegramAPI and githubAPI are for the tests, which have those of their own.
+var telegramAPI, githubAPI string
+
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	err := run(os.Args[1:])
+	if errors.Is(err, errRestart) {
+		err = startOver()
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "keenetic-xray-control-server:", err)
 		os.Exit(1)
 	}
@@ -41,6 +50,14 @@ func run(args []string) error {
 		return cmdSetup(configPath, args[1:])
 	}
 
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return serve(ctx, configPath)
+}
+
+// serve is the server itself. It runs until ctx is done, and returns errRestart if it
+// is to be started again.
+func serve(ctx context.Context, configPath string) error {
 	cfg, err := loadSettings(configPath)
 	if err != nil {
 		return err
@@ -106,11 +123,19 @@ func run(args []string) error {
 		ServerURL:    cfg.PublicURL,
 		ListenAddr:   cfg.ListenAddr,
 		Logger:       logger,
+		APIBase:      telegramAPI,
 		// The systemd .path unit installed by server-install.sh watches
 		// this file; touching it kicks off the root self-update.
 		SelfUpdatePath: filepath.Join(filepath.Dir(cfg.QueuePath), "update.request"),
 		CurrentVersion: version.Version,
-		UpdateChecker:  &updatecheck.Checker{},
+		UpdateChecker:  &updatecheck.Checker{BaseURL: githubAPI},
+	}
+	notePath := filepath.Join(filepath.Dir(cfg.QueuePath), "restored.txt")
+	restart := make(chan struct{})
+	bot.Settings = &mover{configPath: configPath, cfg: cfg, store: store, notePath: notePath,
+		restart: sync.OnceFunc(func() { close(restart) })}
+	if note := takeNote(notePath); note != "" {
+		bot.NotifyServer(note)
 	}
 
 	if err := store.Restored(); err != nil {
@@ -122,7 +147,12 @@ func run(args []string) error {
 	// Best-effort: announce a just-completed self-update (see
 	// notifyIfUpdated) -- never fatal to starting up.
 	versionFile := filepath.Join(filepath.Dir(cfg.QueuePath), "last_version.txt")
-	updated, err := notifyIfUpdated(versionFile, bot.NotifyServer)
+	updated, err := notifyIfUpdated(versionFile, func(text string) {
+		if len(store.Routers()) == 0 {
+			text += "\n\nРоутеров пока нет, добавить их можно в /menu. Если это переезд со старого сервера, пришли сюда файл с копией его настроек."
+		}
+		bot.NotifyServer(text)
+	})
 	if err != nil {
 		logger.Println("version-change check failed:", err)
 	}
@@ -137,16 +167,9 @@ func run(args []string) error {
 		OnEvent:     bot.NotifyEvent,
 	})
 
-	ctx, cancel := context.WithCancel(context.Background())
+	told := ctx
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		<-sig
-		logger.Println("shutting down...")
-		cancel()
-	}()
-
 	errCh := make(chan error, 2)
 	go func() { errCh <- botcontrol.ListenAndServeTLSDynamic(ctx, cfg.ListenAddr, tlsConfig, server) }()
 	go func() { errCh <- bot.Run(ctx) }()
@@ -172,18 +195,28 @@ func run(args []string) error {
 		logger.Printf("listening on %s (fingerprint %s, %d router(s) registered)", cfg.ListenAddr, fingerprint, len(store.Routers()))
 	}
 
-	firstErr := <-errCh
-	shuttingDown := ctx.Err() != nil // true if the signal handler already cancelled ctx
+	running, result := 2, error(nil)
+	select {
+	case <-restart:
+		result = errRestart
+	case err := <-errCh:
+		running--
+		if ctx.Err() == nil { // nobody has asked it to stop
+			result = err
+		}
+	}
+	logger.Println("shutting down...")
 	cancel()
-	<-errCh // wait for the other goroutine to notice cancellation and exit before returning
+	for ; running > 0; running-- {
+		<-errCh // the listener and the bot have to be through before the store is written
+	}
 	if err := store.Flush(); err != nil {
 		logger.Println("saving the queue store:", err)
 	}
-
-	if firstErr != nil && !shuttingDown {
-		return firstErr
+	if result == errRestart && told.Err() != nil {
+		return nil // whoever has told it to stop meanwhile would wait for ever
 	}
-	return nil
+	return result
 }
 
 func envOr(key, fallback string) string {

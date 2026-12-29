@@ -2,6 +2,7 @@ package botcontrol
 
 import (
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -224,5 +225,58 @@ func TestStore_RegistryPersistsAcrossReload(t *testing.T) {
 	}
 	if routers := reloaded.Routers(); len(routers) != 1 || routers[0].Name != "Дом" {
 		t.Errorf("after reload Routers() = %+v", routers)
+	}
+}
+
+func TestAdopt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.json")
+	s, err := LoadStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens := map[string]string{}
+	for _, id := range []string{"connected", "waiting", "same"} {
+		if tokens[id], err = s.AddRouter(id, "here"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	polls(t, s, "connected")
+	theirs := map[string]RouterRecord{
+		"connected": {Token: "other"}, "waiting": {Token: "theirs", Name: "Дача"},
+		"same": {Token: tokens["same"]}, "new": {Token: "new", Name: "Дом"},
+	}
+	want := []string{"new", "waiting"}
+	if got := s.Adoptable(theirs); !slices.Equal(got, want) {
+		t.Errorf("adoptable: %v, want %v", got, want)
+	}
+	if got, err := s.Adopt(theirs); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("adopted: %v, %v, want %v", got, err, want)
+	}
+	if got, err := s.Adopt(theirs); err != nil || len(got) > 0 {
+		t.Errorf("once more: %v, %v", got, err)
+	}
+
+	if s, err = LoadStore(path); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{"connected": tokens["connected"], "waiting": "theirs", "same": tokens["same"], "new": "new"} {
+		if got, _ := s.TokenFor(id); got != want {
+			t.Errorf("token of %s: %s, want %s", id, got, want)
+		}
+	}
+	if s.NameFor("waiting") != "Дача" || !s.LastPollAt("new").IsZero() {
+		t.Error("a router was not taken over as it is")
+	}
+	// Each one is announced when it arrives, and not before.
+	w := watch(t, s)
+	w.expect(t, "nobody has come")
+	polls(t, s, "new")
+	w.expect(t, "one is there", "new true")
+	w.expect(t, "later", "new true")
+
+	for id, rec := range map[string]RouterRecord{"../x": {Token: "t"}, "empty": {}} {
+		if got, err := s.Adopt(map[string]RouterRecord{id: rec, "fine": {Token: "t"}}); err == nil || s.HasRouter("fine") {
+			t.Errorf("%s: %v, %v", id, got, err)
+		}
 	}
 }

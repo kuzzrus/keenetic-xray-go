@@ -137,6 +137,7 @@ func runSetup(stdin io.Reader, stdout io.Writer, configPath string, defaults set
 	}
 	p("\nЗапустите сервер:\n  systemctl enable --now keenetic-xray-control-server\n")
 	p("\nЗатем добавляйте роутеры прямо в чате бота:\n  /add_router <id> [имя]\nБот вернёт готовую строку keenetic-xray agent configure для этого роутера.\n")
+	p("\nПереезжаете со старого сервера? Пришлите боту файл с копией его настроек (там: /menu, «💾 Копия настроек»): роутеры не придётся подключать заново.\n")
 	return nil
 }
 

@@ -23,7 +23,8 @@ func mainMenuKB() inlineKeyboard {
 	return inlineKeyboard{InlineKeyboard: [][]inlineButton{
 		{{Text: "📡 Роутеры", CallbackData: "routers"}},
 		{{Text: "➕ Добавить роутер", CallbackData: "add"}},
-		{{Text: "⬆️ Обновить сервер", CallbackData: "svup"}, {Text: "❔ Справка", CallbackData: "help"}},
+		{{Text: "⬆️ Обновить сервер", CallbackData: "svup"}, {Text: "💾 Копия настроек", CallbackData: "cpy"}},
+		{{Text: "❔ Справка", CallbackData: "help"}},
 	}}
 }
 
@@ -477,6 +478,8 @@ func (b *TelegramBot) handleCallback(ctx context.Context, cb tgCallbackQuery) {
 		b.updateAllYes(ctx, cb)
 	case data == "updallno":
 		b.updateAllNo(ctx, cb)
+	case strings.HasPrefix(data, "cpy") && b.handleCopyCallback(ctx, cb, data):
+		// the copy of the server's settings: cpy, cpysend, cpyread, cpyyes/cpyno
 	case data == "routers":
 		b.editCB(ctx, cb, b.listRouters(), b.routersListKB())
 	case data == "add":

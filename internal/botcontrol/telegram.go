@@ -69,6 +69,13 @@ type TelegramBot struct {
 	// simply isn't started).
 	UpdateChecker *updatecheck.Checker
 
+	// Settings makes and takes the file that moves the server to another machine.
+	// Nil -> the bot has none to offer.
+	Settings   SettingsCopy
+	copyMu     sync.Mutex
+	copyOffers map[int64]*copyOffer // per chat: the file that waits for a yes
+	rival      rival
+
 	client     *http.Client
 	clientOnce sync.Once
 	wizardMu   sync.Mutex
@@ -208,6 +215,7 @@ func (b *TelegramBot) Run(ctx context.Context) error {
 	}
 
 	var offset int64
+	defer func() { b.confirm(offset) }()
 	for {
 		select {
 		case <-ctx.Done():
@@ -215,12 +223,13 @@ func (b *TelegramBot) Run(ctx context.Context) error {
 		default:
 		}
 
-		updates, err := b.getUpdates(ctx, offset)
+		updates, err := b.getUpdates(ctx, offset, 50*time.Second)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
 			b.logger().Printf("telegram: getUpdates: %s", b.scrubToken(err))
+			b.watchForRival(err, time.Now())
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
@@ -230,11 +239,28 @@ func (b *TelegramBot) Run(ctx context.Context) error {
 		}
 
 		for _, u := range updates {
+			if ctx.Err() != nil {
+				return ctx.Err() // this one and the rest are for the next process
+			}
 			if u.UpdateID >= offset {
 				offset = u.UpdateID + 1
 			}
 			b.handleUpdate(ctx, u)
 		}
+	}
+}
+
+// confirm tells Telegram that the updates before offset are done with. It would send
+// them again, and the next process would do once more what this one has done last: a
+// restore from a copy restarts the server right after the tap that has asked for it.
+func (b *TelegramBot) confirm(offset int64) {
+	if offset == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if _, err := b.getUpdates(ctx, offset, 0); err != nil {
+		b.logger().Printf("telegram: getUpdates: %s", b.scrubToken(err))
 	}
 }
 
@@ -530,8 +556,9 @@ func (b *TelegramBot) resultTimeout() time.Duration {
 	return DefaultResultTimeout
 }
 
-func (b *TelegramBot) getUpdates(ctx context.Context, offset int64) ([]tgUpdate, error) {
-	url := fmt.Sprintf("%s/bot%s/getUpdates?timeout=50&offset=%d", b.apiBase(), b.Token, offset)
+// getUpdates fetches the updates from offset on, and waits for one if there are none.
+func (b *TelegramBot) getUpdates(ctx context.Context, offset int64, wait time.Duration) ([]tgUpdate, error) {
+	url := fmt.Sprintf("%s/bot%s/getUpdates?timeout=%d&offset=%d", b.apiBase(), b.Token, int(wait.Seconds()), offset)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -628,9 +655,9 @@ func (b *TelegramBot) apiPostOnce(ctx context.Context, method string, body []byt
 }
 
 // sendDocument uploads body as a file called name, with an optional
-// caption -- for output too long for a message, which send would cut
-// at telegramTextLimit.
-func (b *TelegramBot) sendDocument(ctx context.Context, chatID int64, name string, body []byte, caption string) error {
+// caption and keyboard -- for output too long for a message, which send
+// would cut at telegramTextLimit.
+func (b *TelegramBot) sendDocument(ctx context.Context, chatID int64, name string, body []byte, caption string, kb inlineKeyboard) error {
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	_ = mw.WriteField("chat_id", strconv.FormatInt(chatID, 10))
@@ -639,6 +666,10 @@ func (b *TelegramBot) sendDocument(ctx context.Context, chatID int64, name strin
 			caption = string(r[:1000]) + "…"
 		}
 		_ = mw.WriteField("caption", caption)
+	}
+	if len(kb.InlineKeyboard) > 0 {
+		markup, _ := json.Marshal(kb)
+		_ = mw.WriteField("reply_markup", string(markup))
 	}
 	fw, err := mw.CreateFormFile("document", name)
 	if err != nil {
@@ -879,7 +910,7 @@ func (b *TelegramBot) handleMessage(ctx context.Context, msg tgMessage, st *wizS
 	}
 	if msg.Document != nil {
 		if !b.handleWizardDocument(ctx, msg.Chat.ID, st, msg.Document) {
-			b.sendMessage(ctx, msg.Chat.ID, "файл принимается только как источник профиля: сначала 🔗 Источники → выбери слот, потом пришли .conf.")
+			b.takeFile(ctx, msg.Chat.ID, msg.Document)
 		}
 		return
 	}
@@ -899,6 +930,10 @@ func (b *TelegramBot) handleMessage(ctx context.Context, msg tgMessage, st *wizS
 			return
 		case "/add_router":
 			b.cmdAddRouter(ctx, msg.Chat.ID, fields[1:])
+			return
+		case "/backup":
+			text, kb := b.copyScreen(msg.Chat.ID)
+			b.sendMessageKB(ctx, msg.Chat.ID, text, kb)
 			return
 		case "/diag":
 			// A file, not a reply: see sendDiagFile.
@@ -921,6 +956,7 @@ const helpText = `/menu — меню с кнопками (проще всего)
 /remove_router <id> — убрать роутер из реестра
 /rename <id> <имя> — переименовать роутер
 /status — обзор всех роутеров (онлайн/оффлайн, очередь)
+/backup — копия настроек сервера файлом: с ней бота можно перенести на другой сервер
 
 Дальше первым аргументом идёт id роутера:
 /status <router>
@@ -1349,19 +1385,22 @@ func (b *TelegramBot) agentConfigureLines(id, token string) string {
 		b.serverURL(), id, b.Fingerprint, token, restart)
 }
 
-// serverURL is what routers should dial. ServerURL (config public_url)
-// wins; otherwise it's the ListenAddr port plus, when the listen host is
-// a wildcard, the machine's outbound IP -- a placeholder if that can't be
+// serverURL is what routers should dial.
+func (b *TelegramBot) serverURL() string { return RouterURL(b.ServerURL, b.ListenAddr) }
+
+// RouterURL is the address for the routers of a server that listens on listenAddr.
+// publicURL (config public_url) wins; otherwise it's the port plus, when the listen
+// host is a wildcard, the machine's outbound IP -- a placeholder if that can't be
 // determined.
-func (b *TelegramBot) serverURL() string {
-	if b.ServerURL != "" {
-		return b.ServerURL
+func RouterURL(publicURL, listenAddr string) string {
+	if publicURL != "" {
+		return publicURL
 	}
 	host, port := "", "8443"
-	if h, p, err := net.SplitHostPort(b.ListenAddr); err == nil {
+	if h, p, err := net.SplitHostPort(listenAddr); err == nil {
 		host, port = h, p
-	} else if strings.HasPrefix(b.ListenAddr, ":") {
-		port = strings.TrimPrefix(b.ListenAddr, ":")
+	} else if strings.HasPrefix(listenAddr, ":") {
+		port = strings.TrimPrefix(listenAddr, ":")
 	}
 	switch host {
 	case "", "0.0.0.0", "::":

@@ -122,7 +122,8 @@ func (s *Server) authenticated(next func(w http.ResponseWriter, r *http.Request,
 	}
 }
 
-func (s *Server) handlePoll(w http.ResponseWriter, _ *http.Request, routerID string) {
+func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request, routerID string) {
+	s.cfg.Store.NoteDials(routerID, r.Host)
 	cmd, err := s.cfg.Store.Dequeue(routerID)
 	if err != nil {
 		s.cfg.Logger.Printf("dequeue for %s: %v", routerID, err)

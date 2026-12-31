@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated": "2026-12-30",
+  "generated": "2026-12-31",
   "categories": [
     "Мессенджеры",
     "Видео",
@@ -165,8 +165,8 @@
       "title": "Blizzard",
       "category": "Игры",
       "kind": "domains",
-      "count": 25,
-      "rev": "c86c5861e6ff",
+      "count": 26,
+      "rev": "7c5cd379a551",
       "sources": [
         "Geo-Aggregator: blizzard"
       ]

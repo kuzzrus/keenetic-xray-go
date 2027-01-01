@@ -946,7 +946,15 @@ func (d *Daemon) ForceSwitch(ctx context.Context, role Role) error {
 // to keep the server it was started with: when the provider gave a primary
 // that had gone down a new address, the subscription brought it here, and the
 // daemon went on testing the old one, for as long as that stayed down.
+//
+// fresh is copied whole before it changes hands (config.Clone), here on the
+// caller's goroutine. The assignment below copies fields, and a slice or a
+// pointer among them still led to the caller's memory: the bot, which goes on
+// using its config, replaced a profile in the array that Tick was reading
+// (UpsertProfile), and a call that gave up waiting left fn to read fresh
+// while its owner was writing to it.
 func (d *Daemon) ReloadConfig(ctx context.Context, fresh *config.Config) bool {
+	fresh = fresh.Clone()
 	return d.do(ctx, func(ctx context.Context) {
 		tunBefore, primaryBefore := d.cfg.TunTransport, primaryKey(d.cfg)
 		*d.cfg = *fresh

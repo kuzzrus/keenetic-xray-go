@@ -1905,6 +1905,25 @@ func (s IndependentSlots) Restore(c *Config) {
 	}
 }
 
+// Clone returns a copy of c that shares no memory with it. `*dst = *src` does:
+// the two then have one Profiles array between them, and the same Subscription
+// and slot sources behind their pointers, so that a write to either config --
+// UpsertProfile replacing a profile in place, for one -- is a write to both.
+//
+// Through JSON, like Redacted: a Config is what its file says, and this way a
+// field added later is copied without anyone having to think of it.
+func (c *Config) Clone() *Config {
+	var d Config
+	b, err := json.Marshal(c)
+	if err == nil {
+		err = json.Unmarshal(b, &d)
+	}
+	if err != nil {
+		d = *c // a Config always makes it to JSON and back; if not, what callers did before
+	}
+	return &d
+}
+
 // Redacted returns a deep copy of c with every credential / token /
 // secret-carrying URL masked -- safe to drop into a diagnostic bundle
 // or paste into a chat. Kept: server addresses, ports, SNI, transport

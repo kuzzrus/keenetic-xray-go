@@ -70,10 +70,19 @@ type RouterHandler struct {
 	// handler's adopted copy sharing sub-object memory (the same
 	// Profiles backing array, the same *Subscription) -- a narrower
 	// version of the exact race de-aliasing Config was meant to remove.
-	// Zero value is a no-op: never Store()d -> the bot simply never
-	// learns of a CLI-only change until its own next handler-triggered
-	// Save overwrites the file anyway.
+	// Zero value is a no-op: never Store()d -> the bot learns of a change
+	// to the file the way it learns of those nobody signals, see
+	// configSeen.
 	ConfigReload atomic.Pointer[config.Config]
+
+	// configSeen is config.json as it was when Config last agreed with it:
+	// adopted from it, or saved to it (saveConfig). Not every change to the
+	// file comes with a SIGHUP -- `profile add`, `profile remove` and the
+	// `agent` commands save it and tell nobody, and so do the daemon's own
+	// background refreshes -- and Config was then saved over it whole by
+	// the next button pressed in the bot: the profile just added over SSH
+	// was gone. Handle's goroutine only, like Config.
+	configSeen os.FileInfo
 
 	// XrayBinary and OptPath enrich status/doctor with the xray-core
 	// version and free-disk lines. Empty -> that line is skipped. Set by
@@ -230,10 +239,52 @@ func (h *RouterHandler) Handle(ctx context.Context, cmd Command) (string, error)
 // reloads are rare -- an operator running a CLI command over SSH while
 // the bot is also live), so an unconditional Swap on every Handle call is
 // cheap enough not to need a fast-path check first.
+//
+// And one from anybody who has written config.json since Config last agreed
+// with it, SIGHUP or none (see configSeen): the file is read again before the
+// command gets to change and save what would otherwise be an old copy. That
+// leaves the moment between this and the command's own save, which only a
+// lock on the file would close.
 func (h *RouterHandler) adoptReloadedConfig() {
 	if fresh := h.ConfigReload.Swap(nil); fresh != nil {
-		h.Config = fresh
+		// The copy was read when the signal came, and a command of ours may
+		// have saved since: taken as it is, it would put the bot back to
+		// before its own change, with the file looking "as we left it".
+		// So it is the file that gets read, below; the copy is for when
+		// there is none to read.
+		h.Config, h.configSeen = fresh, nil
 	}
+	if h.ConfigPath == "" {
+		return
+	}
+	now, err := os.Stat(h.ConfigPath)
+	if err != nil || sameFile(h.configSeen, now) {
+		return // not there yet (a fresh install), or as we left it
+	}
+	fresh, err := config.Load(h.ConfigPath)
+	if err != nil {
+		return // what is in memory is the better copy then, and the next save puts it back
+	}
+	h.Config, h.configSeen = fresh, now
+}
+
+// saveConfig writes Config to config.json, and notes what the file looks like
+// now, so that adoptReloadedConfig can tell this write from somebody else's.
+func (h *RouterHandler) saveConfig() error {
+	if err := h.Config.Save(h.ConfigPath); err != nil {
+		return err
+	}
+	if now, err := os.Stat(h.ConfigPath); err == nil {
+		h.configSeen = now
+	}
+	return nil
+}
+
+// sameFile reports whether now is the file that seen was, untouched. Save
+// replaces the file with a new one, so its identity says so even where
+// modification times are too coarse to.
+func sameFile(seen, now os.FileInfo) bool {
+	return seen != nil && os.SameFile(seen, now) && seen.Size() == now.Size() && seen.ModTime().Equal(now.ModTime())
 }
 
 // scrubSecrets removes values that must never reach the chat: right now
@@ -968,8 +1019,12 @@ func (h *RouterHandler) rebindXray(ctx context.Context) bool {
 	// (setFailoverTunable used to skip this and restart the whole
 	// daemon instead) -- either would otherwise leave realActions.socks
 	// stale, so future health-check probes would dial the *old* port.
-	if _, ok := h.Daemon.Snapshot(ctx); ok {
-		return h.Daemon.ReloadConfig(ctx, h.Config)
+	//
+	// Asked once. A Snapshot used to go first, to see that the daemon is
+	// there, and one that the daemon took and had not answered in time sent
+	// a daemon that was only busy into a restart.
+	if h.Daemon.ReloadConfig(ctx, h.Config) {
+		return true
 	}
 	if h.Config.Primary() != nil {
 		return h.restartDaemonDetached() == nil
@@ -1042,7 +1097,7 @@ func (h *RouterHandler) proxy0Set(ctx context.Context) (string, error) {
 		return "", err
 	}
 	h.Config.Proxy0.Enabled = true
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx)
@@ -1056,7 +1111,7 @@ func (h *RouterHandler) proxy0Off(ctx context.Context) (string, error) {
 		}
 	}
 	h.Config.Proxy0.Enabled = false
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx)
@@ -1095,7 +1150,7 @@ func (h *RouterHandler) proxy0Config(ctx context.Context, args []string) (string
 	if iface != "" {
 		h.Config.Proxy0.Interface = iface
 	}
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 
@@ -1130,7 +1185,7 @@ func (h *RouterHandler) setMSS(ctx context.Context, args []string) (string, erro
 		return "", err
 	}
 	h.Config.Proxy0.MSSClamp = v
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	summary := "MSS-клампинг (Proxy0): " + h.Config.Proxy0.MSSClampText()
@@ -1223,7 +1278,7 @@ func (h *RouterHandler) wgTransportOn(ctx context.Context) (string, error) {
 	}
 	h.Config.WGTransport.Enabled = true
 	h.Config.WGTransport.KeeneticPublicKey = kpub
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx)
@@ -1241,7 +1296,7 @@ func (h *RouterHandler) wgTransportOff(ctx context.Context) (string, error) {
 		}
 	}
 	h.Config.WGTransport.Enabled = false
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx)
@@ -1305,7 +1360,7 @@ func (h *RouterHandler) tunTransportOn(ctx context.Context) (string, error) {
 		return "", err
 	}
 	h.Config.TunTransport.Enabled = true
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx)
@@ -1323,7 +1378,7 @@ func (h *RouterHandler) tunTransportOff(ctx context.Context) (string, error) {
 	iface := h.Config.TunTransport.Iface
 	h.Config.TunTransport.Enabled = false
 	h.Config.TunTransport.Iface = ""
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx)
@@ -1365,7 +1420,7 @@ func (h *RouterHandler) setFailoverTunable(ctx context.Context, args []string) (
 	if err := h.Config.Failover.SetTunable(args[0], args[1]); err != nil {
 		return "", err
 	}
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx)
@@ -1514,7 +1569,7 @@ func (h *RouterHandler) setPorts(ctx context.Context, args []string) (string, er
 	// in memory here, even though they were never written to disk, would
 	// leave this handler's own subsequent reads (e.g. a later status
 	// command) showing ports that were never actually accepted.
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		h.Config.Failover.SOCKSPort, h.Config.Failover.HTTPPort = prevSOCKS, prevHTTP
 		return "", err
 	}
@@ -1909,7 +1964,7 @@ func (h *RouterHandler) updateCore(ctx context.Context, args []string) (string, 
 
 	if want != h.Config.XrayCoreTag || wantFlavor != h.Config.XrayCoreFlavor {
 		h.Config.XrayCoreTag, h.Config.XrayCoreFlavor = want, wantFlavor
-		if err := h.Config.Save(h.ConfigPath); err != nil {
+		if err := h.saveConfig(); err != nil {
 			return "", err
 		}
 	}
@@ -1991,7 +2046,7 @@ func (h *RouterHandler) setSlotSource(ctx context.Context, primary bool, args []
 		h.Config.BackupIndex = idx
 		h.Config.BackupSource = slot
 	}
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx)
@@ -2042,7 +2097,7 @@ func (h *RouterHandler) subSetURL(args []string) (string, error) {
 		return "", fmt.Errorf("usage: sub_seturl <url>")
 	}
 	h.Config.Subscription = &config.Subscription{URL: args[0]}
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	return "subscription URL set; run sub_refresh to fetch it", nil
@@ -2076,7 +2131,7 @@ func (h *RouterHandler) subRefresh(ctx context.Context) (string, error) {
 		fmt.Fprintf(&b, "источник (%s) ← %s\n", slot, s.Remark)
 	}
 
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx) // profiles may have changed -- restart xray on them now
@@ -2102,7 +2157,7 @@ func (h *RouterHandler) subAuto(args []string) (string, error) {
 		if err := h.Config.SetSubscriptionAutoRefresh(args[0]); err != nil {
 			return "", err
 		}
-		if err := h.Config.Save(h.ConfigPath); err != nil {
+		if err := h.saveConfig(); err != nil {
 			return "", err
 		}
 		head = "сохранено; демон подхватит это в течение 10 минут\n"
@@ -2141,7 +2196,7 @@ func (h *RouterHandler) subSetRole(ctx context.Context, args []string, primary b
 		}
 	}
 
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx) // the live slot may now point at a different profile

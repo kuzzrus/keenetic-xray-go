@@ -239,7 +239,7 @@ func (h *RouterHandler) dnsOff(ctx context.Context) (string, error) {
 	managed := dnsManaged(h.Config)
 	if !keenetic.Available() {
 		h.Config.DNS = config.DNSConfig{}
-		if err := h.Config.Save(h.ConfigPath); err != nil {
+		if err := h.saveConfig(); err != nil {
 			return "", err
 		}
 		return "DNS выключен в конфиге (применится при следующем запуске демона)", nil
@@ -251,7 +251,7 @@ func (h *RouterHandler) dnsOff(ctx context.Context) (string, error) {
 		return "не удалось убрать DNS на роутере (конфиг не тронут, можно повторить): " + err.Error(), nil
 	}
 	h.Config.DNS = config.DNSConfig{}
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", fmt.Errorf("на роутере убрано, но не удалось сохранить конфиг: %w", err)
 	}
 	return fmt.Sprintf("DNS выключен. убрано с роутера: DoT %d, DoH %d", len(rep.TLSRemoved), len(rep.HTTPSRemoved)), nil
@@ -262,7 +262,7 @@ func (h *RouterHandler) dnsOff(ctx context.Context) (string, error) {
 // caller overwrote h.Config.DNS -- see dnsPreset's own comment for why.
 // Callers with nothing to protect pass the zero value.
 func (h *RouterHandler) dnsApply(ctx context.Context, prev dnsOwnedSet, okMsg string) (string, error) {
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	if !keenetic.Available() {

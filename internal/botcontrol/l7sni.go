@@ -36,7 +36,7 @@ func (h *RouterHandler) l7sniOn(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("L7 SNI не включён: %w", err)
 	}
 	h.Config.L7SNI.Enabled = true
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	notes := depsNotes(deps)
@@ -63,7 +63,7 @@ func (h *RouterHandler) l7sniOff(ctx context.Context) (string, error) {
 		warn = clearNameRules(ctx)
 	}
 	h.Config.L7SNI.Enabled = false
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	if err := h.restartDaemonDetached(); err != nil {
@@ -98,7 +98,7 @@ func (h *RouterHandler) l7sniQUIC(ctx context.Context, mode string) (string, err
 	} else {
 		h.Config.L7SNI.QUIC = mode
 	}
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		// Not saved, so not chosen: left in memory it would be reported by
 		// the next "show" although the capture (which reads the file) is
 		// not running it, and written out by the next unrelated save.

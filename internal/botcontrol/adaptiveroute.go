@@ -347,7 +347,7 @@ func (h *RouterHandler) adaptiveRouteOff(ctx context.Context) (string, error) {
 	// read it from disk, and would put back what is taken out below.
 	adaptive, names := h.Config.AdaptiveRoute.Enabled, h.Config.L7SNI.Enabled
 	h.Config.AdaptiveRoute.Enabled, h.Config.L7SNI.Enabled = false, false
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		h.Config.AdaptiveRoute.Enabled, h.Config.L7SNI.Enabled = adaptive, names
 		return "", err
 	}
@@ -438,7 +438,7 @@ func (h *RouterHandler) adaptiveRouteSetTTL(args []string) (string, error) {
 		return "", fmt.Errorf("часы должны быть положительным целым числом, получено %q", args[0])
 	}
 	h.Config.AdaptiveRoute.OKTTLHours = hours
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("TTL подтверждённых адресов: %dч", hours), nil
@@ -475,7 +475,7 @@ func (h *RouterHandler) adaptiveRouteSetBlockThreshold(args []string) (string, e
 		n = -1
 	}
 	h.Config.AdaptiveRoute.BlockThreshold = n
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	if n < 0 {
@@ -491,7 +491,7 @@ func (h *RouterHandler) adaptiveRouteSetCheck(args []string) (string, error) {
 		return "", fmt.Errorf("usage: adrt_check <on|off>")
 	}
 	h.Config.AdaptiveRoute.DisableDirectCheck = args[0] == "off"
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	return h.Config.AdaptiveRoute.DirectCheckRU(), nil
@@ -511,7 +511,7 @@ func (h *RouterHandler) adaptiveRouteNames(args []string) (string, error) {
 		return "", fmt.Errorf("usage: adrt_names [on|off]")
 	}
 	h.Config.AdaptiveRoute.DisableNames = args[0] == "off"
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	return h.Config.AdaptiveRoute.NamesRU(), nil
@@ -560,7 +560,7 @@ func (h *RouterHandler) adaptiveRouteSetKnownRangeWidth(args []string) (string, 
 		return "", fmt.Errorf("ширина должна быть числом от 1 до 32 (длина префикса сети), получено %q", args[0])
 	}
 	h.Config.AdaptiveRoute.KnownRangeMaxWidthBits = n
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("потолок расширения блока: /%d (шире не расширит, даже если сработает укрупнение)", n), nil

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
@@ -211,5 +212,72 @@ func TestCmdAgent_ControlServerMustBeHTTPS(t *testing.T) {
 	cfg.Agent.ControlServerURL = "HTTPS://vps.example.com:8443"
 	if _, err := loadAgentOptions(cfg); err != nil {
 		t.Errorf("an https address was refused: %v", err)
+	}
+}
+
+// The token and the settings it belongs to are two files. When the second one
+// is not saved the first one used to stay: the new server's token next to the
+// old server's address, which neither server takes.
+func TestCmdAgent_ConfigureThatIsNotSavedLeavesTheTokenAlone(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		old  string // the token file before; "" for none
+	}{
+		{"a router that had an agent", "the-old-token\n"},
+		{"a router that had none", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			configFile := filepath.Join(dir, "config.json")
+			tokenFile := filepath.Join(dir, "token.secret")
+			t.Setenv("KEENETIC_XRAY_CONFIG", configFile)
+			t.Setenv("KEENETIC_XRAY_AGENT_TOKEN_FILE", tokenFile)
+
+			// A config that is read and cannot be saved: one of its profiles
+			// does not validate, as a profile from before some check does not.
+			cfg := config.Default()
+			cfg.Agent.ControlServerURL, cfg.Agent.RouterID = "https://old.example.com", "router-old"
+			cfg.Profiles = []config.Profile{{Remark: "p", Address: "h.example.com", Port: 443, UUID: "u", Network: "tcp", Security: "none"}}
+			cfg.PrimaryIndex = 0
+			if err := cfg.Save(configFile); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := os.ReadFile(configFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			broken := strings.Replace(string(raw), `"port": 443`, `"port": 0`, 1)
+			if broken == string(raw) {
+				t.Fatal("the port was not found in the saved config")
+			}
+			if err := os.WriteFile(configFile, []byte(broken), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.old != "" {
+				if err := os.WriteFile(tokenFile, []byte(tc.old), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err = run([]string{"agent", "configure", "https://new.example.com", "router-new", "the-new-token"})
+			if err == nil {
+				t.Fatal("agent configure saved a config that does not validate")
+			}
+
+			got, readErr := os.ReadFile(tokenFile)
+			switch {
+			case tc.old == "" && !os.IsNotExist(readErr):
+				t.Errorf("a token file was left behind: %q, %v", got, readErr)
+			case tc.old != "" && string(got) != tc.old:
+				t.Errorf("token file = %q, want the old one back (%q)", got, tc.old)
+			}
+			after, err := os.ReadFile(configFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(after) != broken {
+				t.Error("config.json was written to")
+			}
+		})
 	}
 }

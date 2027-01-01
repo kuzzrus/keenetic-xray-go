@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"strings"
 
@@ -58,6 +60,10 @@ func agentConfigure(args []string) error {
 	}
 	// Token lives in its own 0600 file, never in config.json -- doctor
 	// and any future config dumps must never be able to leak it.
+	//
+	// That makes two files for one change. The token there was is kept until
+	// the settings that go with the new one are saved: see putTokenBack.
+	oldToken, oldTokenErr := os.ReadFile(tokenFile)
 	if err := atomicfile.Write(tokenFile, []byte(strings.TrimSpace(token)+"\n"), 0o600); err != nil {
 		return fmt.Errorf("writing token file %s: %w", tokenFile, err)
 	}
@@ -68,10 +74,30 @@ func agentConfigure(args []string) error {
 	cfg.Agent.TokenFile = tokenFile
 
 	if err := cfg.Save(configPath()); err != nil {
+		if backErr := putTokenBack(tokenFile, oldToken, oldTokenErr); backErr != nil {
+			return fmt.Errorf("%w; and the token in %s is the new one already: %v", err, tokenFile, backErr)
+		}
 		return err
 	}
 	fmt.Println("agent configured; run `keenetic-xray agent enable` to turn it on")
 	return nil
+}
+
+// putTokenBack undoes agentConfigure's write of the token file when the
+// settings were not saved after it: another command changed config.json
+// meanwhile, or the config does not validate. Left as it was, the router had
+// the new server's token next to the old server's address, and an agent that
+// neither server would take -- with nothing to say so until it was restarted.
+// old and oldErr are what reading the file gave before it was written.
+func putTokenBack(tokenFile string, old []byte, oldErr error) error {
+	switch {
+	case oldErr == nil:
+		return atomicfile.Write(tokenFile, old, 0o600)
+	case errors.Is(oldErr, fs.ErrNotExist):
+		return os.Remove(tokenFile)
+	default:
+		return fmt.Errorf("what was there before could not be read: %w", oldErr)
+	}
 }
 
 func agentSetEnabled(enabled bool) error {

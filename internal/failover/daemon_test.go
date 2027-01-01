@@ -629,6 +629,74 @@ func TestDaemon_ForceSwitchAndState_NotRunning(t *testing.T) {
 	}
 }
 
+// A command that Run has taken is not one that "the daemon is not running" for,
+// whatever the caller's patience: it is carried out. The test plays Run's part.
+func TestDaemon_CommandTakenButNotFinishedInTime(t *testing.T) {
+	d := NewDaemon(Paths{}, config.Default())
+
+	// nobody is the caller that finds no Run to take its command.
+	nobody := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), 50*time.Millisecond)
+	}
+	// taken is the caller whose time is up the moment Run has taken its command;
+	// then calls what Run does with it.
+	taken := func(then func(daemonCommand)) context.Context {
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			cmd := <-d.commands
+			cancel()
+			then(cmd)
+		}()
+		return ctx
+	}
+	never := func(daemonCommand) {}
+
+	ctx, cancel := nobody()
+	if v, out := ask(ctx, d, func(context.Context) int { return 7 }); out != notTaken || v != 0 {
+		t.Errorf("with nobody to take it: %d, outcome %d, want 0 and notTaken", v, out)
+	}
+	cancel()
+
+	// The caller leaves without an answer, and fn still runs to its end, with
+	// nobody waiting for what it returns.
+	hold, ran := make(chan struct{}), make(chan struct{})
+	ctx = taken(func(cmd daemonCommand) {
+		<-hold
+		cmd.fn(context.Background())
+		close(ran)
+	})
+	if v, out := ask(ctx, d, func(context.Context) int { return 7 }); out != pending || v != 0 {
+		t.Errorf("taken and not finished: %d, outcome %d, want 0 and pending", v, out)
+	}
+	close(hold)
+	select {
+	case <-ran:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fn is stuck handing its result to a caller that has left")
+	}
+
+	go func() { (<-d.commands).fn(context.Background()) }()
+	if v, out := ask(context.Background(), d, func(context.Context) int { return 7 }); out != finished || v != 7 {
+		t.Errorf("taken and finished: %d, outcome %d, want 7 and finished", v, out)
+	}
+
+	// What the callers make of it.
+	if err := d.ForceSwitch(taken(never), RolePrimary); !errors.Is(err, ErrPending) {
+		t.Errorf("ForceSwitch, taken and not finished: %v, want ErrPending", err)
+	}
+	ctx, cancel = nobody()
+	if err := d.ForceSwitch(ctx, RolePrimary); err == nil || errors.Is(err, ErrPending) {
+		t.Errorf("ForceSwitch with nobody to take it: %v, want \"not running\"", err)
+	}
+	cancel()
+	if !d.ReloadConfig(taken(never), config.Default()) {
+		t.Error("ReloadConfig, taken and not finished: false, which tells the caller to restart the daemon")
+	}
+	if _, ok := d.State(taken(never)); ok {
+		t.Error("State, taken and not finished: reported a state it was never given")
+	}
+}
+
 func TestDaemon_ReloadConfig_NotRunning(t *testing.T) {
 	cfg := config.Default()
 	d := NewDaemon(Paths{}, cfg)

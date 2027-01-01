@@ -116,15 +116,14 @@ func (d *Daemon) TunInboundLive() bool { return d.actions.tunLive.Load() }
 // no-op unless production is running and the two disagree. Reports whether
 // it restarted xray.
 func (d *Daemon) RefreshTunInbound(ctx context.Context) bool {
-	var changed bool
-	d.do(ctx, func(ctx context.Context) {
+	changed, _ := ask(ctx, d, func(ctx context.Context) bool {
 		if !d.actions.prod.Running() {
-			return
+			return false
 		}
 		if (d.actions.tunInboundOpts() != nil) == d.actions.tunLive.Load() {
-			return
+			return false
 		}
-		changed = d.actions.SwitchLiveTo(ctx, d.actions.liveRole) == nil
+		return d.actions.SwitchLiveTo(ctx, d.actions.liveRole) == nil
 	})
 	return changed
 }

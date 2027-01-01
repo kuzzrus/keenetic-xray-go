@@ -918,7 +918,13 @@ func describeTransition(t failover.Transition) string {
 }
 
 func (h *RouterHandler) switchTo(ctx context.Context, role failover.Role) (string, error) {
-	if err := h.Daemon.ForceSwitch(ctx, role); err != nil {
+	err := h.Daemon.ForceSwitch(ctx, role)
+	if errors.Is(err, failover.ErrPending) {
+		// Not a failure, and saying so had people send the command again: the
+		// daemon was busy with a probe, took the switch after it, and is at it.
+		return fmt.Sprintf("switching to %s: the daemon has taken the command and is still at it", role), nil
+	}
+	if err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("switched to %s", role), nil

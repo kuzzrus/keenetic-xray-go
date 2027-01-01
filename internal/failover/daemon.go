@@ -673,8 +673,7 @@ type ProbeResult struct {
 const eventBuffer = 16
 
 type daemonCommand struct {
-	fn   func(context.Context)
-	done chan struct{}
+	fn func(context.Context)
 }
 
 // NewDaemon builds a Daemon wired to real components.
@@ -824,8 +823,8 @@ type Snapshot struct {
 // fields can't disagree with each other. Like State, the bool is false if
 // Run isn't active to answer.
 func (d *Daemon) Snapshot(ctx context.Context) (Snapshot, bool) {
-	var s Snapshot
-	ran := d.do(ctx, func(context.Context) {
+	s, out := ask(ctx, d, func(context.Context) Snapshot {
+		var s Snapshot
 		s.State = d.machine.State()
 		s.LiveRole = d.actions.liveRole
 		s.StartedAt = d.startedAt
@@ -838,8 +837,9 @@ func (d *Daemon) Snapshot(ctx context.Context) (Snapshot, bool) {
 		if s.State != StateTestingRecovery {
 			s.Wait = d.machine.waitLeft()
 		}
+		return s
 	})
-	return s, ran
+	return s, out == finished
 }
 
 func failoverConfig(c config.FailoverConfig) Config {
@@ -851,32 +851,66 @@ func failoverConfig(c config.FailoverConfig) Config {
 	}
 }
 
-// do runs fn on Run's own goroutine and waits for it to finish, returning
-// false if ctx is done before Run picked it up (including if Run was
-// never started, or has already returned). Safe to call from any
-// goroutine.
+// outcome is how far a command had got when its caller stopped waiting for it.
+type outcome int
+
+const (
+	// notTaken: Run never picked it up -- it was not started, has returned, or
+	// was busy for all of the caller's time. Nothing has happened and nothing will.
+	notTaken outcome = iota
+	// pending: Run has the command, and the caller's time ran out before it was
+	// through. It is being carried out, or will be; how it ends nobody is told.
+	pending
+	finished
+)
+
+// ErrPending is ForceSwitch's error for a switch that the daemon has taken and
+// not finished in the caller's time. It is not a failure: the switch goes ahead.
+var ErrPending = errors.New("failover: the daemon has taken the command and is still carrying it out")
+
+// ask runs fn on Run's own goroutine and returns what it returned, along with
+// how far that got before ctx was done. Safe to call from any goroutine.
+//
+// The result comes back through a channel, and a buffered one: fn used to write
+// to the caller's own variables, which a caller that had given up went on to
+// read, and return, while Run was still writing them -- and every such caller
+// reported "the daemon is not running" of a command that was running.
+func ask[T any](ctx context.Context, d *Daemon, fn func(context.Context) T) (T, outcome) {
+	var none T
+	result := make(chan T, 1) // room for one, so that Run never waits for a caller that has left
+	select {
+	case d.commands <- daemonCommand{fn: func(ctx context.Context) { result <- fn(ctx) }}:
+	case <-ctx.Done():
+		return none, notTaken
+	}
+	select {
+	case v := <-result:
+		return v, finished
+	case <-ctx.Done():
+		return none, pending
+	}
+}
+
+// do is ask for an fn with nothing to return, and reports whether it has run.
+// What fn writes is the caller's to read only then; to get something back, ask.
 func (d *Daemon) do(ctx context.Context, fn func(context.Context)) bool {
-	done := make(chan struct{})
-	select {
-	case d.commands <- daemonCommand{fn: fn, done: done}:
-	case <-ctx.Done():
-		return false
-	}
-	select {
-	case <-done:
-		return true
-	case <-ctx.Done():
-		return false
-	}
+	return d.run(ctx, fn) == finished
+}
+
+func (d *Daemon) run(ctx context.Context, fn func(context.Context)) outcome {
+	_, out := ask(ctx, d, func(ctx context.Context) struct{} {
+		fn(ctx)
+		return struct{}{}
+	})
+	return out
 }
 
 // State returns the daemon's current failover state. Safe to call
 // concurrently with Run; the second return value is false if Run isn't
 // currently active to answer.
 func (d *Daemon) State(ctx context.Context) (State, bool) {
-	var s State
-	ran := d.do(ctx, func(context.Context) { s = d.machine.State() })
-	return s, ran
+	s, out := ask(ctx, d, func(context.Context) State { return d.machine.State() })
+	return s, out == finished
 }
 
 // ForceSwitch immediately points production at role, bypassing the normal
@@ -884,17 +918,19 @@ func (d *Daemon) State(ctx context.Context) (State, bool) {
 // not the automatic health-check loop. Switching to backup also arms the
 // rollback backoff, so automatic recovery won't undo it on the next tick.
 // Safe to call concurrently with Run.
+//
+// An error is not always "nothing has changed": ErrPending is the answer when
+// ctx ran out with the switch under way.
 func (d *Daemon) ForceSwitch(ctx context.Context, role Role) error {
-	var switchErr error
-	ran := d.do(ctx, func(ctx context.Context) {
+	switchErr, out := ask(ctx, d, func(ctx context.Context) error {
 		if role == RoleBackup {
 			// An explicit operator "run on backup now" always means the
 			// actually-configured backup, never a leftover pool
 			// substitute from an earlier automatic episode.
 			d.actions.endBackupEpisode()
 		}
-		if switchErr = d.actions.SwitchLiveTo(ctx, role); switchErr != nil {
-			return
+		if err := d.actions.SwitchLiveTo(ctx, role); err != nil {
+			return err
 		}
 		_ = d.actions.StopIsolatedPretest(ctx) // not needed on primary, nor on backup until the wait is over
 		if role == RolePrimary {
@@ -902,9 +938,13 @@ func (d *Daemon) ForceSwitch(ctx context.Context, role Role) error {
 		} else {
 			d.machine.forceBackup()
 		}
+		return nil
 	})
-	if !ran {
+	switch out {
+	case notTaken:
 		return fmt.Errorf("failover: daemon is not running")
+	case pending:
+		return ErrPending
 	}
 	return switchErr
 }
@@ -940,7 +980,9 @@ func (d *Daemon) ForceSwitch(ctx context.Context, role Role) error {
 // race a health-check probe mid-flight. Safe to call concurrently
 // with Run; the return value is false if Run isn't currently active
 // to answer (e.g. a reload signal arrived before Run started, or
-// after it returned).
+// after it returned). It is true for a reload that Run has taken and
+// not finished in the caller's time: that one is being applied, and
+// "restart the daemon to pick it up" would be the wrong thing to say.
 //
 // A pretest instance that is running gets the fresh config as well. It used
 // to keep the server it was started with: when the provider gave a primary
@@ -955,7 +997,7 @@ func (d *Daemon) ForceSwitch(ctx context.Context, role Role) error {
 // while its owner was writing to it.
 func (d *Daemon) ReloadConfig(ctx context.Context, fresh *config.Config) bool {
 	fresh = fresh.Clone()
-	return d.do(ctx, func(ctx context.Context) {
+	return d.run(ctx, func(ctx context.Context) {
 		tunBefore, primaryBefore := d.cfg.TunTransport, primaryKey(d.cfg)
 		*d.cfg = *fresh
 		if primaryKey(d.cfg) != primaryBefore {
@@ -986,7 +1028,7 @@ func (d *Daemon) ReloadConfig(ctx context.Context, fresh *config.Config) bool {
 				d.machine.startPretest(ctx)
 			}
 		}
-	})
+	}) != notTaken
 }
 
 // primaryKey tells which server is primary, "" without one.
@@ -1015,14 +1057,11 @@ func (d *Daemon) InboundOnLAN() bool { return d.actions.inboundOnLAN.Load() }
 // off, say). A no-op unless production is running and on loopback.
 // Reports whether it moved the inbound to all interfaces.
 func (d *Daemon) RebindInbound(ctx context.Context) bool {
-	var rebound bool
-	d.do(ctx, func(ctx context.Context) {
+	rebound, _ := ask(ctx, d, func(ctx context.Context) bool {
 		if !d.actions.prod.Running() || d.actions.inboundOnLAN.Load() {
-			return
+			return false
 		}
-		if d.actions.SwitchLiveTo(ctx, d.actions.liveRole) == nil {
-			rebound = d.actions.inboundOnLAN.Load()
-		}
+		return d.actions.SwitchLiveTo(ctx, d.actions.liveRole) == nil && d.actions.inboundOnLAN.Load()
 	})
 	return rebound
 }
@@ -1075,7 +1114,6 @@ func (d *Daemon) Run(ctx context.Context) error {
 				return ctx.Err()
 			case cmd := <-d.commands:
 				cmd.fn(ctx)
-				close(cmd.done)
 			}
 		}
 	}
@@ -1099,7 +1137,6 @@ func (d *Daemon) Run(ctx context.Context) error {
 				return ctx.Err()
 			case cmd := <-d.commands: // still serve Snapshot / ForceSwitch queries
 				cmd.fn(ctx)
-				close(cmd.done)
 			}
 		}
 	}
@@ -1116,7 +1153,6 @@ func (d *Daemon) Run(ctx context.Context) error {
 			d.machine.Tick(ctx)
 		case cmd := <-d.commands:
 			cmd.fn(ctx)
-			close(cmd.done)
 		}
 	}
 }
@@ -1157,7 +1193,6 @@ func (d *Daemon) startProduction(ctx context.Context) error {
 				return ctx.Err()
 			case cmd := <-d.commands:
 				cmd.fn(ctx)
-				close(cmd.done)
 			case <-timer.C:
 				break waiting
 			}

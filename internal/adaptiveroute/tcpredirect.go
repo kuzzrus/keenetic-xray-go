@@ -49,12 +49,13 @@ func TCPRedirect(ctx context.Context, opts RedirectOptions) (bool, error) {
 // hasArgs reports whether rule, the words of an `iptables -S` line, has every
 // one of want: an option with its values, as words of their own one after the
 // other. Looked for as text, "--dport 80" was found in "--dport 8080" and
-// "--to-ports 1234" in "--to-ports 12345".
+// "--to-ports 1234" in "--to-ports 12345". An option with a "!" before it says
+// the opposite: `! -i br0` is every interface but that one.
 func hasArgs(rule []string, want [][]string) bool {
 	for _, arg := range want {
 		found := false
 		for i := 0; i+len(arg) <= len(rule) && !found; i++ {
-			found = slices.Equal(rule[i:i+len(arg)], arg)
+			found = slices.Equal(rule[i:i+len(arg)], arg) && (i == 0 || rule[i-1] != "!")
 		}
 		if !found {
 			return false

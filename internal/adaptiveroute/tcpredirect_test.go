@@ -48,6 +48,9 @@ func TestTCPRedirect(t *testing.T) {
 		"other ports of the site": strings.NewReplacer("--dport 80 ", "--dport 8080 ", "--dport 443 ", "--dport 4430 ").Replace(natDumpFor("susanin_ok", 12345, "br0")),
 		"another port of ours":    natDumpFor("susanin_ok", 123456, "br0"),
 		"another set":             natDumpFor("susanin_ok2", 12345, "br0"),
+		// An option with a "!" before it says the opposite of the option.
+		"every interface but this one": strings.ReplaceAll(natDumpFor("susanin_ok", 12345, "br0"), "-i br0 ", "! -i br0 "),
+		"every address but the set's":  strings.ReplaceAll(natDumpFor("susanin_ok", 12345, "br0"), "--match-set susanin_ok dst", "! --match-set susanin_ok dst"),
 	} {
 		fakeSystemWithForward(t, dump, "-P FORWARD ACCEPT\n", true, nil)
 		if in, err := TCPRedirect(ctx, opts); in || err != nil {

@@ -612,7 +612,11 @@ func TestClearMarkerOf_AgainstAnUpdateThatBeginsJustThen(t *testing.T) {
 		later := Marker{PrevVersion: "1.0.2", IPKURL: "https://h/c.ipk", Arch: "aarch64-3.10", StartedAt: at.Add(time.Duration(round+1) * time.Minute)}
 		writeMarkerT(t, path, mine)
 		var both sync.WaitGroup
-		both.Go(func() { _ = ClearMarkerOf(path, mine) })
+		both.Go(func() {
+			if err := ClearMarkerOf(path, mine); err != nil {
+				t.Error(err)
+			}
+		})
 		both.Go(func() {
 			if err := WriteMarker(path, later); err != nil {
 				t.Error(err)

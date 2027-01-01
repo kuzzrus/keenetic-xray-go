@@ -1095,3 +1095,57 @@ func TestClrJudge_AQUICStallTakesTwoToConfirm(t *testing.T) {
 		t.Errorf("a TCP stall: actions = %+v, want the address confirmed at once", got)
 	}
 }
+
+// What was opened through the tunnel on the first probation may go on
+// answering long after it -- a download -- and each of those answers is noted
+// (stillHelps). The client's next try directly is a new connection all the
+// same, though it is older than the tunnel's latest answer by the time it has
+// stalled: the second time was never counted for as long as the download ran.
+func TestClrJudge_ADownloadThroughTheTunnelDoesNotHideTheSecondStall(t *testing.T) {
+	s := newJudgeSim(t)
+	op, via := uint64(20), uint64(3)
+	quic := func(sport uint) Flow {
+		op++ // the client goes on asking
+		f := udpFlow(443, op, 100*op, 20, 20000)
+		f.SPort = sport
+		return f
+	}
+	viaTunnel := func() Flow {
+		via += 3 // and the download goes on
+		return toward(answeredFlow(via), blockedDst, 41000)
+	}
+
+	for i := 0; ; i++ {
+		if got := s.tick(quic(40000), download(s.n)); len(got) > 0 {
+			if got[0].Reason != ReasonLateStall || got[0].Tier != TierProbation {
+				t.Fatalf("setup: actions = %+v, want a probation for a late stall", got)
+			}
+			break
+		}
+		if i == 400 {
+			t.Fatal("setup: the first stall was never noticed")
+		}
+	}
+	s.wantNothing(s.tick(viaTunnel(), download(s.n)), "the first time its TCP answers through the tunnel")
+	for end := s.now.Add(s.cfg.TestTTL); s.now.Before(end); {
+		s.tick(viaTunnel(), download(s.n))
+	}
+	s.wantTier(blockedDst, "")
+
+	// The client tries QUIC again, directly, with the download still running.
+	for i := 0; ; i++ {
+		got := s.tick(quic(40001), viaTunnel(), download(s.n))
+		if len(got) > 0 {
+			got = append(got, s.tick(quic(40001), viaTunnel(), download(s.n))...)
+			for _, a := range got {
+				if a.Tier == TierConfirmed {
+					return
+				}
+			}
+			t.Fatalf("a new connection stalling while the download ran: actions = %+v, want the address confirmed", got)
+		}
+		if i == 400 {
+			t.Fatal("the second stall was never noticed")
+		}
+	}
+}

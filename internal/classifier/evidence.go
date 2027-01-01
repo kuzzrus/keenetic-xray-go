@@ -335,6 +335,7 @@ type doubt struct {
 	proven bool      // a check has found the direct path useless, see ClrChecked: no doubt left
 	again  bool      // the tunnel had answered in the last probation, too
 	helped time.Time // when it last answered through the tunnel without getting confirmed
+	answer time.Time // when it first did, in the latest probation that it answered in
 
 	name   string // the site, to be remembered if it is confirmed; "" unless there is no doubt about that
 	byName bool   // here for that name alone (ClrNamed), nobody has complained about the address
@@ -406,6 +407,9 @@ func (s *State) doubted(dst string, now time.Time) bool {
 // that is not enough yet.
 func (s *State) helped(dst string, now time.Time) {
 	d := s.doubts[dst]
+	if !d.answered() {
+		d.answer = now
+	}
 	d.helped = now
 	s.doubts[dst] = d
 	delete(s.tunnel.waits, dst)

@@ -196,7 +196,9 @@ func (b *TelegramBot) inTurn(ctx context.Context, msg tgMessage) {
 	if busy {
 		return
 	}
+	b.answers.begin()
 	go func() {
+		defer b.answers.end()
 		for {
 			b.laneMu.Lock()
 			waiting := b.lanes[chatID]

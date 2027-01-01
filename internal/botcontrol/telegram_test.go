@@ -434,6 +434,11 @@ func mustRegister(t *testing.T, store *Store, id string) {
 
 func runBotInBackground(t *testing.T, bot *TelegramBot) context.CancelFunc {
 	t.Helper()
+	if bot.StopGrace == 0 {
+		// A test ends with answers still waiting for routers that are not
+		// there; what a stop does with them is telegram_stop_test.go's.
+		bot.StopGrace = 20 * time.Millisecond
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {

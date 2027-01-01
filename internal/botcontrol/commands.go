@@ -247,13 +247,12 @@ func (h *RouterHandler) Handle(ctx context.Context, cmd Command) (string, error)
 	// do before a chat sees them (subscription.RedactURLs): no address keeps
 	// its path.
 	scrub := func(s string) string {
-		s = h.scrubSecrets(s)
+		var given []string
 		switch cmd.Action {
 		case ActionSubSetURL, ActionSetPrimarySource, ActionSetBackupSource:
-			for _, a := range cmd.Args {
-				s = cutURL(s, strings.TrimSpace(a))
-			}
+			given = cmd.Args
 		}
+		s = h.scrubSecrets(s, given...)
 		switch cmd.Action {
 		case ActionSubSetURL, ActionSubRefresh, ActionSubSetPrimary, ActionSubSetBackup, ActionSetPrimarySource, ActionSetBackupSource:
 			s = subscription.RedactURLs(s)
@@ -294,24 +293,41 @@ func selfUpdateChangedNothing(cut error, before, now string) bool {
 	return cut == nil && before != "" && before == now
 }
 
-// cutURL takes the link or URL u out of s, in every spelling it is quoted in
-// (urlForms) and each time to the end of the address it stands in: what
-// follows a source in the same address is as much a secret as the source is.
-// With `https://h/sub` in the config, the cut of that one used to leave
-// `<источник-URL>/TOKEN` of the `https://h/sub/TOKEN` a command had just been
-// given, and nothing of the longer one to find after that. Anything that is
-// not a link is left: a command's other arguments are words.
-func cutURL(s, u string) string {
-	for _, form := range urlForms(u) {
-		var b strings.Builder
-		for i := strings.Index(s, form); i >= 0; i = strings.Index(s, form) {
-			b.WriteString(s[:i])
-			b.WriteString("<источник-URL>")
-			s = s[addressEnd(s, i+len(form)):]
-		}
-		s = b.String() + s
+// sourceLabel stands in what a chat is sent where a source was.
+const sourceLabel = "<источник-URL>"
+
+// cutSources takes the links or URLs in sources out of s, in every spelling
+// they are quoted in (urlForms) and each to the end of the address it stands
+// in: what follows a source in the same address is as much a secret as the
+// source is. With `https://h/sub` in the config, the cut of that one used to
+// leave `<источник-URL>/TOKEN` of the `https://h/sub/TOKEN` a command had just
+// been given. Anything that is not a link is left: a command's other
+// arguments are words.
+//
+// All of them are taken out as they stand, the longest first, before any cut
+// is run on to the end of its address. Run on one source at a time, the cut of
+// `https://a/s` in `https://a/s?next=https://b/o'neil/TOKEN` took the beginning
+// of the other source with it, as far as the quote, and the rest of that one
+// was no source anybody knew by then.
+func cutSources(s string, sources ...string) string {
+	var forms []string
+	for _, u := range sources {
+		forms = append(forms, urlForms(strings.TrimSpace(u))...)
 	}
-	return s
+	if len(forms) == 0 {
+		return s
+	}
+	slices.SortStableFunc(forms, func(a, b string) int { return len(b) - len(a) })
+	for _, form := range forms {
+		s = strings.ReplaceAll(s, form, sourceLabel)
+	}
+	var b strings.Builder
+	for i := strings.Index(s, sourceLabel); i >= 0; i = strings.Index(s, sourceLabel) {
+		end := i + len(sourceLabel)
+		b.WriteString(s[:end])
+		s = s[addressEnd(s, end):]
+	}
+	return b.String() + s
 }
 
 // urlForms is the link u as it was given; as net/url writes it out again, which
@@ -412,9 +428,32 @@ func (h *RouterHandler) saveConfig() error {
 // rejects its config, an ndmc line, a request that was refused. The router
 // is the only place the raw values are known, so this happens here at the
 // boundary, not in the bot.
-func (h *RouterHandler) scrubSecrets(s string) string {
+//
+// given are the sources a command came with, which are in no config yet.
+func (h *RouterHandler) scrubSecrets(s string, given ...string) string {
 	if s == "" {
 		return s
+	}
+	// The sources first, and all of them at once (cutSources): those that
+	// came with the command and those that are kept. The kept ones then as
+	// they are written, too, where one is no link.
+	var kept []string
+	if c := h.Config; c != nil {
+		if c.Subscription != nil {
+			kept = append(kept, c.Subscription.URL)
+		}
+		if c.PrimarySource != nil {
+			kept = append(kept, c.PrimarySource.URL)
+		}
+		if c.BackupSource != nil {
+			kept = append(kept, c.BackupSource.URL)
+		}
+	}
+	s = cutSources(s, append(slices.Clone(given), kept...)...)
+	for _, u := range kept {
+		if u != "" {
+			s = strings.ReplaceAll(s, u, sourceLabel)
+		}
 	}
 	// cut takes a secret out as it is and as a URL carries it (secretForms).
 	cut := func(secret, label string) {
@@ -427,20 +466,6 @@ func (h *RouterHandler) scrubSecrets(s string) string {
 	cut(h.AgentToken, "<токен-агента>")
 	if h.Config == nil {
 		return s
-	}
-	redact := func(u string) {
-		if u != "" {
-			s = strings.ReplaceAll(cutURL(s, u), u, "<источник-URL>")
-		}
-	}
-	if h.Config.Subscription != nil {
-		redact(h.Config.Subscription.URL)
-	}
-	if h.Config.PrimarySource != nil {
-		redact(h.Config.PrimarySource.URL)
-	}
-	if h.Config.BackupSource != nil {
-		redact(h.Config.BackupSource.URL)
 	}
 	// The WG-transport pre-shared / secret keys can land in a failed
 	// ndmc command echoed back in an error.

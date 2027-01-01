@@ -2,6 +2,7 @@ package botcontrol
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -116,18 +117,18 @@ func TestRouterHandler_ScrubsTheSourceOfAFailedCommand(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, form := range []string{typed, parsed.String(), parsed.Redacted()} {
-		if got := cutURL("Get \""+form+"\": refused", typed); strings.Contains(got, "h.example") {
-			t.Errorf("cutURL left %q in %q", form, got)
+		if got := cutSources("Get \""+form+"\": refused", typed); strings.Contains(got, "h.example") {
+			t.Errorf("cutSources left %q in %q", form, got)
 		}
 	}
-	if got := cutURL("ports 3080 3081", "3080"); got != "ports 3080 3081" {
-		t.Errorf("cutURL took a word that is no link: %q", got)
+	if got := cutSources("ports 3080 3081", "3080"); got != "ports 3080 3081" {
+		t.Errorf("cutSources took a word that is no link: %q", got)
 	}
 	// net/http stars the password its own way in the error of a request, which
 	// is not the way URL.Redacted does.
 	starred := `Get "https://user:***@h.example/a%20b?x=1": dial tcp: refused`
-	if got := cutURL(starred, typed); strings.Contains(got, "h.example") || !strings.HasSuffix(got, `": dial tcp: refused`) {
-		t.Errorf("cutURL made %q of the address as net/http writes it", got)
+	if got := cutSources(starred, typed); strings.Contains(got, "h.example") || !strings.HasSuffix(got, `": dial tcp: refused`) {
+		t.Errorf("cutSources made %q of the address as net/http writes it", got)
 	}
 }
 
@@ -136,9 +137,24 @@ func TestRouterHandler_ScrubsTheSourceOfAFailedCommand(t *testing.T) {
 // way it was given: the password is starred. Neither is in any config, so the
 // answers of the commands that fetch keep no address's path.
 func TestRouterHandler_AFailedFetchNamesNoPathAtAll(t *testing.T) {
-	gone := httptest.NewServer(http.NotFoundHandler())
-	goneURL := gone.URL
-	gone.Close() // nothing listens there now
+	// A server that hangs up on whoever calls: the request fails on its way,
+	// which is when its error names the address. (A port nobody listens on
+	// would do, until the next listener of the test is given that very port.)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	goneURL := "http://" + ln.Addr().String()
 
 	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, goneURL+"/cdn/TOKEN-OF-THE-REDIRECT", http.StatusFound)
@@ -155,7 +171,7 @@ func TestRouterHandler_AFailedFetchNamesNoPathAtAll(t *testing.T) {
 		if err == nil {
 			t.Fatalf("%s: the source was taken (%q)", what, out)
 		}
-		answers := out + err.Error()
+		given := out + err.Error()
 		// ...and kept in the config, when it is a refresh that fails.
 		h = &RouterHandler{Config: config.Default(), ConfigPath: filepath.Join(t.TempDir(), "config.json")}
 		h.Config.PrimarySource = &config.SlotSource{URL: src}
@@ -164,17 +180,44 @@ func TestRouterHandler_AFailedFetchNamesNoPathAtAll(t *testing.T) {
 		if err != nil {
 			refreshed += err.Error()
 		}
-		if !strings.Contains(refreshed, "refused") {
-			t.Errorf("%s: the refresh does not say what went wrong: %q", what, refreshed)
-		}
-		answers += refreshed
-		for _, secret := range []string{"TOKEN-IN-THE-PATH", "TOKEN-OF-THE-REDIRECT", "pa55word"} {
-			if strings.Contains(answers, secret) {
-				t.Errorf("%s: %q in the answers: %q", what, secret, answers)
+		for asked, answer := range map[string]string{"given with the command": given, "refreshed": refreshed} {
+			for _, secret := range []string{"TOKEN-IN-THE-PATH", "TOKEN-OF-THE-REDIRECT", "pa55word"} {
+				if strings.Contains(answer, secret) {
+					t.Errorf("%s, %s: %q in the answer: %q", what, asked, secret, answer)
+				}
+			}
+			// The address the request failed at is in the answer, less its
+			// path: as the source it is, or as an address nobody knew.
+			if !strings.Contains(answer, sourceLabel) && !strings.Contains(answer, "/<redacted>") {
+				t.Errorf("%s, %s: the answer names no address the request failed at: %q", what, asked, answer)
 			}
 		}
-		if !strings.Contains(answers, "refused") {
-			t.Errorf("%s: the answers do not say what went wrong: %q", what, answers)
+	}
+}
+
+// One source may stand in the address of another: where a panel is asked to
+// send on to, say. Cut one at a time and each to the end of its address, the
+// first took the beginning of the second with it, as far as a quote in it, and
+// the rest of the second was left where it stood.
+func TestScrubSecrets_ASourceInTheAddressOfAnother(t *testing.T) {
+	const second = "https://b.example/o'neil/TOKEN-OF-THE-SECOND"
+	said := `Get "https://a.example/s?next=` + second + `": EOF`
+	kept := &RouterHandler{Config: config.Default()}
+	kept.Config.Subscription = &config.Subscription{URL: "https://a.example/s"}
+	kept.Config.PrimarySource = &config.SlotSource{URL: second}
+	given := &RouterHandler{Config: config.Default()}
+	given.Config.Subscription = &config.Subscription{URL: "https://a.example/s"}
+	for where, got := range map[string]string{
+		"both in the config":              kept.scrubSecrets(said),
+		"the second given with a command": given.scrubSecrets(said, second),
+	} {
+		for _, left := range []string{"TOKEN-OF-THE-SECOND", "neil", "a.example", "b.example"} {
+			if strings.Contains(got, left) {
+				t.Errorf("%s: %q is left in %q", where, left, got)
+			}
+		}
+		if !strings.HasSuffix(got, `": EOF`) {
+			t.Errorf("%s: what went wrong is gone with the addresses: %q", where, got)
 		}
 	}
 }

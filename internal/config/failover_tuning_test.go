@@ -49,6 +49,21 @@ func TestFailoverConfig_SetTunable(t *testing.T) {
 	}
 }
 
+// Every knob is either taken from a reload or said to need a restart, and a new
+// one has to be put on one side: the two that do are those the daemon reads
+// only in startQualitySweep and when it sets up the stuck-primary warning.
+func TestTunableNeedsRestart(t *testing.T) {
+	restart := map[string]bool{"primary_stuck_warn_hours": true, "quality_sweep_minutes": true}
+	for _, key := range failoverTunableKeys {
+		if got := TunableNeedsRestart(key); got != restart[key] {
+			t.Errorf("TunableNeedsRestart(%q) = %v, want %v", key, got, restart[key])
+		}
+	}
+	if TunableNeedsRestart("no_such_key") {
+		t.Error("an unknown key needs a restart")
+	}
+}
+
 func TestFailoverConfig_TunablesText(t *testing.T) {
 	f := DefaultFailoverConfig()
 	text := f.TunablesText()

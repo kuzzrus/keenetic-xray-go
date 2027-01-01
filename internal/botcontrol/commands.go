@@ -1424,7 +1424,11 @@ func (h *RouterHandler) setFailoverTunable(ctx context.Context, args []string) (
 		return "", err
 	}
 	h.rebindXray(ctx)
-	return fmt.Sprintf("%s = %s.", args[0], args[1]), nil
+	out := fmt.Sprintf("%s = %s.", args[0], args[1])
+	if config.TunableNeedsRestart(args[0]) {
+		out += "\n⚠️ сохранено, но применится после перезапуска демона: ♻️ Рестарт демона"
+	}
+	return out, nil
 }
 
 // watchdogShow reports both halves of "is this actually working": the

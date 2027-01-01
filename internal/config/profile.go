@@ -452,7 +452,11 @@ type FailoverConfig struct {
 	// without primary recovering, the daemon pushes ONE advisory to the
 	// bot (the operator otherwise only learns it by opening /doctor).
 	// Re-armed once primary is live again. 0 disables.
-	PrimaryStuckWarnHours int `json:"primary_stuck_warn_hours,omitempty"`
+	//
+	// Written out at zero too: left out, as it used to be, it came back from
+	// the next load as the default three hours, and "off" lasted until the
+	// daemon restarted.
+	PrimaryStuckWarnHours int `json:"primary_stuck_warn_hours"`
 	// QualitySweepMinutes: how often the daemon probes *every* saved
 	// profile (not just the live one) through a throwaway isolated xray,
 	// so `status` can show which backups are actually reachable before a

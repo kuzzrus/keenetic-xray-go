@@ -206,6 +206,7 @@ func TestRedactURLs(t *testing.T) {
 		`fetching https://panel.example.com/sub/SECRETTOKEN: unexpected status 403 Forbidden`: `fetching https://panel.example.com/<redacted>: unexpected status 403 Forbidden`,
 		`Get "https://panel.example.com/sub/SECRETTOKEN?x=1": dial tcp: i/o timeout`:          `Get "https://panel.example.com/<redacted>": dial tcp: i/o timeout`,
 		`redirected to http://cdn.example.net/a/b (SECRET).`:                                  `redirected to http://cdn.example.net/<redacted> (SECRET).`,
+		`Get "https://user:***@panel.example.com/sub/SECRETTOKEN": EOF`:                       `Get "https://panel.example.com/<redacted>": EOF`,
 		`no URLs here`: `no URLs here`,
 	} {
 		got := RedactURLs(in)

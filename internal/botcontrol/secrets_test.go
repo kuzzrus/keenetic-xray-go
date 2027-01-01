@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -121,6 +122,80 @@ func TestRouterHandler_ScrubsTheSourceOfAFailedCommand(t *testing.T) {
 	}
 	if got := cutURL("ports 3080 3081", "3080"); got != "ports 3080 3081" {
 		t.Errorf("cutURL took a word that is no link: %q", got)
+	}
+	// net/http stars the password its own way in the error of a request, which
+	// is not the way URL.Redacted does.
+	starred := `Get "https://user:***@h.example/a%20b?x=1": dial tcp: refused`
+	if got := cutURL(starred, typed); strings.Contains(got, "h.example") || !strings.HasSuffix(got, `": dial tcp: refused`) {
+		t.Errorf("cutURL made %q of the address as net/http writes it", got)
+	}
+}
+
+// The address a request failed at need not be the one it was asked for: a
+// provider redirects, and the error names where to. And it is not spelled the
+// way it was given: the password is starred. Neither is in any config, so the
+// answers of the commands that fetch keep no address's path.
+func TestRouterHandler_AFailedFetchNamesNoPathAtAll(t *testing.T) {
+	gone := httptest.NewServer(http.NotFoundHandler())
+	goneURL := gone.URL
+	gone.Close() // nothing listens there now
+
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, goneURL+"/cdn/TOKEN-OF-THE-REDIRECT", http.StatusFound)
+	}))
+	defer elsewhere.Close()
+
+	for what, src := range map[string]string{
+		"nothing listens":      strings.Replace(goneURL, "http://", "http://user:pa55word@", 1) + "/sub/TOKEN-IN-THE-PATH",
+		"redirected elsewhere": elsewhere.URL + "/sub/TOKEN-IN-THE-PATH",
+	} {
+		// Given with the command...
+		h := &RouterHandler{Config: config.Default()}
+		out, err := h.Handle(context.Background(), Command{Action: ActionSetPrimarySource, Args: []string{src}})
+		if err == nil {
+			t.Fatalf("%s: the source was taken (%q)", what, out)
+		}
+		answers := out + err.Error()
+		// ...and kept in the config, when it is a refresh that fails.
+		h = &RouterHandler{Config: config.Default(), ConfigPath: filepath.Join(t.TempDir(), "config.json")}
+		h.Config.PrimarySource = &config.SlotSource{URL: src}
+		out, err = h.Handle(context.Background(), Command{Action: ActionSubRefresh})
+		refreshed := out
+		if err != nil {
+			refreshed += err.Error()
+		}
+		if !strings.Contains(refreshed, "refused") {
+			t.Errorf("%s: the refresh does not say what went wrong: %q", what, refreshed)
+		}
+		answers += refreshed
+		for _, secret := range []string{"TOKEN-IN-THE-PATH", "TOKEN-OF-THE-REDIRECT", "pa55word"} {
+			if strings.Contains(answers, secret) {
+				t.Errorf("%s: %q in the answers: %q", what, secret, answers)
+			}
+		}
+		if !strings.Contains(answers, "refused") {
+			t.Errorf("%s: the answers do not say what went wrong: %q", what, answers)
+		}
+	}
+}
+
+// One source may begin as another does. Cut as a piece of text, the shorter
+// one left the rest of the longer behind, token and all.
+func TestScrubSecrets_ASourceThatBeginsAsAnotherDoes(t *testing.T) {
+	h := &RouterHandler{Config: config.Default()}
+	h.Config.Subscription = &config.Subscription{URL: "https://p.example/sub"}
+	h.Config.PrimarySource = &config.SlotSource{URL: "https://p.example/sub/TOKEN-OF-THE-LONGER"}
+	for _, said := range []string{
+		"fetching https://p.example/sub/TOKEN-OF-THE-LONGER: unexpected status 403 Forbidden",
+		`Get "https://p.example/sub/TOKEN-OF-A-THIRD?x=1": EOF`,
+	} {
+		got := h.scrubSecrets(said)
+		if strings.Contains(got, "TOKEN") || strings.Contains(got, "p.example") {
+			t.Errorf("scrubSecrets(%q) = %q", said, got)
+		}
+		if !strings.HasSuffix(got, said[strings.LastIndex(said, ": "):]) {
+			t.Errorf("scrubSecrets(%q) = %q: what went wrong is gone with the address", said, got)
+		}
 	}
 }
 

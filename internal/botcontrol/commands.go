@@ -240,6 +240,12 @@ func (h *RouterHandler) Handle(ctx context.Context, cmd Command) (string, error)
 	// was refused names the URL it asked, token and all. Only of the commands
 	// that take a source: a DoH server's URL, say, is what its command is to
 	// show.
+	//
+	// And what these commands fetch may answer with an address that is nowhere
+	// at all: the one a provider redirects to, or the source in a spelling
+	// nobody thought of. So their answers go the way the automatic refresh's
+	// do before a chat sees them (subscription.RedactURLs): no address keeps
+	// its path.
 	scrub := func(s string) string {
 		s = h.scrubSecrets(s)
 		switch cmd.Action {
@@ -247,6 +253,10 @@ func (h *RouterHandler) Handle(ctx context.Context, cmd Command) (string, error)
 			for _, a := range cmd.Args {
 				s = cutURL(s, strings.TrimSpace(a))
 			}
+		}
+		switch cmd.Action {
+		case ActionSubSetURL, ActionSubRefresh, ActionSubSetPrimary, ActionSubSetBackup, ActionSetPrimarySource, ActionSetBackupSource:
+			s = subscription.RedactURLs(s)
 		}
 		return s
 	}
@@ -284,23 +294,58 @@ func selfUpdateChangedNothing(cut error, before, now string) bool {
 	return cut == nil && before != "" && before == now
 }
 
-// cutURL takes the link or URL u out of s: as it was given, and as net/url
-// writes it out again, which is how a failed request names it -- with the
-// password starred, and with whatever it escapes differently. Anything that is
+// cutURL takes the link or URL u out of s, in every spelling it is quoted in
+// (urlForms) and each time to the end of the address it stands in: what
+// follows a source in the same address is as much a secret as the source is.
+// With `https://h/sub` in the config, the cut of that one used to leave
+// `<источник-URL>/TOKEN` of the `https://h/sub/TOKEN` a command had just been
+// given, and nothing of the longer one to find after that. Anything that is
 // not a link is left: a command's other arguments are words.
 func cutURL(s, u string) string {
-	if !strings.Contains(u, "://") {
-		return s
-	}
-	forms := []string{u}
-	if p, err := url.Parse(u); err == nil {
-		forms = append(forms, p.String(), p.Redacted())
-	}
-	slices.SortStableFunc(forms, func(a, b string) int { return len(b) - len(a) })
-	for _, form := range forms {
-		s = strings.ReplaceAll(s, form, "<источник-URL>")
+	for _, form := range urlForms(u) {
+		var b strings.Builder
+		for i := strings.Index(s, form); i >= 0; i = strings.Index(s, form) {
+			b.WriteString(s[:i])
+			b.WriteString("<источник-URL>")
+			s = s[addressEnd(s, i+len(form)):]
+		}
+		s = b.String() + s
 	}
 	return s
+}
+
+// urlForms is the link u as it was given; as net/url writes it out again, which
+// is how a failed request names it, with whatever it escapes differently; and
+// with the password hidden, both ways there are: URL.Redacted's `user:xxxxx@`
+// and net/http's `user:***@`, which is the one in the error of a request that
+// failed. No forms for what is not a link.
+func urlForms(u string) []string {
+	if !strings.Contains(u, "://") {
+		return nil
+	}
+	forms := []string{u}
+	p, err := url.Parse(u)
+	if err != nil {
+		return forms
+	}
+	forms = append(forms, p.String(), p.Redacted())
+	if _, has := p.User.Password(); has {
+		forms = append(forms, strings.Replace(p.String(), p.User.String()+"@", p.User.Username()+":***@", 1))
+	}
+	return forms
+}
+
+// addressEnd is where the address ends that s[:end] is the beginning of: at a
+// blank, a quote or an angle bracket, less what a sentence puts after it.
+func addressEnd(s string, end int) int {
+	stop := end
+	for stop < len(s) && !strings.ContainsRune(" \t\r\n\"'`<>", rune(s[stop])) {
+		stop++
+	}
+	for stop > end && strings.ContainsRune(":;,.)", rune(s[stop-1])) {
+		stop--
+	}
+	return stop
 }
 
 // adoptReloadedConfig picks up a config change from the CLI/SIGHUP path
@@ -1779,16 +1824,14 @@ func (h *RouterHandler) selfUpdate(ctx context.Context) (string, error) {
 	}
 	// unmark takes this attempt's marker back, when the attempt installed
 	// nothing: what was there before it is the operator's rollback point.
+	// Unless it is somebody else's by now (ReplaceMarkerOf).
 	unmark := func() {
-		if now, ok := selfupdate.ReadMarker(h.SelfUpdateMarker); wroteMarker && ok && !now.StartedAt.Equal(marker.StartedAt) {
-			return // somebody else's by now
-		}
 		switch {
 		case !wroteMarker:
 		case hadMarker:
-			_ = selfupdate.WriteMarker(h.SelfUpdateMarker, before)
+			_ = selfupdate.ReplaceMarkerOf(h.SelfUpdateMarker, marker, &before)
 		default:
-			_ = selfupdate.ClearMarker(h.SelfUpdateMarker)
+			_ = selfupdate.ClearMarkerOf(h.SelfUpdateMarker, marker)
 		}
 	}
 
@@ -1889,8 +1932,10 @@ func (h *RouterHandler) selfUpdate(ctx context.Context) (string, error) {
 		unmark()
 		return "", fmt.Errorf("запуск обновления: %w", err)
 	}
+	// Asked here and not when the chain is through: that is in another
+	// goroutine and long after this call has returned.
+	program, _ := selfExe()
 	go h.logSelfUpdateOutcome(c, cancel, func() {
-		program, _ := selfExe()
 		if wroteMarker && selfUpdateChangedNothing(octx.Err(), marker.Program, selfupdate.ProgramStamp(program)) {
 			unmark()
 		}

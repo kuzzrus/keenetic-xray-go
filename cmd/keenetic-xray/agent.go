@@ -80,10 +80,13 @@ func agentConfigure(args []string) error {
 	// And by the token file. Two configures with a settings file each
 	// (KEENETIC_XRAY_CONFIG) may share that one, and this is what keeps the
 	// first from putting its old token back over the second's new one. Always
-	// after the lock above, so that no two wait for each other.
-	unlockToken, err := config.LockPath(tokenFile)
+	// after the lock above, so that no two wait for each other; and under the
+	// same name after the file's, so that the two locks are one only where the
+	// settings and the token are one file.
+	tokenLock := tokenFile + ".agent"
+	unlockToken, err := config.LockPath(tokenLock)
 	if err != nil {
-		return fmt.Errorf("the lock of `agent configure` (%s.lock) was not to be had -- another one is at work, or the file cannot be made: %w", tokenFile, err)
+		return fmt.Errorf("the lock of `agent configure` (%s.lock) was not to be had -- another one is at work, or the file cannot be made: %w", tokenLock, err)
 	}
 	defer unlockToken()
 	// Token lives in its own 0600 file, never in config.json -- doctor

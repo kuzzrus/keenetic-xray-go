@@ -298,7 +298,7 @@ func TestCmdAgent_ConfigureDoesNotGoOnWithoutItsLock(t *testing.T) {
 	t.Setenv("KEENETIC_XRAY_AGENT_TOKEN_FILE", tokenFile)
 	// Something that is no file where a lock file goes: that of the settings,
 	// and that of the token file, which two with a settings file each share.
-	for _, lock := range []string{configFile + ".agent.lock", tokenFile + ".lock"} {
+	for _, lock := range []string{configFile + ".agent.lock", tokenFile + ".agent.lock"} {
 		if err := os.Mkdir(lock, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -315,6 +315,16 @@ func TestCmdAgent_ConfigureDoesNotGoOnWithoutItsLock(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+
+	// A token file named as the first lock goes by: two locks all the same,
+	// and not one that the command waits for itself to let go of.
+	named := filepath.Join(dir, "named", "config.json")
+	t.Setenv("KEENETIC_XRAY_CONFIG", named)
+	t.Setenv("KEENETIC_XRAY_AGENT_TOKEN_FILE", named+".agent")
+	if err := run([]string{"agent", "configure", "https://vps.example.com:8443", "router-1", "s3cr3t"}); err != nil {
+		t.Fatalf("agent configure with a token file named as its lock is: %v", err)
+	}
+	t.Setenv("KEENETIC_XRAY_AGENT_TOKEN_FILE", tokenFile)
 
 	// And with no directory for the settings yet, which a first configure
 	// finds: it makes one, as the save at its end would.

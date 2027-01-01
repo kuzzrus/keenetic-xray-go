@@ -25,6 +25,7 @@ type fakeActions struct {
 	liveErr     error
 	isolatedErr error
 	switchErr   error // returned by SwitchLiveTo; nil (default) = every switch succeeds
+	pretestErr  error // returned by StartIsolatedPretest; nil (default) = it always comes up
 
 	switchCalls   []Role
 	startPretestN int
@@ -55,7 +56,7 @@ func (f *fakeActions) SwitchLiveTo(_ context.Context, role Role) error {
 
 func (f *fakeActions) StartIsolatedPretest(context.Context) error {
 	f.startPretestN++
-	return nil
+	return f.pretestErr
 }
 
 func (f *fakeActions) StopIsolatedPretest(context.Context) error {
@@ -216,6 +217,83 @@ func TestMachine_ConfirmingRecoveryRollbackFailure_StaysConfirming(t *testing.T)
 // regardless (RotateBackupCandidate's own pool bookkeeping is separate
 // and correctly stays marked "tried" either way). No cooldown should
 // happen for a switch that never took effect.
+// A pretest that could not be started is started again, tick after tick, until
+// it is up. Nothing listens where primary is asked meanwhile, so without that
+// the way back stayed closed for as long as backup held.
+func TestMachine_TestingRecovery_StartsThePretestAgainUntilItIsUp(t *testing.T) {
+	actions := &fakeActions{liveErr: errProbe, pretestErr: errProbe}
+	m := NewMachine(testConfig(), actions, newFakeClock(), StateActivePrimary)
+	ctx := context.Background()
+
+	for i := 0; i < 3; i++ { // primary fails: over to backup, and the pretest does not start
+		m.Tick(ctx)
+	}
+	actions.liveErr, actions.isolatedErr = nil, errProbe
+	for m.State() == StateCooldown {
+		m.Tick(ctx)
+	}
+	assertState(t, m, StateTestingRecovery)
+	if actions.startPretestN != 1 {
+		t.Fatalf("startPretestN = %d before the first tick of TestingRecovery, want 1", actions.startPretestN)
+	}
+
+	m.Tick(ctx)
+	m.Tick(ctx)
+	assertState(t, m, StateTestingRecovery)
+	if actions.startPretestN != 3 {
+		t.Fatalf("startPretestN = %d after two ticks with the pretest down, want 3: one more try a tick", actions.startPretestN)
+	}
+
+	actions.pretestErr, actions.isolatedErr = nil, nil
+	for i := 0; i < 3; i++ { // up at the first of them, and primary answers through it
+		m.Tick(ctx)
+	}
+	assertState(t, m, StateConfirmingRecovery)
+	if actions.startPretestN != 4 {
+		t.Errorf("startPretestN = %d, want 4: once up, the pretest is left alone", actions.startPretestN)
+	}
+}
+
+// An answer from where the pretest should be, while the pretest of this config
+// has not come up, is the answer of an instance left from before: it was started
+// for another primary. It must not count towards going back.
+func TestMachine_TestingRecovery_AnAnswerWithThePretestDownDoesNotCount(t *testing.T) {
+	actions := &fakeActions{pretestErr: errProbe}
+	m := NewMachine(testConfig(), actions, newFakeClock(), StateTestingRecovery)
+	ctx := context.Background()
+	m.primaryReplaced() // as a reload with another primary does,
+	m.startPretest(ctx) // and the pretest for it does not come up
+
+	for i := 0; i < 5; i++ { // backup works, and "the pretest" answers every time
+		m.Tick(ctx)
+	}
+	assertState(t, m, StateTestingRecovery)
+	if len(actions.switchCalls) != 0 {
+		t.Fatalf("switched %v on the word of a pretest that is not up", actions.switchCalls)
+	}
+
+	actions.pretestErr = nil
+	for i := 0; i < 3; i++ {
+		m.Tick(ctx)
+	}
+	assertState(t, m, StateConfirmingRecovery)
+}
+
+// The same with the primary as it was: the instance that answers is the one
+// that tests it, and a config that cannot be written anew must not close the
+// way back for good.
+func TestMachine_TestingRecovery_ThePretestOfTheSamePrimaryStillCounts(t *testing.T) {
+	actions := &fakeActions{pretestErr: errProbe}
+	m := NewMachine(testConfig(), actions, newFakeClock(), StateTestingRecovery)
+	ctx := context.Background()
+	m.startPretest(ctx) // a reload that left the primary alone; its restart of the pretest fails
+
+	for i := 0; i < 3; i++ {
+		m.Tick(ctx)
+	}
+	assertState(t, m, StateConfirmingRecovery)
+}
+
 func TestMachine_TestingRecoveryRotateSwitchFailure_StaysTestingRecovery(t *testing.T) {
 	actions := &fakeActions{switchErr: errors.New("switch failed"), rotateResult: true}
 	m := NewMachine(testConfig(), actions, newFakeClock(), StateTestingRecovery)

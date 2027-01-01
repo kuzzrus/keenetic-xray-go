@@ -983,7 +983,7 @@ func (d *Daemon) ReloadConfig(ctx context.Context, fresh *config.Config) bool {
 			_ = d.actions.SwitchLiveTo(ctx, d.actions.liveRole)
 			if d.actions.pretest != nil {
 				d.machine.isolatedSuccesses = 0
-				_ = d.actions.StartIsolatedPretest(ctx)
+				d.machine.startPretest(ctx)
 			}
 		}
 	})

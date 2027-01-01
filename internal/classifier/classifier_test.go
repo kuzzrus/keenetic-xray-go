@@ -663,6 +663,25 @@ func TestClrBlockPromote_KnownRangeLookupWidensPromotedBlock(t *testing.T) {
 	}
 }
 
+// A known range may end in the middle of the naive block. Which of the confirmed
+// addresses the lookup is given must not depend on the order a map hands them out
+// in, or the same evidence widens to one network today and another tomorrow.
+func TestClrBlockPromote_AsksAboutTheSameAddressEveryTime(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		cfg, state, now := testConfig(), NewState(), time.Now()
+		addOK(state, 0, now, cfg.OKTTL, "1.2.3.130", "1.2.3.129", "1.2.3.2", "1.2.3.1")
+		cfg.KnownRangeLookup = func(ip string) (string, bool) {
+			if ip == "1.2.3.1" || ip == "1.2.3.2" {
+				return "1.2.3.0/25", true
+			}
+			return "1.2.3.128/25", true
+		}
+		if got := ClrBlockPromote(cfg, state, now); len(got) != 1 || got[0].IP != "1.2.3.0/25" {
+			t.Fatalf("run %d: actions = %+v, want the range of the first address, 1.2.3.0/25", i, got)
+		}
+	}
+}
+
 func TestClrBlockPromote_KnownRangeLookupNoMatchFallsBackToNaiveBlock(t *testing.T) {
 	cfg, state, now := testConfig(), NewState(), time.Now()
 	addOK(state, 0, now, cfg.OKTTL, "1.2.3.1", "1.2.3.2", "1.2.3.3", "1.2.3.4")

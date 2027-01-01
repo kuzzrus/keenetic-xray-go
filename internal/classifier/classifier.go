@@ -522,7 +522,10 @@ func ClrBlockPromote(cfg *Config, state *State, now time.Time) []Action {
 				continue
 			}
 			counts[block]++
-			if _, seen := sample[block]; !seen {
+			// The same one every time: a map hands them out in no order, and
+			// where a known range ends inside the block, which range it got
+			// widened to used to be a matter of chance.
+			if first, seen := sample[block]; !seen || addr < first {
 				sample[block] = addr
 			}
 		}

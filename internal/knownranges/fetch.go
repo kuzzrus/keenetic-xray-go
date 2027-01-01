@@ -47,9 +47,15 @@ func FetchRaw(ctx context.Context, sourceURL string) (string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("knownranges: fetch: HTTP %d", resp.StatusCode)
 	}
-	b, err := io.ReadAll(io.LimitReader(resp.Body, maxSourceBytes))
+	// One byte past the cap, so that a list cut off at it is told from one that
+	// fits: the first part of a list is a list too, it parses, and every range
+	// that did not make it would quietly stop being known.
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxSourceBytes+1))
 	if err != nil {
 		return "", fmt.Errorf("knownranges: fetch: %w", err)
+	}
+	if len(b) > maxSourceBytes {
+		return "", fmt.Errorf("knownranges: fetch: the list is over %d bytes, refusing a part of it", maxSourceBytes)
 	}
 	return string(b), nil
 }

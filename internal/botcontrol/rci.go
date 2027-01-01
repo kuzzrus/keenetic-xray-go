@@ -72,7 +72,7 @@ func (h *RouterHandler) rciOn(ctx context.Context) (string, error) {
 		return "", err
 	}
 	h.Config.RCI.Enabled = true
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		_, _ = keenetic.UseRCI("", "") // what runs must match what's saved
 		return "", err
 	}
@@ -81,7 +81,7 @@ func (h *RouterHandler) rciOn(ctx context.Context) (string, error) {
 
 func (h *RouterHandler) rciOff() (string, error) {
 	h.Config.RCI.Enabled = false
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	_, _ = keenetic.UseRCI("", "")
@@ -100,7 +100,7 @@ func (h *RouterHandler) rciToken(ctx context.Context, args []string) (string, er
 		return "", fmt.Errorf("это не похоже на токен RCI: ожидается одна строка из латиницы, цифр и +/=_.- длиной от 16 символов")
 	}
 	h.Config.RCI.Token = token
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	var b strings.Builder

@@ -150,6 +150,173 @@ func TestDaemon_Run_IdlesWithoutProfiles(t *testing.T) {
 	}
 }
 
+// Profiles come and go while the daemon runs, and it follows without a restart:
+// idle with none, supervising with one, checking and ready to switch with two,
+// and back again. The mode used to be chosen once, when Run started, so a backup
+// added later ("applied on the fly, no restart needed") was never switched to.
+func TestDaemon_Run_FollowsTheProfilesWithoutARestart(t *testing.T) {
+	dir := t.TempDir()
+	paths := Paths{
+		XrayBinary:       os.Args[0],
+		ProductionConfig: filepath.Join(dir, "production.json"),
+		PretestConfig:    filepath.Join(dir, "pretest.json"),
+		Env:              []string{"FAILOVER_TEST_HELPER=1"},
+	}
+	with := func(profiles int) *config.Config {
+		cfg := config.Default()
+		cfg.Failover.CheckIntervalSeconds = 60 // nothing is to tick while this runs
+		cfg.PrimaryIndex, cfg.BackupIndex = -1, -1
+		for i, name := range []string{"primary", "backup"}[:profiles] {
+			cfg.Profiles = append(cfg.Profiles, config.Profile{
+				UUID: name, Address: name + ".invalid", Port: 443, Network: "tcp", Security: "none", Encryption: "none", Remark: name,
+			})
+			if i == 0 {
+				cfg.PrimaryIndex = 0
+			} else {
+				cfg.BackupIndex = 1
+			}
+		}
+		return cfg
+	}
+	d := NewDaemon(paths, with(0))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runErr := make(chan error, 1)
+	go func() { runErr <- d.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-runErr:
+		case <-time.After(20 * time.Second): // prod.Stop() on the fake xray can be slow to reap
+			t.Error("Run did not return after cancel")
+		}
+	}()
+
+	// Run decides on the mode before it takes the next command, so by the time
+	// this one is answered the reload before it has had its effect.
+	expect := func(step string, production, checks bool) {
+		t.Helper()
+		var started, checking bool
+		if !d.do(ctx, func(context.Context) { started, checking = d.actions.started, d.ticker != nil }) {
+			t.Fatalf("%s: the daemon does not answer", step)
+		}
+		if started != production || checking != checks {
+			t.Fatalf("%s: production started = %v, health checks = %v; want %v and %v", step, started, checking, production, checks)
+		}
+		// The supervisor starts the process on a goroutine of its own.
+		for deadline := time.Now().Add(10 * time.Second); production && !d.actions.prod.Running(); {
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: production was started and is not running", step)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	reload := func(profiles int) {
+		t.Helper()
+		if !d.ReloadConfig(ctx, with(profiles)) {
+			t.Fatalf("ReloadConfig with %d profiles: the daemon did not take it", profiles)
+		}
+	}
+
+	expect("no profiles", false, false)
+	reload(1)
+	expect("a primary has come", true, false)
+	reload(1)
+	expect("the same primary again", true, false)
+	reload(2)
+	expect("a backup has come", true, true)
+
+	ticks := func(step string, want bool) {
+		t.Helper()
+		var got bool
+		if !d.do(ctx, func(context.Context) { got = d.ticks() }) {
+			t.Fatalf("%s: the daemon does not answer", step)
+		}
+		if got != want {
+			t.Fatalf("%s: the machine is ticked = %v, want %v", step, got, want)
+		}
+	}
+	ticks("a backup has come", true)
+
+	// The other way the ticker stays, and what it is for depends on where the
+	// machine is. At rest on the primary there is nothing to begin an episode
+	// with: `setup` without a backup leaves the other profile in the pool and
+	// points the backup at the primary itself.
+	noBackup := with(2)
+	noBackup.BackupIndex = noBackup.PrimaryIndex
+	if !d.ReloadConfig(ctx, noBackup) {
+		t.Fatal("ReloadConfig with the backup pointed at the primary: the daemon did not take it")
+	}
+	expect("the backup is the primary itself", true, true)
+	ticks("the backup is the primary itself", false)
+	reload(1)
+	ticks("the backup is gone", false)
+
+	// In the middle of an episode it is the ticks that take production back.
+	reload(2)
+	ticks("a backup again", true)
+	if err := d.ForceSwitch(ctx, RoleBackup); err != nil {
+		t.Fatalf("ForceSwitch to backup: %v", err)
+	}
+	reload(1)
+	expect("the backup is gone from under production", true, true)
+	ticks("the backup is gone from under production", true)
+
+	reload(0)
+	expect("the primary is gone as well", true, true) // what runs is left running, as before
+}
+
+// A command served while the first start is being retried may start production
+// itself. The next attempt used to come all the same, and put an operator's
+// switch to backup back on primary.
+func TestDaemon_Run_ACommandThatStartsProductionEndsTheRetries(t *testing.T) {
+	origMin, origMax := startRetryMin, startRetryMax
+	startRetryMin, startRetryMax = time.Second, time.Second
+	t.Cleanup(func() { startRetryMin, startRetryMax = origMin, origMax })
+
+	dir := t.TempDir()
+	confDir := filepath.Join(dir, "not-there-yet")
+	cfg := config.Default()
+	cfg.Failover.CheckIntervalSeconds = 60 // nothing is to tick while this runs
+	cfg.Profiles = []config.Profile{
+		{UUID: "p", Address: "primary.invalid", Port: 443, Network: "tcp", Security: "none", Encryption: "none", Remark: "primary"},
+		{UUID: "b", Address: "backup.invalid", Port: 443, Network: "tcp", Security: "none", Encryption: "none", Remark: "backup"},
+	}
+	cfg.PrimaryIndex, cfg.BackupIndex = 0, 1
+	d := NewDaemon(Paths{
+		XrayBinary:       os.Args[0],
+		ProductionConfig: filepath.Join(confDir, "production.json"), // unwritable until confDir exists
+		PretestConfig:    filepath.Join(dir, "pretest.json"),
+		Env:              []string{"FAILOVER_TEST_HELPER=1"},
+	}, cfg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runErr := make(chan error, 1)
+	go func() { runErr <- d.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-runErr:
+		case <-time.After(20 * time.Second):
+			t.Error("Run did not return after cancel")
+		}
+	}()
+
+	if _, ran := d.Snapshot(ctx); !ran { // answered from the wait after the first failed attempt
+		t.Fatal("the daemon does not answer while it retries the start")
+	}
+	if err := os.MkdirAll(confDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ForceSwitch(ctx, RoleBackup); err != nil {
+		t.Fatalf("ForceSwitch to backup: %v", err)
+	}
+	time.Sleep(startRetryMax + 500*time.Millisecond) // past where the next attempt would have been
+	if snap, _ := d.Snapshot(ctx); snap.LiveRole != RoleBackup {
+		t.Errorf("LiveRole = %v after the retry interval, want the backup the operator switched to", snap.LiveRole)
+	}
+}
+
 // TestDaemon_Run_SingleProfile: a config with a primary but no distinct
 // backup (BackupIndex == PrimaryIndex, the "skip backup" setup path)
 // must actually start serving -- production instance up, Snapshot works,
@@ -626,6 +793,74 @@ func TestDaemon_ForceSwitchAndState_NotRunning(t *testing.T) {
 	defer cancel2()
 	if _, ran := d.State(ctx2); ran {
 		t.Error("expected State to report not-running when Run is not active")
+	}
+}
+
+// A command that Run has taken is not one that "the daemon is not running" for,
+// whatever the caller's patience: it is carried out. The test plays Run's part.
+func TestDaemon_CommandTakenButNotFinishedInTime(t *testing.T) {
+	d := NewDaemon(Paths{}, config.Default())
+
+	// nobody is the caller that finds no Run to take its command.
+	nobody := func() (context.Context, context.CancelFunc) {
+		return context.WithTimeout(context.Background(), 50*time.Millisecond)
+	}
+	// taken is the caller whose time is up the moment Run has taken its command;
+	// then calls what Run does with it.
+	taken := func(then func(daemonCommand)) context.Context {
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			cmd := <-d.commands
+			cancel()
+			then(cmd)
+		}()
+		return ctx
+	}
+	never := func(daemonCommand) {}
+
+	ctx, cancel := nobody()
+	if v, out := ask(ctx, d, func(context.Context) int { return 7 }); out != notTaken || v != 0 {
+		t.Errorf("with nobody to take it: %d, outcome %d, want 0 and notTaken", v, out)
+	}
+	cancel()
+
+	// The caller leaves without an answer, and fn still runs to its end, with
+	// nobody waiting for what it returns.
+	hold, ran := make(chan struct{}), make(chan struct{})
+	ctx = taken(func(cmd daemonCommand) {
+		<-hold
+		cmd.fn(context.Background())
+		close(ran)
+	})
+	if v, out := ask(ctx, d, func(context.Context) int { return 7 }); out != pending || v != 0 {
+		t.Errorf("taken and not finished: %d, outcome %d, want 0 and pending", v, out)
+	}
+	close(hold)
+	select {
+	case <-ran:
+	case <-time.After(5 * time.Second):
+		t.Fatal("fn is stuck handing its result to a caller that has left")
+	}
+
+	go func() { (<-d.commands).fn(context.Background()) }()
+	if v, out := ask(context.Background(), d, func(context.Context) int { return 7 }); out != finished || v != 7 {
+		t.Errorf("taken and finished: %d, outcome %d, want 7 and finished", v, out)
+	}
+
+	// What the callers make of it.
+	if err := d.ForceSwitch(taken(never), RolePrimary); !errors.Is(err, ErrPending) {
+		t.Errorf("ForceSwitch, taken and not finished: %v, want ErrPending", err)
+	}
+	ctx, cancel = nobody()
+	if err := d.ForceSwitch(ctx, RolePrimary); err == nil || errors.Is(err, ErrPending) {
+		t.Errorf("ForceSwitch with nobody to take it: %v, want \"not running\"", err)
+	}
+	cancel()
+	if !d.ReloadConfig(taken(never), config.Default()) {
+		t.Error("ReloadConfig, taken and not finished: false, which tells the caller to restart the daemon")
+	}
+	if _, ok := d.State(taken(never)); ok {
+		t.Error("State, taken and not finished: reported a state it was never given")
 	}
 }
 

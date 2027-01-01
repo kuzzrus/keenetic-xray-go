@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/atomicfile"
 	"github.com/kuzzrus/keenetic-xray-go/internal/botcontrol"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 )
@@ -42,6 +43,10 @@ func agentConfigure(args []string) error {
 		return fmt.Errorf("usage: keenetic-xray agent configure <control-server-url> <router-id> [fingerprint-sha256] <token>")
 	}
 
+	if err := botcontrol.CheckControlServerURL(serverURL); err != nil {
+		return err
+	}
+
 	cfg, err := config.Load(configPath())
 	if err != nil {
 		return err
@@ -53,7 +58,7 @@ func agentConfigure(args []string) error {
 	}
 	// Token lives in its own 0600 file, never in config.json -- doctor
 	// and any future config dumps must never be able to leak it.
-	if err := os.WriteFile(tokenFile, []byte(strings.TrimSpace(token)+"\n"), 0o600); err != nil {
+	if err := atomicfile.Write(tokenFile, []byte(strings.TrimSpace(token)+"\n"), 0o600); err != nil {
 		return fmt.Errorf("writing token file %s: %w", tokenFile, err)
 	}
 
@@ -80,6 +85,10 @@ func agentSetEnabled(enabled bool) error {
 		// "not configured" -- see agentConfigure and AgentOptions.validate.
 		if cfg.Agent.ControlServerURL == "" || cfg.Agent.RouterID == "" || cfg.Agent.TokenFile == "" {
 			return fmt.Errorf("agent is not configured -- run `keenetic-xray agent configure` first")
+		}
+		// A config.json written before the address was checked, or by hand.
+		if err := botcontrol.CheckControlServerURL(cfg.Agent.ControlServerURL); err != nil {
+			return err
 		}
 	}
 	cfg.Agent.Enabled = enabled
@@ -119,6 +128,9 @@ func orNotSet(s string) string {
 // loadAgentOptions builds botcontrol.AgentOptions from cfg, reading the
 // token from its own file rather than config.json.
 func loadAgentOptions(cfg *config.Config) (botcontrol.AgentOptions, error) {
+	if err := botcontrol.CheckControlServerURL(cfg.Agent.ControlServerURL); err != nil {
+		return botcontrol.AgentOptions{}, err
+	}
 	tokenBytes, err := os.ReadFile(cfg.Agent.TokenFile)
 	if err != nil {
 		return botcontrol.AgentOptions{}, fmt.Errorf("reading agent token file %s: %w", cfg.Agent.TokenFile, err)

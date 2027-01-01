@@ -37,6 +37,19 @@ boundary (self-signed TLS + bearer token), unlike the in-process
 CLI↔daemon relationship on the router side, which is just a Go function
 call.
 
+What crosses that boundary is authority, not only data. The agent carries
+out what the control server hands it with the daemon's own rights, root on
+a router: it rewrites `config.json`, switches servers, installs cores, and
+its update command downloads an installer and runs it. So whoever holds the
+control server -- the host, its config file with the Telegram token, the
+store file (`queue_path`, `queue.json` and its `.registry` copy) with the
+routers' tokens, or a chat in `allowed_chat_ids` -- holds every router that
+is connected to it, and nothing on the router asks a second time. Put the
+control server where you would put the routers' root passwords, and keep
+`allowed_chat_ids` short. For the same reason the agent takes no address
+but an `https://` one: over plain HTTP its token, which is that authority,
+would travel in the clear.
+
 ## Wire protocol (`internal/botcontrol`)
 
 Both sides speak plain JSON over HTTPS. `protocol.go` defines the shapes:

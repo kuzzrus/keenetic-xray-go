@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -38,6 +39,21 @@ func TestFetchRaw_NonOKStatus(t *testing.T) {
 	t.Cleanup(srv.Close)
 	if _, err := FetchRaw(context.Background(), srv.URL); err == nil {
 		t.Fatal("FetchRaw: want error on HTTP 404, got nil")
+	}
+}
+
+// A list that does not fit the cap is refused whole: what fits of it would parse
+// and pass for the list.
+func TestFetchRaw_RefusesAListCutOffAtTheCap(t *testing.T) {
+	line := "203.0.113.0/24\n"
+	serve := func(size int) string {
+		return fakeSource(t, strings.Repeat(line, size/len(line)+1)[:size])
+	}
+	if raw, err := FetchRaw(context.Background(), serve(maxSourceBytes)); err != nil || len(raw) != maxSourceBytes {
+		t.Errorf("a list of exactly the cap: %d bytes, %v", len(raw), err)
+	}
+	if raw, err := FetchRaw(context.Background(), serve(maxSourceBytes+1)); err == nil {
+		t.Errorf("a list one byte over the cap: accepted, %d bytes of it", len(raw))
 	}
 }
 

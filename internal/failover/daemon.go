@@ -48,6 +48,7 @@ type realActions struct {
 	pretestNaive *xrayctl.Supervisor
 
 	liveRole Role // the role production was last successfully switched to
+	started  bool // ... and it has been, at least once: liveRole is not just its zero value
 
 	// proxyInUse, when set, reports whether Keenetic's Proxy interface
 	// points at the production inbound -- see lanInbound. nil (tests,
@@ -422,7 +423,7 @@ func (a *realActions) SwitchLiveTo(ctx context.Context, role Role) error {
 	if err := a.prod.Restart(); err != nil {
 		return err
 	}
-	a.liveRole = role
+	a.liveRole, a.started = role, true
 	return nil
 }
 
@@ -564,15 +565,14 @@ type Daemon struct {
 	cfg      *config.Config
 	commands chan daemonCommand
 
-	// ticker is the health-check ticker Run creates in its full
-	// (primary+backup) loop -- nil in single-profile mode, before Run
-	// reaches that branch, or for the process's whole life if it never
-	// does. FAIL-01: ReloadConfig resets it when CheckIntervalSeconds
-	// changed; without this, a live-reloaded interval updated
-	// d.machine.cfg but the ticker itself kept firing on the old
-	// schedule until a process restart. Set only in Run, Reset only from
-	// a do()-routed closure -- both always on Run's own goroutine, same
-	// as transitions below, so this needs no lock.
+	// ticker is the health-check ticker, there for as long as the config
+	// names a backup to fail over to (setMode) -- nil in single-profile
+	// mode and before Run has a primary. FAIL-01: ReloadConfig resets it
+	// when CheckIntervalSeconds changed; without this, a live-reloaded
+	// interval updated d.machine.cfg but the ticker itself kept firing on
+	// the old schedule until a process restart. Set only in Run, Reset
+	// only from a do()-routed closure -- both always on Run's own
+	// goroutine, same as transitions below, so this needs no lock.
 	ticker *time.Ticker
 
 	startedAt     time.Time
@@ -599,7 +599,8 @@ type Transition struct {
 type EventKind int
 
 const (
-	// EventDaemonStart: Run has started and production is up on primary.
+	// EventDaemonStart: Run has started and production is up -- on primary,
+	// unless an operator's switch to backup was what brought it up.
 	EventDaemonStart EventKind = iota
 	// EventFailover: the state machine changed phase (From -> To). Detail
 	// carries the classified reason of the probe failure that triggered
@@ -673,8 +674,7 @@ type ProbeResult struct {
 const eventBuffer = 16
 
 type daemonCommand struct {
-	fn   func(context.Context)
-	done chan struct{}
+	fn func(context.Context)
 }
 
 // NewDaemon builds a Daemon wired to real components.
@@ -824,8 +824,8 @@ type Snapshot struct {
 // fields can't disagree with each other. Like State, the bool is false if
 // Run isn't active to answer.
 func (d *Daemon) Snapshot(ctx context.Context) (Snapshot, bool) {
-	var s Snapshot
-	ran := d.do(ctx, func(context.Context) {
+	s, out := ask(ctx, d, func(context.Context) Snapshot {
+		var s Snapshot
 		s.State = d.machine.State()
 		s.LiveRole = d.actions.liveRole
 		s.StartedAt = d.startedAt
@@ -838,8 +838,9 @@ func (d *Daemon) Snapshot(ctx context.Context) (Snapshot, bool) {
 		if s.State != StateTestingRecovery {
 			s.Wait = d.machine.waitLeft()
 		}
+		return s
 	})
-	return s, ran
+	return s, out == finished
 }
 
 func failoverConfig(c config.FailoverConfig) Config {
@@ -851,32 +852,66 @@ func failoverConfig(c config.FailoverConfig) Config {
 	}
 }
 
-// do runs fn on Run's own goroutine and waits for it to finish, returning
-// false if ctx is done before Run picked it up (including if Run was
-// never started, or has already returned). Safe to call from any
-// goroutine.
+// outcome is how far a command had got when its caller stopped waiting for it.
+type outcome int
+
+const (
+	// notTaken: Run never picked it up -- it was not started, has returned, or
+	// was busy for all of the caller's time. Nothing has happened and nothing will.
+	notTaken outcome = iota
+	// pending: Run has the command, and the caller's time ran out before it was
+	// through. It is being carried out, or will be; how it ends nobody is told.
+	pending
+	finished
+)
+
+// ErrPending is ForceSwitch's error for a switch that the daemon has taken and
+// not finished in the caller's time. It is not a failure: the switch goes ahead.
+var ErrPending = errors.New("failover: the daemon has taken the command and is still carrying it out")
+
+// ask runs fn on Run's own goroutine and returns what it returned, along with
+// how far that got before ctx was done. Safe to call from any goroutine.
+//
+// The result comes back through a channel, and a buffered one: fn used to write
+// to the caller's own variables, which a caller that had given up went on to
+// read, and return, while Run was still writing them -- and every such caller
+// reported "the daemon is not running" of a command that was running.
+func ask[T any](ctx context.Context, d *Daemon, fn func(context.Context) T) (T, outcome) {
+	var none T
+	result := make(chan T, 1) // room for one, so that Run never waits for a caller that has left
+	select {
+	case d.commands <- daemonCommand{fn: func(ctx context.Context) { result <- fn(ctx) }}:
+	case <-ctx.Done():
+		return none, notTaken
+	}
+	select {
+	case v := <-result:
+		return v, finished
+	case <-ctx.Done():
+		return none, pending
+	}
+}
+
+// do is ask for an fn with nothing to return, and reports whether it has run.
+// What fn writes is the caller's to read only then; to get something back, ask.
 func (d *Daemon) do(ctx context.Context, fn func(context.Context)) bool {
-	done := make(chan struct{})
-	select {
-	case d.commands <- daemonCommand{fn: fn, done: done}:
-	case <-ctx.Done():
-		return false
-	}
-	select {
-	case <-done:
-		return true
-	case <-ctx.Done():
-		return false
-	}
+	return d.run(ctx, fn) == finished
+}
+
+func (d *Daemon) run(ctx context.Context, fn func(context.Context)) outcome {
+	_, out := ask(ctx, d, func(ctx context.Context) struct{} {
+		fn(ctx)
+		return struct{}{}
+	})
+	return out
 }
 
 // State returns the daemon's current failover state. Safe to call
 // concurrently with Run; the second return value is false if Run isn't
 // currently active to answer.
 func (d *Daemon) State(ctx context.Context) (State, bool) {
-	var s State
-	ran := d.do(ctx, func(context.Context) { s = d.machine.State() })
-	return s, ran
+	s, out := ask(ctx, d, func(context.Context) State { return d.machine.State() })
+	return s, out == finished
 }
 
 // ForceSwitch immediately points production at role, bypassing the normal
@@ -884,17 +919,19 @@ func (d *Daemon) State(ctx context.Context) (State, bool) {
 // not the automatic health-check loop. Switching to backup also arms the
 // rollback backoff, so automatic recovery won't undo it on the next tick.
 // Safe to call concurrently with Run.
+//
+// An error is not always "nothing has changed": ErrPending is the answer when
+// ctx ran out with the switch under way.
 func (d *Daemon) ForceSwitch(ctx context.Context, role Role) error {
-	var switchErr error
-	ran := d.do(ctx, func(ctx context.Context) {
+	switchErr, out := ask(ctx, d, func(ctx context.Context) error {
 		if role == RoleBackup {
 			// An explicit operator "run on backup now" always means the
 			// actually-configured backup, never a leftover pool
 			// substitute from an earlier automatic episode.
 			d.actions.endBackupEpisode()
 		}
-		if switchErr = d.actions.SwitchLiveTo(ctx, role); switchErr != nil {
-			return
+		if err := d.actions.SwitchLiveTo(ctx, role); err != nil {
+			return err
 		}
 		_ = d.actions.StopIsolatedPretest(ctx) // not needed on primary, nor on backup until the wait is over
 		if role == RolePrimary {
@@ -902,9 +939,13 @@ func (d *Daemon) ForceSwitch(ctx context.Context, role Role) error {
 		} else {
 			d.machine.forceBackup()
 		}
+		return nil
 	})
-	if !ran {
+	switch out {
+	case notTaken:
 		return fmt.Errorf("failover: daemon is not running")
+	case pending:
+		return ErrPending
 	}
 	return switchErr
 }
@@ -940,14 +981,24 @@ func (d *Daemon) ForceSwitch(ctx context.Context, role Role) error {
 // race a health-check probe mid-flight. Safe to call concurrently
 // with Run; the return value is false if Run isn't currently active
 // to answer (e.g. a reload signal arrived before Run started, or
-// after it returned).
+// after it returned). It is true for a reload that Run has taken and
+// not finished in the caller's time: that one is being applied, and
+// "restart the daemon to pick it up" would be the wrong thing to say.
 //
 // A pretest instance that is running gets the fresh config as well. It used
 // to keep the server it was started with: when the provider gave a primary
 // that had gone down a new address, the subscription brought it here, and the
 // daemon went on testing the old one, for as long as that stayed down.
+//
+// fresh is copied whole before it changes hands (config.Clone), here on the
+// caller's goroutine. The assignment below copies fields, and a slice or a
+// pointer among them still led to the caller's memory: the bot, which goes on
+// using its config, replaced a profile in the array that Tick was reading
+// (UpsertProfile), and a call that gave up waiting left fn to read fresh
+// while its owner was writing to it.
 func (d *Daemon) ReloadConfig(ctx context.Context, fresh *config.Config) bool {
-	return d.do(ctx, func(ctx context.Context) {
+	fresh = fresh.Clone()
+	return d.run(ctx, func(ctx context.Context) {
 		tunBefore, primaryBefore := d.cfg.TunTransport, primaryKey(d.cfg)
 		*d.cfg = *fresh
 		if primaryKey(d.cfg) != primaryBefore {
@@ -959,10 +1010,10 @@ func (d *Daemon) ReloadConfig(ctx context.Context, fresh *config.Config) bool {
 		d.actions.socks = fmt.Sprintf("127.0.0.1:%d", d.cfg.Failover.SOCKSPort)
 		d.machine.cfg = failoverConfig(d.cfg.Failover)
 		// FAIL-01: d.machine.cfg above already picked up a changed
-		// CheckIntervalSeconds, but the health-check ticker Run created
-		// at startup keeps firing on its old schedule until reset --
-		// nil whenever Run hasn't reached its full (primary+backup) loop
-		// yet, or never will (single-profile mode has no ticker at all).
+		// CheckIntervalSeconds, but the health-check ticker keeps firing
+		// on its old schedule until reset -- nil while there is no backup
+		// to fail over to (single-profile mode has no ticker at all; one
+		// made later, see setMode, starts on the interval of its day).
 		if d.ticker != nil {
 			d.ticker.Reset(d.actions.probeTimeout())
 		}
@@ -975,10 +1026,10 @@ func (d *Daemon) ReloadConfig(ctx context.Context, fresh *config.Config) bool {
 			_ = d.actions.SwitchLiveTo(ctx, d.actions.liveRole)
 			if d.actions.pretest != nil {
 				d.machine.isolatedSuccesses = 0
-				_ = d.actions.StartIsolatedPretest(ctx)
+				d.machine.startPretest(ctx)
 			}
 		}
-	})
+	}) != notTaken
 }
 
 // primaryKey tells which server is primary, "" without one.
@@ -1007,14 +1058,11 @@ func (d *Daemon) InboundOnLAN() bool { return d.actions.inboundOnLAN.Load() }
 // off, say). A no-op unless production is running and on loopback.
 // Reports whether it moved the inbound to all interfaces.
 func (d *Daemon) RebindInbound(ctx context.Context) bool {
-	var rebound bool
-	d.do(ctx, func(ctx context.Context) {
+	rebound, _ := ask(ctx, d, func(ctx context.Context) bool {
 		if !d.actions.prod.Running() || d.actions.inboundOnLAN.Load() {
-			return
+			return false
 		}
-		if d.actions.SwitchLiveTo(ctx, d.actions.liveRole) == nil {
-			rebound = d.actions.inboundOnLAN.Load()
-		}
+		return d.actions.SwitchLiveTo(ctx, d.actions.liveRole) == nil && d.actions.inboundOnLAN.Load()
 	})
 	return rebound
 }
@@ -1030,12 +1078,13 @@ func (d *Daemon) RebindInbound(ctx context.Context) bool {
 // setup`; erroring out here made that startup exit almost instantly,
 // which made the init script's post-start "is it still running" check
 // report failure and the whole opkg installation register as failed --
-// confirmed on real hardware. A first-time `setup` still needs a manual
-// restart to actually start serving (Run never got called with a
-// primary/backup to idle-check in the first place); a *later* config
-// change from a CLI command applies live instead, via ReloadConfig --
-// see cmd/keenetic-xray's signalDaemonReload/applyDaemonChange, which
-// SIGHUPs this process's pidfile after saving.
+// confirmed on real hardware. A config change from a CLI command applies
+// live, via ReloadConfig -- see cmd/keenetic-xray's
+// signalDaemonReload/applyDaemonChange, which SIGHUPs this process's
+// pidfile after saving -- and that goes for the first `setup` and for a
+// backup added later as well: Run moves on from idling to supervising the
+// primary, and from that to health checks (setMode), as the config comes
+// to name a primary and a backup.
 func (d *Daemon) Run(ctx context.Context) error {
 	// Before anything of ours is started, and also with nothing to start.
 	StopLeftovers(d.actions.paths, d.cfg, func(format string, a ...any) {
@@ -1047,7 +1096,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	defer d.actions.stopAll()
 
 	if d.cfg.Primary() == nil {
-		fmt.Println("failover: no primary profile configured yet -- run `keenetic-xray setup`, then restart this daemon")
+		fmt.Println("failover: no primary profile configured yet -- run `keenetic-xray setup`")
 		// FAIL-01: still serve do()-routed commands here instead of a bare
 		// <-ctx.Done() -- Snapshot/ForceSwitch/ReloadConfig used to hang
 		// until the caller's own timeout whenever they arrived before a
@@ -1057,23 +1106,24 @@ func (d *Daemon) Run(ctx context.Context) error {
 		// a ReloadConfig that brings in a primary for the first time
 		// actually call SwitchLiveTo (its own existing `if
 		// d.cfg.Primary() != nil` branch) and start production right
-		// away, rather than only taking effect after a manual restart --
-		// still without the full ticker/failover loop below, which is
-		// the documented, still-accurate "needs a restart" limitation for
-		// the rest of this function's behavior.
-		for {
+		// away, rather than only taking effect after a manual restart.
+		//
+		// And once it has, Run goes on from here. It used to stay in this
+		// loop for good: production was up, and nothing ever checked it.
+		for d.cfg.Primary() == nil {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
 			case cmd := <-d.commands:
 				cmd.fn(ctx)
-				close(cmd.done)
 			}
 		}
 	}
 
-	if err := d.startProduction(ctx); err != nil {
-		return err
+	if !d.actions.started { // unless the reload that brought the primary has started it
+		if err := d.startProduction(ctx); err != nil {
+			return err
+		}
 	}
 	d.emit(Event{At: time.Now(), Kind: EventDaemonStart})
 
@@ -1081,35 +1131,72 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// the one instance up, no health-check ticker, no isolated pretest.
 	// Failover has nothing to fail over to; running the pretest would
 	// only spin a second xray for the same server (wasteful on a small
-	// router). A later `setup` that adds a real backup reloads the config
-	// and this Run restarts into the full loop.
-	if d.cfg.Backup() == nil || d.cfg.BackupIndex == d.cfg.PrimaryIndex {
+	// router).
+	//
+	// Whether that mode is over gets looked at after every command (setMode),
+	// a reload being one. It used to be decided here, once: a backup added
+	// later by `setup`, a subscription or the bot was applied "on the fly, no
+	// restart needed", and the daemon went on supervising the primary with no
+	// health checks at all -- the owner had a backup, and nothing that would
+	// ever switch to it.
+	if !d.failsOver() {
 		fmt.Println("failover: single profile (no backup) -- supervising primary, no automatic switching")
-		for {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case cmd := <-d.commands: // still serve Snapshot / ForceSwitch queries
-				cmd.fn(ctx)
-				close(cmd.done)
-			}
-		}
 	}
-
-	ticker := time.NewTicker(d.actions.probeTimeout())
-	d.ticker = ticker
-	defer func() { d.ticker = nil; ticker.Stop() }()
-
+	defer d.stopTicker()
 	for {
+		d.setMode()
+		var tick <-chan time.Time // nil, and so never ready, without a ticker
+		if d.ticker != nil {
+			tick = d.ticker.C
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-ticker.C:
-			d.machine.Tick(ctx)
+		case <-tick:
+			if d.ticks() {
+				d.machine.Tick(ctx)
+			}
 		case cmd := <-d.commands:
 			cmd.fn(ctx)
-			close(cmd.done)
 		}
+	}
+}
+
+// failsOver reports whether there is anything to fail over to: a backup that is
+// not the primary itself.
+func (d *Daemon) failsOver() bool {
+	return d.cfg.Primary() != nil && d.cfg.Backup() != nil && d.cfg.BackupIndex != d.cfg.PrimaryIndex
+}
+
+// ticks reports whether a tick is for the machine. Not when the backup has been
+// taken away and production rests on the primary: a failure then would begin an
+// episode with nothing to fail over to -- a "switch" to the primary itself
+// (`setup` without a backup sets BackupIndex to PrimaryIndex), a second xray to
+// test it, and then a server from the pool that the owner has just taken out of
+// use. An episode already under way is seen through to its end.
+func (d *Daemon) ticks() bool {
+	return d.failsOver() || d.machine.State() != StateActivePrimary
+}
+
+// setMode starts the health checks once the config has come to name a backup.
+// Runs on Run's goroutine.
+//
+// One way only. With the backup taken away again the ticker stays: the machine
+// may be in the middle of an episode, with production on the very server that
+// is gone from the config, and it is the ticks that bring it back to the
+// primary by the usual road -- tested first, confirmed after. What it no longer
+// gets then is a tick to begin a new one with (ticks).
+func (d *Daemon) setMode() {
+	if d.ticker == nil && d.failsOver() {
+		d.ticker = time.NewTicker(d.actions.probeTimeout())
+		fmt.Println("failover: a backup is configured -- health checks on, switching automatically")
+	}
+}
+
+func (d *Daemon) stopTicker() {
+	if d.ticker != nil {
+		d.ticker.Stop()
+		d.ticker = nil
 	}
 }
 
@@ -1132,6 +1219,10 @@ var (
 // stays up, keeps serving commands while it waits -- so the bot can
 // still install the core or switch profile, and a ReloadConfig can land
 // -- and tries again. Returns nil once production is up, or ctx's error.
+//
+// Up by whatever means: a command served in the wait may have started it --
+// a reload with the fault mended, an operator's switch to backup -- and the
+// next attempt here used to restart it on primary regardless.
 func (d *Daemon) startProduction(ctx context.Context) error {
 	wait := startRetryMin
 	for {
@@ -1149,7 +1240,10 @@ func (d *Daemon) startProduction(ctx context.Context) error {
 				return ctx.Err()
 			case cmd := <-d.commands:
 				cmd.fn(ctx)
-				close(cmd.done)
+				if d.actions.started {
+					timer.Stop()
+					return nil
+				}
 			case <-timer.C:
 				break waiting
 			}

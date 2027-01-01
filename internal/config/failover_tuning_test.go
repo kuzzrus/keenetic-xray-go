@@ -49,6 +49,43 @@ func TestFailoverConfig_SetTunable(t *testing.T) {
 	}
 }
 
+// Every knob is either taken from a reload or said to need a restart, and a new
+// one has to be put on one side: the two that do are those the daemon reads
+// only in startQualitySweep and when it sets up the stuck-primary warning.
+func TestTunableNeedsRestart(t *testing.T) {
+	restart := map[string]bool{"primary_stuck_warn_hours": true, "quality_sweep_minutes": true}
+	for _, key := range failoverTunableKeys {
+		if got := TunableNeedsRestart(key); got != restart[key] {
+			t.Errorf("TunableNeedsRestart(%q) = %v, want %v", key, got, restart[key])
+		}
+	}
+	if TunableNeedsRestart("no_such_key") {
+		t.Error("an unknown key needs a restart")
+	}
+}
+
+// "0 disables" has to outlive a save: a value left out of the file comes back as
+// the default.
+func TestFailoverConfig_ZeroStuckWarnSurvivesASave(t *testing.T) {
+	cfg := Default()
+	cfg.Profiles = []Profile{{UUID: "p", Address: "primary.invalid", Port: 443, Network: "tcp", Security: "none", Encryption: "none", Remark: "solo"}}
+	cfg.PrimaryIndex, cfg.BackupIndex = 0, 0
+	if err := cfg.Failover.SetTunable("primary_stuck_warn_hours", "0"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Failover.PrimaryStuckWarnHours != 0 {
+		t.Errorf("primary_stuck_warn_hours after save and load = %d, want the 0 that was set", loaded.Failover.PrimaryStuckWarnHours)
+	}
+}
+
 func TestFailoverConfig_TunablesText(t *testing.T) {
 	f := DefaultFailoverConfig()
 	text := f.TunablesText()

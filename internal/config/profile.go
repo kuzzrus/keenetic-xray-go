@@ -452,7 +452,11 @@ type FailoverConfig struct {
 	// without primary recovering, the daemon pushes ONE advisory to the
 	// bot (the operator otherwise only learns it by opening /doctor).
 	// Re-armed once primary is live again. 0 disables.
-	PrimaryStuckWarnHours int `json:"primary_stuck_warn_hours,omitempty"`
+	//
+	// Written out at zero too: left out, as it used to be, it came back from
+	// the next load as the default three hours, and "off" lasted until the
+	// daemon restarted.
+	PrimaryStuckWarnHours int `json:"primary_stuck_warn_hours"`
 	// QualitySweepMinutes: how often the daemon probes *every* saved
 	// profile (not just the live one) through a throwaway isolated xray,
 	// so `status` can show which backups are actually reachable before a
@@ -1903,6 +1907,25 @@ func (s IndependentSlots) Restore(c *Config) {
 	if s.Backup != nil {
 		c.BackupIndex = c.UpsertProfile(*s.Backup)
 	}
+}
+
+// Clone returns a copy of c that shares no memory with it. `*dst = *src` does:
+// the two then have one Profiles array between them, and the same Subscription
+// and slot sources behind their pointers, so that a write to either config --
+// UpsertProfile replacing a profile in place, for one -- is a write to both.
+//
+// Through JSON, like Redacted: a Config is what its file says, and this way a
+// field added later is copied without anyone having to think of it.
+func (c *Config) Clone() *Config {
+	var d Config
+	b, err := json.Marshal(c)
+	if err == nil {
+		err = json.Unmarshal(b, &d)
+	}
+	if err != nil {
+		d = *c // a Config always makes it to JSON and back; if not, what callers did before
+	}
+	return &d
 }
 
 // Redacted returns a deep copy of c with every credential / token /

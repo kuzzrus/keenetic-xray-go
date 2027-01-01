@@ -939,7 +939,10 @@ func explainNow(ctx context.Context, query string) (string, error) {
 	}
 	if keenetic.Available() {
 		if iface, err := keenetic.LANInterfaceOSName(ctx); err == nil && cfg.AdaptiveRoute.Enabled {
-			env.resolve6, env.lanIPv6 = explainResolve6, keenetic.InterfaceHasPublicIPv6(iface)
+			// Where the addresses cannot be read nothing is said about IPv6,
+			// for or against.
+			env.resolve6 = explainResolve6
+			env.lanIPv6, _ = keenetic.InterfaceHasPublicIPv6(iface)
 			env.redirect = func(ctx context.Context) bool {
 				return adaptiveroute.RedirectInPlace(ctx, adaptiveroute.RedirectOptions{
 					SetName:       adaptiveRouteIPSet,

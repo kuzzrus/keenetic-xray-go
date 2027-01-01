@@ -58,13 +58,13 @@ func TestEgressWatch_TheLoopDoesNotWaitForTheProbe(t *testing.T) {
 	cfg, dials := dialCounter(t)
 	dead := errors.New("the tunnel is down")
 	asking, answer := make(chan struct{}, 8), make(chan error)
-	w := startEgressWatch(context.Background(), 5*time.Millisecond, func(ctx context.Context) (error, bool) {
+	w := startEgressWatch(context.Background(), 5*time.Millisecond, func(ctx context.Context) (egressAnswer, bool) {
 		asking <- struct{}{}
 		select {
 		case err := <-answer:
-			return err, true
+			return egressAnswer{err: err, at: time.Now()}, true
 		case <-ctx.Done():
-			return ctx.Err(), true
+			return egressAnswer{err: ctx.Err(), at: time.Now()}, true
 		}
 	})
 	defer w.Stop()
@@ -104,9 +104,9 @@ func TestEgressWatch_TheLoopDoesNotWaitForTheProbe(t *testing.T) {
 // With adaptive routing off there is nothing to ask, and nobody is woken.
 func TestEgressWatch_NothingToLookAfter(t *testing.T) {
 	asked := make(chan struct{}, 64)
-	w := startEgressWatch(context.Background(), time.Millisecond, func(context.Context) (error, bool) {
+	w := startEgressWatch(context.Background(), time.Millisecond, func(context.Context) (egressAnswer, bool) {
 		asked <- struct{}{}
-		return nil, false
+		return egressAnswer{}, false
 	})
 	defer w.Stop()
 	for i := 0; i < 3; i++ {
@@ -119,24 +119,24 @@ func TestEgressWatch_NothingToLookAfter(t *testing.T) {
 	}
 }
 
-// An answer that the loop comes for late says nothing about now.
+// An answer that the loop comes for late says nothing about now. How old it is
+// is counted from the check, not from when the watch got it: what it borrows
+// from the failover daemon is some seconds old already, and "works" from back
+// then used to pass for the answer of this moment.
 func TestEgressWatch_AnOldAnswerIsNotTaken(t *testing.T) {
 	cfg, dials := dialCounter(t)
 	once := make(chan struct{}, 1)
 	once <- struct{}{}
-	w := startEgressWatch(context.Background(), time.Millisecond, func(ctx context.Context) (error, bool) {
+	w := startEgressWatch(context.Background(), time.Millisecond, func(ctx context.Context) (egressAnswer, bool) {
 		select {
 		case <-once:
-			return nil, true // "works"
+			return egressAnswer{at: time.Now().Add(-2 * healthCheckInterval)}, true // "worked", and long ago
 		case <-ctx.Done():
-			return nil, false
+			return egressAnswer{}, false
 		}
 	})
 	defer w.Stop()
 	awaitSignal(t, w.C, "the answer")
-	w.mu.Lock()
-	w.at = time.Now().Add(-2 * healthCheckInterval)
-	w.mu.Unlock()
 	if err := liveEgress(context.Background(), cfg); err == nil {
 		t.Error("an answer from long ago was taken for the state of the tunnel")
 	}
@@ -145,18 +145,43 @@ func TestEgressWatch_AnOldAnswerIsNotTaken(t *testing.T) {
 	}
 }
 
+// Woken for one answer, the loop may find the next one there already. It takes
+// that, and is not woken once more for an answer that is gone: it used to come
+// back, find nothing, and make the probe itself.
+func TestEgressWatch_NoSecondWakeForWhatWasTaken(t *testing.T) {
+	cfg, dials := dialCounter(t)
+	dead := errors.New("the tunnel is down")
+	w := startEgressWatch(context.Background(), time.Hour, nil) // asks nobody in this test's time
+	defer w.Stop()
+
+	w.put(egressAnswer{at: time.Now()})
+	awaitSignal(t, w.C, "the first answer")
+	w.put(egressAnswer{err: dead, at: time.Now()}) // the next one, before the loop has taken the first
+	if err := liveEgress(context.Background(), cfg); !errors.Is(err, dead) {
+		t.Errorf("liveEgress = %v, want the latest answer", err)
+	}
+	select {
+	case <-w.C:
+		t.Error("the loop is woken again, for an answer it has taken")
+	default:
+	}
+	if n := dials.Load(); n != 0 {
+		t.Errorf("%d probe(s) by the loop itself, want none", n)
+	}
+}
+
 // A daemon that stops does not leave the question behind, and a probe cut
 // short by the stop is not an answer.
 func TestEgressWatch_Stop(t *testing.T) {
 	cfg, dials := dialCounter(t)
 	asking := make(chan struct{}, 1)
-	w := startEgressWatch(context.Background(), time.Millisecond, func(ctx context.Context) (error, bool) {
+	w := startEgressWatch(context.Background(), time.Millisecond, func(ctx context.Context) (egressAnswer, bool) {
 		select {
 		case asking <- struct{}{}:
 		default:
 		}
 		<-ctx.Done()
-		return ctx.Err(), true
+		return egressAnswer{err: ctx.Err(), at: time.Now()}, true
 	})
 	awaitSignal(t, asking, "the question")
 	stopped := make(chan struct{})

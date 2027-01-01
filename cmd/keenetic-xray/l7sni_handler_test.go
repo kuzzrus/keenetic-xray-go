@@ -200,6 +200,7 @@ func TestHandler_TLSMatchRedirects(t *testing.T) {
 // address that its next one would reach the same way.
 func TestHandler_AClientThatTheRedirectDoesNotServe(t *testing.T) {
 	_, lan, _ := net.ParseCIDR("192.168.4.0/22")
+	_, second, _ := net.ParseCIDR("10.44.0.0/24") // another range on the same interface
 	for _, c := range []struct {
 		name   string
 		client [4]byte
@@ -209,6 +210,8 @@ func TestHandler_AClientThatTheRedirectDoesNotServe(t *testing.T) {
 		{"in the LAN", [4]byte{192, 168, 5, 20}, &lanSeen{iface: "br0", subnet: lan}, true},
 		{"in the LAN, past the /24 of the router", [4]byte{192, 168, 7, 250}, &lanSeen{iface: "br0", subnet: lan}, true},
 		{"a guest", [4]byte{10, 1, 30, 7}, &lanSeen{iface: "br0", subnet: lan}, false},
+		{"in the second range of the home interface", [4]byte{10, 44, 0, 7}, &lanSeen{iface: "br0", subnet: lan, also: []*net.IPNet{second}}, true},
+		{"a guest, with a second range there", [4]byte{10, 1, 30, 7}, &lanSeen{iface: "br0", subnet: lan, also: []*net.IPNet{second}}, false},
 		{"the LAN is not known yet", [4]byte{10, 1, 30, 7}, nil, true},
 	} {
 		r := newRig(t)

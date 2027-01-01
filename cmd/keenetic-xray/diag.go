@@ -179,11 +179,17 @@ func writeDiag(w io.Writer) {
 				quic = "отклоняется (ICMP port-unreachable)"
 			}
 			fmt.Fprintf(w, "QUIC reject, UDP/443 (%s): %s\n", iface, quic)
-			if keenetic.InterfaceHasPublicIPv6(iface) {
+			switch has, err := keenetic.InterfaceHasPublicIPv6(iface); {
+			case err != nil:
+				// Not "there is none": that is what this line said when the
+				// addresses could not be read, and it is read as "IPv6 is
+				// not the reason".
+				fmt.Fprintf(w, "⚠️ IPv6 (%s): определить не удалось (%v). Адаптивная маршрутизация работает только с IPv4: если в домашней сети есть IPv6, соединения устройств по нему она не видит\n", iface, err)
+			case has:
 				// Everything below is about IPv4, and a bundle that says
 				// "the site is not in the set" is read as "it is not blocked".
 				fmt.Fprintf(w, "⚠️ IPv6 (%s): в домашней сети есть IPv6. Адаптивная маршрутизация работает только с IPv4: соединения устройств по IPv6 она не видит и в туннель не переправляет\n", iface)
-			} else {
+			default:
 				fmt.Fprintf(w, "IPv6 (%s): в домашней сети нет — всё идёт по IPv4\n", iface)
 			}
 			if members, err := adaptiveroute.MembersDetailed(ctx, adaptiveroute.RedirectSetName); err == nil {

@@ -392,7 +392,7 @@ func (h *l7sniHandler) redirectMatch(ctx context.Context, proto, host string, sr
 		// directly, for as long as it tried.
 		if l7sniShouldLogExcluded("unserved "+net.IP(src[:]).String(), h.now()) {
 			logf("l7sni: %s -> %s:%d matched a routes list, but the client %s is not in the LAN that adaptive routing serves (%s) -- left alone",
-				host, dstIP, dport, net.IP(src[:]), snap.lan.subnet)
+				host, dstIP, dport, net.IP(src[:]), snap.lan)
 		}
 		return false
 	}

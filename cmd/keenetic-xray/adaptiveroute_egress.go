@@ -26,14 +26,21 @@ import (
 // goroutine.
 type egressWatch struct {
 	// C gets a value when an answer is waiting that liveEgress has not taken.
+	// A value in it means that there is one: both are changed under mu.
 	C    chan struct{}
 	stop context.CancelFunc
 	done chan struct{}
 
-	mu   sync.Mutex
-	err  error
-	at   time.Time
-	have bool
+	mu     sync.Mutex
+	answer egressAnswer
+	have   bool
+}
+
+// egressAnswer is whether the tunnel worked (err is nil), and when that was
+// found out.
+type egressAnswer struct {
+	err error
+	at  time.Time
 }
 
 // watchedEgress is the watch that liveEgress takes its answers from, nil when
@@ -43,10 +50,10 @@ var watchedEgress atomic.Pointer[egressWatch]
 // watchEgress starts the watch of the daemon: a question every
 // healthCheckInterval for as long as adaptive routing is on.
 func watchEgress(ctx context.Context) *egressWatch {
-	return startEgressWatch(ctx, healthCheckInterval, func(ctx context.Context) (error, bool) {
+	return startEgressWatch(ctx, healthCheckInterval, func(ctx context.Context) (egressAnswer, bool) {
 		cfg, err := config.Load(configPath())
 		if err != nil || !cfg.AdaptiveRoute.Enabled || !keenetic.Available() {
-			return nil, false // nothing to look after: the loop is not woken
+			return egressAnswer{}, false // nothing to look after: the loop is not woken
 		}
 		return probeEgress(ctx, cfg), true
 	})
@@ -54,7 +61,7 @@ func watchEgress(ctx context.Context) *egressWatch {
 
 // startEgressWatch asks every interval. ask reports whether there was anything
 // to ask at all.
-func startEgressWatch(ctx context.Context, every time.Duration, ask func(context.Context) (err error, asked bool)) *egressWatch {
+func startEgressWatch(ctx context.Context, every time.Duration, ask func(context.Context) (answer egressAnswer, asked bool)) *egressWatch {
 	ctx, stop := context.WithCancel(ctx)
 	w := &egressWatch{C: make(chan struct{}, 1), stop: stop, done: make(chan struct{})}
 	watchedEgress.Store(w)
@@ -68,20 +75,26 @@ func startEgressWatch(ctx context.Context, every time.Duration, ask func(context
 				return
 			case <-t.C:
 			}
-			err, asked := ask(ctx)
+			answer, asked := ask(ctx)
 			if !asked || ctx.Err() != nil {
 				continue // a probe that was cut short by the stop says nothing
 			}
-			w.mu.Lock()
-			w.err, w.at, w.have = err, time.Now(), true
-			w.mu.Unlock()
-			select {
-			case w.C <- struct{}{}:
-			default: // the loop has not come for the last one yet; it will find this one
-			}
+			w.put(answer)
 		}
 	}()
 	return w
+}
+
+// put leaves answer for the loop, in place of one it has not come for, and
+// wakes it.
+func (w *egressWatch) put(answer egressAnswer) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.answer, w.have = answer, true
+	select {
+	case w.C <- struct{}{}:
+	default: // the loop has not come for the last one yet; it will find this one
+	}
 }
 
 // Stop ends the watch and waits for a question under way to be given up.
@@ -91,26 +104,41 @@ func (w *egressWatch) Stop() {
 	watchedEgress.CompareAndSwap(w, nil)
 }
 
-// take returns the answer that is waiting, once, unless it is older than
-// maxAge: the loop may have been held up by the rules it was changing.
+// take returns the answer that is waiting, once, unless it was found out
+// longer than maxAge ago: the loop may have been held up by the rules it was
+// changing. That is the age of the check, not of its arrival here: a result of
+// the failover daemon's is some seconds old when the watch borrows it, and
+// used to be dated anew.
+//
+// The loop is not woken again for what it has taken. Woken for one answer, it
+// may find the next one here already, with the wake-up for that one waiting in
+// C: it came back for an answer that was gone, and made the probe itself --
+// the ten seconds this watch is there to keep out of the loop.
 func (w *egressWatch) take(maxAge time.Duration) (err error, ok bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !w.have {
 		return nil, false
 	}
-	err, fresh := w.err, time.Since(w.at) < maxAge
-	w.err, w.have = nil, false
+	select {
+	case <-w.C:
+	default:
+	}
+	err, fresh := w.answer.err, time.Since(w.answer.at) < maxAge
+	w.answer, w.have = egressAnswer{}, false
 	return err, fresh
 }
 
 // liveEgress says whether the tunnel works right now. In the daemon the answer
-// is there already, see egressWatch; anybody else asks and waits.
+// is there already, see egressWatch; anybody else asks and waits. So does the
+// daemon's loop where the answer is too old to go by, as it always did: it has
+// been held up for a quarter of a minute by then, and what the tunnel was like
+// before that is not what to change the rules on.
 func liveEgress(ctx context.Context, cfg *config.Config) error {
 	if w := watchedEgress.Load(); w != nil {
 		if err, ok := w.take(healthCheckInterval); ok {
 			return err
 		}
 	}
-	return probeEgress(ctx, cfg)
+	return probeEgress(ctx, cfg).err
 }

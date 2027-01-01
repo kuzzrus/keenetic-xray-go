@@ -49,6 +49,32 @@ var addrsOfInterface = func(name string) ([]net.Addr, error) {
 	return ifi.Addrs()
 }
 
+// InterfaceSubnets returns the IPv4 networks that the kernel device name has
+// an address in, those with a mask that a LAN can have. A home network's
+// interface may hold more than one address -- a second range added for a group
+// of devices -- and all of them come in by it, which is what the redirect rule
+// goes by.
+func InterfaceSubnets(name string) []*net.IPNet {
+	addrs, err := addrsOfInterface(name)
+	if err != nil {
+		return nil
+	}
+	var out []*net.IPNet
+	for _, a := range addrs {
+		n, ok := a.(*net.IPNet)
+		if !ok || n.IP.To4() == nil {
+			continue
+		}
+		ones, bits := n.Mask.Size()
+		if bits != 32 || ones < minLANPrefix || ones > maxLANPrefix {
+			continue
+		}
+		mask := net.CIDRMask(ones, 32)
+		out = append(out, &net.IPNet{IP: n.IP.To4().Mask(mask), Mask: mask})
+	}
+	return out
+}
+
 // InterfaceHasPublicIPv6 reports whether the kernel device name holds an IPv6
 // address that the internet can be reached from: the sign that the devices
 // behind it have one too, and may go to a site by IPv6. Link-local and
@@ -56,10 +82,13 @@ var addrsOfInterface = func(name string) ([]net.Addr, error) {
 //
 // Adaptive routing is IPv4 only, so what it says about a site then holds for
 // one of the two ways there. The diagnostics and `explain` say so.
-func InterfaceHasPublicIPv6(name string) bool {
+//
+// An error is the addresses that could not be read: that is not "there is
+// none", which is what the diagnostics used to make of it.
+func InterfaceHasPublicIPv6(name string) (bool, error) {
 	addrs, err := addrsOfInterface(name)
 	if err != nil {
-		return false
+		return false, err
 	}
 	for _, a := range addrs {
 		n, ok := a.(*net.IPNet)
@@ -67,8 +96,8 @@ func InterfaceHasPublicIPv6(name string) bool {
 			continue
 		}
 		if n.IP.IsGlobalUnicast() && !n.IP.IsPrivate() {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }

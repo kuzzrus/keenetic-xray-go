@@ -3,6 +3,7 @@ package keenetic
 import (
 	"errors"
 	"net"
+	"slices"
 	"testing"
 )
 
@@ -68,8 +69,38 @@ func TestInterfaceHasPublicIPv6(t *testing.T) {
 		{"no such device", nil, errors.New("no such network interface"), false},
 	} {
 		addrsOfInterface = func(string) ([]net.Addr, error) { return c.addrs, c.err }
-		if got := InterfaceHasPublicIPv6("br0"); got != c.want {
-			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		// "Could not be read" is said as that, not as "there is none".
+		if got, err := InterfaceHasPublicIPv6("br0"); got != c.want || (err != nil) != (c.err != nil) {
+			t.Errorf("%s: %v, %v; want %v, and an error: %v", c.name, got, err, c.want, c.err != nil)
 		}
+	}
+}
+
+// Every range of addresses on the interface is a network whose devices come in
+// by it. Not what is no LAN's: a /32, and IPv6.
+func TestInterfaceSubnets(t *testing.T) {
+	defer func(f func(string) ([]net.Addr, error)) { addrsOfInterface = f }(addrsOfInterface)
+	addr := func(cidr string) net.Addr {
+		ip, n, err := net.ParseCIDR(cidr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &net.IPNet{IP: ip, Mask: n.Mask}
+	}
+	addrsOfInterface = func(name string) ([]net.Addr, error) {
+		if name != "br0" {
+			return nil, errors.New("no such network interface")
+		}
+		return []net.Addr{addr("192.168.5.1/22"), addr("fe80::1/64"), addr("10.44.0.1/24"), addr("172.16.0.9/32")}, nil
+	}
+	var got []string
+	for _, n := range InterfaceSubnets("br0") {
+		got = append(got, n.String())
+	}
+	if want := []string{"192.168.4.0/22", "10.44.0.0/24"}; !slices.Equal(got, want) {
+		t.Errorf("InterfaceSubnets = %v, want %v", got, want)
+	}
+	if got := InterfaceSubnets("br9"); got != nil {
+		t.Errorf("of a device that is not there: %v", got)
 	}
 }

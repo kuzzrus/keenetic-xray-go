@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -430,7 +432,13 @@ func adaptiveRouteLAN(ctx context.Context, cfg *config.Config) (iface string, su
 		return "", nil, fmt.Errorf("LAN IP %q: не IPv4", ip)
 	}
 	subnet = keenetic.LANSubnet(v4)
-	servedLAN.Store(&lanSeen{iface: iface, subnet: subnet})
+	seen := &lanSeen{iface: iface, subnet: subnet}
+	for _, n := range keenetic.InterfaceSubnets(iface) {
+		if n.String() != subnet.String() {
+			seen.also = append(seen.also, n)
+		}
+	}
+	servedLAN.Store(seen)
 	return iface, subnet, nil
 }
 
@@ -438,6 +446,18 @@ func adaptiveRouteLAN(ctx context.Context, cfg *config.Config) (iface string, su
 type lanSeen struct {
 	iface  string
 	subnet *net.IPNet
+	// also is the other networks that the interface has an address in: a
+	// second range on the home segment. Their devices come in by the same
+	// interface, so the redirect rule is for them as well, and they used to
+	// be redirected with nobody watching how their connections fared -- the
+	// /22 story again, see adaptiveRouteLAN. None where lan_subnet says which
+	// network to look after.
+	also []*net.IPNet
+}
+
+// subnets is all of them, the router's own first.
+func (l *lanSeen) subnets() []*net.IPNet {
+	return append([]*net.IPNet{l.subnet}, l.also...)
 }
 
 // servedLAN is the latest of them. The reconcile loop asks every two minutes
@@ -447,16 +467,27 @@ type lanSeen struct {
 // look at the old network until the daemon was restarted.
 var servedLAN atomic.Pointer[lanSeen]
 
-// is reports whether l is this interface and this network.
-func (l *lanSeen) is(iface string, subnet *net.IPNet) bool {
-	return l.iface == iface && l.subnet.String() == subnet.String()
+// is reports whether l is this interface and these networks.
+func (l *lanSeen) is(iface string, subnets []*net.IPNet) bool {
+	return l.iface == iface && slices.EqualFunc(l.subnets(), subnets, func(a, b *net.IPNet) bool { return a.String() == b.String() })
 }
 
 // serves reports whether the redirect applies to what src sends: the rule is
 // for the LAN interface alone, so a guest network or a second segment is not
 // served, and neither is the classifier looking at their connections. With
 // nothing known yet everybody is taken for served, as before.
-func (l *lanSeen) serves(src net.IP) bool { return l == nil || l.subnet.Contains(src) }
+func (l *lanSeen) serves(src net.IP) bool {
+	return l == nil || slices.ContainsFunc(l.subnets(), func(n *net.IPNet) bool { return n.Contains(src) })
+}
+
+// String is the networks, for a message.
+func (l *lanSeen) String() string {
+	var names []string
+	for _, n := range l.subnets() {
+		names = append(names, n.String())
+	}
+	return strings.Join(names, ", ")
+}
 
 // applyAdaptiveRouteAtStartup brings up Susanin Phase 2's dataplane
 // (ipset + REDIRECT) when the daemon starts, same best-effort pattern as
@@ -634,9 +665,9 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 		// is free and makes a changed setting apply within one tick
 		// instead of needing clsCfg rebuilt (which only happens on
 		// AdaptiveRoute.Enabled going false then true again).
-		if lan := servedLAN.Load(); lan != nil && !lan.is(lanIface, clsCfg.LANSubnets[0]) {
-			logf("adaptive-route: the LAN is %s on %s now (was %s on %s)", lan.subnet, lan.iface, clsCfg.LANSubnets[0], lanIface)
-			clsCfg.LANSubnets, lanIface = []*net.IPNet{lan.subnet}, lan.iface
+		if lan := servedLAN.Load(); lan != nil && !lan.is(lanIface, clsCfg.LANSubnets) {
+			logf("adaptive-route: the LAN is %s on %s now (was %v on %s)", lan, lan.iface, clsCfg.LANSubnets, lanIface)
+			clsCfg.LANSubnets, lanIface = lan.subnets(), lan.iface
 		}
 		clsCfg.RedirectPort = uint(cfg.AdaptiveRoute.EffectivePort())
 		clsCfg.OKTTL = cfg.AdaptiveRoute.EffectiveOKTTL()
@@ -739,14 +770,16 @@ func loadAdaptiveState(statePath, markerPath string, flushSet func() error, logf
 
 // probeEgress finds out whether the tunnel works right now: the failover
 // daemon's last result while it is fresh, a probe of our own otherwise. That
-// one may take ten seconds, see liveEgress for who waits for it.
-func probeEgress(ctx context.Context, cfg *config.Config) error {
-	if err, ok := xrayctl.RecentLiveProbe(sharedProbeMaxAge); ok {
-		return err
+// one may take ten seconds, see liveEgress for who waits for it. The answer
+// comes with the time it was found out at, which for the failover daemon's is
+// up to sharedProbeMaxAge ago.
+func probeEgress(ctx context.Context, cfg *config.Config) egressAnswer {
+	if at, err, ok := xrayctl.RecentLiveProbeAt(sharedProbeMaxAge); ok {
+		return egressAnswer{err: err, at: at}
 	}
 	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return xrayctl.Probe(pctx, xrayctl.ProbeOptions{
+	err := xrayctl.Probe(pctx, xrayctl.ProbeOptions{
 		SOCKSAddr:    fmt.Sprintf("127.0.0.1:%d", cfg.Failover.SOCKSPort),
 		URL:          cfg.Failover.HealthCheckURL,
 		FallbackURLs: cfg.Failover.HealthCheckFallbackURLs,
@@ -754,6 +787,7 @@ func probeEgress(ctx context.Context, cfg *config.Config) error {
 		RetryDelay:   time.Duration(cfg.Failover.CheckRetryDelaySeconds) * time.Second,
 		Timeout:      8 * time.Second,
 	})
+	return egressAnswer{err: err, at: time.Now()}
 }
 
 // adaptiveRouteHealthCheck is adaptive routing's own fail-open check --

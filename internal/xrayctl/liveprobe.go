@@ -26,9 +26,17 @@ func ForgetLiveProbe() { liveProbe.Store(nil) }
 
 // RecentLiveProbe returns the last result if it is younger than maxAge.
 func RecentLiveProbe(maxAge time.Duration) (err error, ok bool) {
+	_, err, ok = RecentLiveProbeAt(maxAge)
+	return err, ok
+}
+
+// RecentLiveProbeAt is RecentLiveProbe with the time the check was made at, for
+// a caller that keeps the result for later: it is that old, not as old as the
+// moment it was asked for.
+func RecentLiveProbeAt(maxAge time.Duration) (at time.Time, err error, ok bool) {
 	r := liveProbe.Load()
 	if r == nil || time.Since(r.at) >= maxAge {
-		return nil, false
+		return time.Time{}, nil, false
 	}
-	return r.err, true
+	return r.at, r.err, true
 }

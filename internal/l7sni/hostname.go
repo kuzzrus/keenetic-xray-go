@@ -35,8 +35,11 @@ func NormalizeHostname(s string) (string, bool) {
 	}
 	// Labels are separated by single dots: no leading dot, no empty label.
 	// ".." would otherwise survive the trailing-dot trim as ".", and
-	// "a..b" is no name either.
-	if s[0] == '.' || strings.Contains(s, "..") {
+	// "a..b" is no name either. Nor is "a..": the trim takes one dot, and
+	// what is left, "a.", is a name that matches no list and that the same
+	// function would turn into another one if asked again (found by
+	// FuzzParseClientHello).
+	if s[0] == '.' || s[len(s)-1] == '.' || strings.Contains(s, "..") {
 		return "", false
 	}
 	return s, true

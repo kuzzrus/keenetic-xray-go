@@ -198,9 +198,6 @@ func (h *RouterHandler) adaptiveRouteOn(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := adaptiveroute.EnsureIPSet(ctx, adaptiveroute.RedirectSetName); err != nil {
-		return "", fmt.Errorf("создание ipset: %w", err)
-	}
 	if err := adaptiveroute.EnsureRedirect(ctx, adaptiveroute.RedirectOptions{
 		SetName:       adaptiveroute.RedirectSetName,
 		Port:          h.Config.AdaptiveRoute.EffectivePort(),

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/iptables"
 	"github.com/kuzzrus/keenetic-xray-go/internal/opkg"
 )
 
@@ -20,12 +21,9 @@ const mssComment = "keenetic-xray-mss"
 // system -- injectable (same convention as ndmcRun) so the rule-shaping
 // logic is testable without a real iptables.
 var (
-	iptablesRun = func(ctx context.Context, args ...string) error {
-		return exec.CommandContext(ctx, "iptables", args...).Run()
-	}
+	iptablesRun         = iptables.Run
 	iptablesListForward = func(ctx context.Context) (string, error) {
-		out, err := exec.CommandContext(ctx, "iptables", "-t", "mangle", "-S", "FORWARD").Output()
-		return string(out), err
+		return iptables.Output(ctx, "-t", "mangle", "-S", "FORWARD")
 	}
 	iptablesPresent = func() bool { return exec.Command("iptables", "-V").Run() == nil }
 	// opkg.Install runs `opkg update` first (a router that has never run it

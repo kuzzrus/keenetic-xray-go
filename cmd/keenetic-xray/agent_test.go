@@ -284,6 +284,44 @@ func TestCmdAgent_ConfigureThatIsNotSavedLeavesTheTokenAlone(t *testing.T) {
 
 // A token that is there and cannot be read could not be put back either, if
 // the settings then failed to save. Nothing is written over it.
+// Two `agent configure` are kept apart by a lock and by nothing else. Where
+// the lock file cannot be made the command used to go on without one, and
+// nobody was told.
+func TestCmdAgent_ConfigureDoesNotGoOnWithoutItsLock(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("the lock is a file on Linux alone")
+	}
+	dir := t.TempDir()
+	configFile := filepath.Join(dir, "config.json")
+	tokenFile := filepath.Join(dir, "token.secret")
+	t.Setenv("KEENETIC_XRAY_CONFIG", configFile)
+	t.Setenv("KEENETIC_XRAY_AGENT_TOKEN_FILE", tokenFile)
+	// Something that is no file where the lock file goes.
+	if err := os.Mkdir(configFile+".agent.lock", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	err := run([]string{"agent", "configure", "https://vps.example.com:8443", "router-1", "s3cr3t"})
+	if err == nil || !strings.Contains(err.Error(), "lock") {
+		t.Fatalf("agent configure without its lock: %v, want a refusal that names the lock", err)
+	}
+	for _, p := range []string{tokenFile, configFile} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("%s was written all the same (%v)", filepath.Base(p), err)
+		}
+	}
+
+	// And with no directory for the settings yet, which a first configure
+	// finds: it makes one, as the save at its end would.
+	fresh := filepath.Join(dir, "etc", "keenetic-xray", "config.json")
+	t.Setenv("KEENETIC_XRAY_CONFIG", fresh)
+	if err := run([]string{"agent", "configure", "https://vps.example.com:8443", "router-1", "s3cr3t"}); err != nil {
+		t.Fatalf("agent configure with no directory for the settings yet: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Errorf("the settings were not saved: %v", err)
+	}
+}
+
 func TestCmdAgent_ConfigureStopsAtATokenItCannotRead(t *testing.T) {
 	dir := t.TempDir()
 	configFile := filepath.Join(dir, "config.json")

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/atomicfile"
@@ -52,11 +53,18 @@ func agentConfigure(args []string) error {
 	// One `agent configure` at a time, from reading the settings to the last
 	// of the two files: two that took turns at them could leave the address of
 	// one server next to the token of another, each having put back what it
-	// took for the token before. The lock goes by the default token file, the
-	// one name there is before the settings are read.
-	unlock, err := config.LockPath(defaultAgentTokenPath())
+	// took for the token before.
+	//
+	// The lock goes by the settings file, whose directory this command needs
+	// whatever else it does (Save makes it where there is none, and so does
+	// this). Without the lock it does not go on: nothing else keeps two apart.
+	lock := configPath() + ".agent"
+	if err := os.MkdirAll(filepath.Dir(lock), 0o755); err != nil {
+		return err
+	}
+	unlock, err := config.LockPath(lock)
 	if err != nil {
-		return fmt.Errorf("another `agent configure` seems to be at work: %w", err)
+		return fmt.Errorf("the lock of `agent configure` (%s.lock) was not to be had -- another one is at work, or the file cannot be made: %w", lock, err)
 	}
 	defer unlock()
 

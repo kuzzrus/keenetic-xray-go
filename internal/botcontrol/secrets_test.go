@@ -2,6 +2,7 @@ package botcontrol
 
 import (
 	"context"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -78,6 +79,34 @@ func TestRouterHandler_ScrubSecrets_NestedAndShort(t *testing.T) {
 	}
 	if !strings.Contains(got, "connection") {
 		t.Errorf("a two-letter password was cut out of ordinary words: %q", got)
+	}
+}
+
+// A request that fails names the address it was made to, and a secret is
+// spelled there the way a URL spells it.
+func TestRouterHandler_ScrubsASecretAsAURLSpellsIt(t *testing.T) {
+	const password, key = "CANARY@p:ss/w rd", "CANARY+key/with=pad=="
+	cfg := config.Default()
+	cfg.Profiles = []config.Profile{{Remark: "n", Protocol: "naive", Address: "n.example", Port: 443, User: "alice", Password: password}}
+	cfg.WGTransport.PSK = key
+	h := &RouterHandler{Config: cfg, AgentToken: "CANARY agent/token"}
+
+	proxy := (&url.URL{Scheme: "https", User: url.UserPassword("alice", password), Host: "n.example:443"}).String()
+	echoed := strings.Join([]string{
+		"naive: proxy " + proxy + ": connection refused",
+		"GET https://n.example/?p=" + url.QueryEscape(password) + "&psk=" + url.QueryEscape(key) + ": 403",
+		"GET https://n.example/" + url.PathEscape(password) + "/" + url.PathEscape(key) + ": 404",
+		"POST https://control.example/poll?token=" + url.QueryEscape(h.AgentToken) + ": 401",
+		"as they are: " + password + " " + key + " " + h.AgentToken,
+	}, "\n")
+	got := h.scrubSecrets(echoed)
+	if strings.Contains(got, "CANARY") {
+		t.Errorf("a secret got through:\n%s", got)
+	}
+	for _, kept := range []string{"connection refused", "403", "404", "401", "alice", "n.example"} {
+		if !strings.Contains(got, kept) {
+			t.Errorf("%q is gone as well:\n%s", kept, got)
+		}
 	}
 }
 

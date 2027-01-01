@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -77,17 +79,8 @@ type RouterHandler struct {
 	// version of the exact race de-aliasing Config was meant to remove.
 	// Zero value is a no-op: never Store()d -> the bot learns of a change
 	// to the file the way it learns of those nobody signals, see
-	// configSeen.
+	// adoptReloadedConfig.
 	ConfigReload atomic.Pointer[config.Config]
-
-	// configSeen is config.json as it was when Config last agreed with it:
-	// adopted from it, or saved to it (saveConfig). Not every change to the
-	// file comes with a SIGHUP -- `profile add`, `profile remove` and the
-	// `agent` commands save it and tell nobody, and so do the daemon's own
-	// background refreshes -- and Config was then saved over it whole by
-	// the next button pressed in the bot: the profile just added over SSH
-	// was gone. Handle's goroutine only, like Config.
-	configSeen os.FileInfo
 
 	// XrayBinary and OptPath enrich status/doctor with the xray-core
 	// version and free-disk lines. Empty -> that line is skipped. Set by
@@ -257,35 +250,40 @@ func (h *RouterHandler) Handle(ctx context.Context, cmd Command) (string, error)
 // cheap enough not to need a fast-path check first.
 //
 // And one from anybody who has written config.json since Config last agreed
-// with it, SIGHUP or none (see configSeen): the file is read again before the
-// command gets to change and save what would otherwise be an old copy. That
-// leaves the moment between this and the command's own save, which only a
-// lock on the file would close.
+// with it, SIGHUP or none: the file is read again before the command gets to
+// change and save what would otherwise be an old copy. Not every change to the
+// file comes with a SIGHUP -- `profile add`, `profile remove` and the `agent`
+// commands save it and tell nobody, and so do the daemon's own background
+// refreshes -- and Config was then saved over it whole by the next button
+// pressed in the bot: the profile just added over SSH was gone.
+//
+// Whether they agree is asked of the config itself (config.IsFile), which
+// knows the file it was read from or last saved to. The bot used to keep a
+// note of its own, taken by looking at the file after each save -- and a save
+// by somebody else that fell between the two was noted as the bot's. Every
+// command after that found the file "as we left it", did not read it, and had
+// its save refused (config.ErrChangedMeanwhile) until the daemon was restarted.
 func (h *RouterHandler) adoptReloadedConfig() {
 	if fresh := h.ConfigReload.Swap(nil); fresh != nil {
 		// The copy was read when the signal came, and a command of ours may
-		// have saved since: taken as it is, it would put the bot back to
-		// before its own change, with the file looking "as we left it".
-		// So it is the file that gets read, below; the copy is for when
-		// there is none to read.
-		h.Config, h.configSeen = fresh, nil
+		// have saved since. Then it is not what the file holds any more, and
+		// the file gets read below; the copy is for when there is none to read.
+		h.Config = fresh
 	}
 	if h.ConfigPath == "" {
 		return
 	}
-	now, err := os.Stat(h.ConfigPath)
-	if err != nil || sameFile(h.configSeen, now) {
+	if _, err := os.Stat(h.ConfigPath); err != nil || (h.Config != nil && h.Config.IsFile(h.ConfigPath)) {
 		return // not there yet (a fresh install), or as we left it
 	}
 	fresh, err := config.Load(h.ConfigPath)
 	if err != nil {
 		return // what is in memory is the better copy then, and the next save puts it back
 	}
-	h.Config, h.configSeen = fresh, now
+	h.Config = fresh
 }
 
-// saveConfig writes Config to config.json, and notes what the file looks like
-// now, so that adoptReloadedConfig can tell this write from somebody else's.
+// saveConfig writes Config to config.json.
 func (h *RouterHandler) saveConfig() error {
 	if err := h.Config.Save(h.ConfigPath); err != nil {
 		if errors.Is(err, config.ErrChangedMeanwhile) {
@@ -296,17 +294,7 @@ func (h *RouterHandler) saveConfig() error {
 		}
 		return err
 	}
-	if now, err := os.Stat(h.ConfigPath); err == nil {
-		h.configSeen = now
-	}
 	return nil
-}
-
-// sameFile reports whether now is the file that seen was, untouched. Save
-// replaces the file with a new one, so its identity says so even where
-// modification times are too coarse to.
-func sameFile(seen, now os.FileInfo) bool {
-	return seen != nil && os.SameFile(seen, now) && seen.Size() == now.Size() && seen.ModTime().Equal(now.ModTime())
 }
 
 // scrubSecrets removes values that must never reach the chat. A
@@ -322,11 +310,15 @@ func (h *RouterHandler) scrubSecrets(s string) string {
 	if s == "" {
 		return s
 	}
+	// cut takes a secret out as it is and as a URL carries it (secretForms).
+	cut := func(secret, label string) {
+		for _, form := range secretForms(secret) {
+			s = strings.ReplaceAll(s, form, label)
+		}
+	}
 	// The token this agent signs in to the control server with: whoever has it
 	// is this router, as far as the server can tell.
-	if t := h.AgentToken; t != "" {
-		s = strings.ReplaceAll(s, t, "<токен-агента>")
-	}
+	cut(h.AgentToken, "<токен-агента>")
 	if h.Config == nil {
 		return s
 	}
@@ -347,20 +339,37 @@ func (h *RouterHandler) scrubSecrets(s string) string {
 	// The WG-transport pre-shared / secret keys can land in a failed
 	// ndmc command echoed back in an error.
 	for _, k := range []string{h.Config.WGTransport.PSK, h.Config.WGTransport.XraySecretKey} {
-		if k != "" {
-			s = strings.ReplaceAll(s, k, "<wg-ключ>")
-		}
+		cut(k, "<wg-ключ>")
 	}
 	// The RCI token carries administrator rights on the router.
-	if t := h.Config.RCI.Token; t != "" {
-		s = strings.ReplaceAll(s, t, "<rci-токен>")
-	}
+	cut(h.Config.RCI.Token, "<rci-токен>")
 	// What is left of config.Secrets after the two above, which have names of
 	// their own: what a profile connects with.
 	for _, v := range h.Config.Secrets() {
-		s = strings.ReplaceAll(s, v, "<секрет-профиля>")
+		cut(v, "<секрет-профиля>")
 	}
 	return s
+}
+
+// secretForms is a secret as it is, and as it stands in a URL: what fails is
+// often a request, and the error then has the address it was made to -- a
+// naive proxy's `https://user:p%40ss@host`, a key in a query. A password with
+// an @ or a slash in it, or a base64 key with its + and =, went to the chat
+// in that spelling, which the plain one does not match. The longer forms come
+// first, so that nothing of one is left by the cut of a shorter.
+func secretForms(secret string) []string {
+	if secret == "" {
+		return nil
+	}
+	userinfo := strings.TrimPrefix(url.UserPassword("", secret).String(), ":")
+	forms := []string{secret}
+	for _, form := range []string{url.QueryEscape(secret), url.PathEscape(secret), userinfo} {
+		if !slices.Contains(forms, form) {
+			forms = append(forms, form)
+		}
+	}
+	slices.SortStableFunc(forms, func(a, b string) int { return len(b) - len(a) })
+	return forms
 }
 
 func (h *RouterHandler) handle(ctx context.Context, cmd Command) (string, error) {
@@ -1741,7 +1750,13 @@ func (h *RouterHandler) selfUpdate(ctx context.Context) (string, error) {
 	// The lock (if any) is cleared here, by the detached chain itself,
 	// not by this Go process after c.Wait() -- see the SIGPIPE reasoning
 	// below for why this process can't be relied on to still be around.
-	const tmpScript = "/tmp/keenetic-xray-selfupdate.$$.sh"
+	//
+	// In a directory of its own, made for root alone: /tmp is for everybody
+	// to write to, and a script with a name that can be worked out ahead of
+	// time could be put there first -- as a link, which the download then
+	// follows. mkdir fails on a name that is taken.
+	const tmpDir = "/tmp/keenetic-xray-selfupdate.$$"
+	const tmpScript = tmpDir + "/install.sh"
 	rmLock := ""
 	if h.SelfUpdateLock != "" {
 		// Single-quoted: this path is project-controlled (logDir(), or an
@@ -1761,13 +1776,17 @@ func (h *RouterHandler) selfUpdate(ctx context.Context) (string, error) {
 		// The release this install.sh is of is the one it installs.
 		fetchEnv += "KEENETIC_XRAY_RELEASE_TAG=" + tag + " "
 	}
-	cmd := "sleep 2; " + fetch + " && " + fetchEnv + "sh " + tmpScript + "; rc=$?; rm -f " + tmpScript + rmLock + "; exit $rc"
+	cmd := "sleep 2; rm -rf " + tmpDir + "; (umask 077; mkdir " + tmpDir + ") && " + fetch + " && " + fetchEnv + "sh " + tmpScript +
+		"; rc=$?; rm -rf " + tmpDir + rmLock + "; exit $rc"
 	// See selfUpdateOverallTimeout's own doc comment for why this needs
 	// its own fresh, independent deadline rather than reusing whatever
 	// ctx Handle was called with (this detached child is meant to
 	// outlive the request that started it).
 	octx, cancel := context.WithTimeout(context.Background(), selfUpdateOverallTimeout)
 	c := exec.CommandContext(octx, "sh", "-c", cmd)
+	// An update that the agent runs checks its package, whatever the shell
+	// that started this daemon had been told about an install of its own.
+	c.Env = envWithout(os.Environ(), "KEENETIC_XRAY_NO_VERIFY")
 	// Its own session: packaging/ipk/prerm stops *this* process -- the
 	// daemon -- partway through this exact chain (curl -> install.sh ->
 	// opkg install -> [prerm runs here] -> postinst -> S99 start); the
@@ -1872,6 +1891,13 @@ func selfUpdateFetch(url, dest string, socksPort int, self string) (fetch, env s
 		env = "KEENETIC_XRAY_FETCH_PROXY=" + proxy + " "
 	}
 	return "{ " + strings.Join(steps, " || ") + "; }", env
+}
+
+// envWithout is env without the variable name.
+func envWithout(env []string, name string) []string {
+	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
+		return strings.HasPrefix(kv, name+"=")
+	})
 }
 
 // logSelfUpdateOutcome waits for the detached install.sh run and logs

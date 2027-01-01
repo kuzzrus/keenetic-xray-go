@@ -202,7 +202,12 @@ func (b *TelegramBot) inTurn(ctx context.Context, msg tgMessage) {
 		for {
 			b.laneMu.Lock()
 			waiting := b.lanes[chatID]
-			if len(waiting) == 0 {
+			// Nothing more is begun once the bot's grace after a stop is over
+			// (answerContext): what is still waiting its turn then would be
+			// handled on a context that has ended -- a command put into a
+			// router's queue with nobody left to wait for the answer, or to
+			// say that it was put there.
+			if len(waiting) == 0 || ctx.Err() != nil {
 				delete(b.lanes, chatID)
 				b.laneMu.Unlock()
 				return

@@ -60,4 +60,24 @@ func TestRouterHandler_DoesNotSaveOverWhatTheCLISavedMeanwhile(t *testing.T) {
 	if got.XrayAccessLog {
 		t.Error("what the refused command changed in memory was written out by the next one")
 	}
+
+	// And a save over SSH right after one of the bot's: the bot's next command
+	// reads it. (The bot used to note what the file looked like a moment after
+	// its own save; a save that fell in between passed for the bot's, and every
+	// command from then on was refused.)
+	cli = load()
+	cli.Profiles = append(cli.Profiles, config.Profile{
+		Remark: "one more", Address: "ssh2.example", Port: 443, UUID: "u2", Network: "tcp", Security: "none", Encryption: "none",
+	})
+	if err := cli.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	for _, ports := range [][]string{{"4080", "4081"}, {"5080", "5081"}} {
+		if _, err := h.Handle(context.Background(), Command{Action: ActionSetPorts, Args: ports}); err != nil {
+			t.Fatalf("a command after a save over SSH: %v", err)
+		}
+	}
+	if got := load(); len(got.Profiles) != 2 || got.Failover.SOCKSPort != 5080 {
+		t.Errorf("after it: %d profile(s), SOCKS port %d; want both of the CLI's profiles and the bot's ports", len(got.Profiles), got.Failover.SOCKSPort)
+	}
 }

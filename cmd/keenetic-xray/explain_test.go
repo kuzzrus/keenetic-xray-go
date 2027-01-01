@@ -643,7 +643,9 @@ func TestExplain_InTheSetWithoutTheRule(t *testing.T) {
 	mustHave(t, out, "Итог: напрямую: адаптивка помнит", "правила переправки сейчас нет", "в туннель они не уходят")
 	mustNotHave(t, out, "уходят в туннель сразу")
 	env.redirect = unknown
-	mustHave(t, explainText(t, env, "blocked.example"), "Итог: в туннель: адаптивка помнит", "проверить это не удалось", "уходят в туннель сразу")
+	out = explainText(t, env, "blocked.example")
+	mustHave(t, out, "Итог: в туннель: адаптивка помнит", "проверить это не удалось", "в туннель они уходят, если правило переправки на месте")
+	mustNotHave(t, out, "уходят в туннель сразу", "⚠️ На месте ли правило") // the verdict has said it
 	env.redirect = there
 	mustHave(t, explainText(t, env, "blocked.example"), "Итог: в туннель: адаптивка помнит", "уходят в туннель сразу")
 
@@ -655,4 +657,27 @@ func TestExplain_InTheSetWithoutTheRule(t *testing.T) {
 	if asked {
 		t.Error("the rule was asked about with adaptive routing off")
 	}
+}
+
+// Where the rule could not be looked at, the report says so whatever shape the
+// verdict takes: a summary of addresses that go different ways has no room for
+// what each one's line rests on.
+func TestExplain_SaysThatTheRuleCouldNotBeCheckedForSeveralAddresses(t *testing.T) {
+	const warning = "⚠️ На месте ли правило переправки адаптивки, проверить не удалось (iptables: not found)"
+	env := explainTestEnv()
+	env.resolve = resolvesTo("203.0.113.9", "203.0.113.10")
+	env.members = func(context.Context) ([]adaptiveroute.Member, error) {
+		return []adaptiveroute.Member{{Addr: "203.0.113.9", Left: 5 * time.Hour, HasTimeout: true}}, nil
+	}
+	env.redirect = func(context.Context) (bool, error) { return false, errors.New("iptables: not found") }
+	out := explainText(t, env, "blocked.example")
+	mustHave(t, out, "Итог: адреса идут по-разному", warning)
+
+	// Seen to be there, or with nothing in the report that goes by the set:
+	// nothing to warn of.
+	env.redirect = func(context.Context) (bool, error) { return true, nil }
+	mustNotHave(t, explainText(t, env, "blocked.example"), "⚠️ На месте ли правило")
+	env.redirect = func(context.Context) (bool, error) { return false, errors.New("iptables: not found") }
+	env.members = func(context.Context) ([]adaptiveroute.Member, error) { return nil, nil }
+	mustNotHave(t, explainText(t, env, "blocked.example"), "⚠️ На месте ли правило")
 }

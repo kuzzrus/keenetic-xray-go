@@ -670,8 +670,11 @@ func renderExplain(r *explainReport) string {
 		// that goes by the set, "into the tunnel at once" is not so, and the
 		// verdict below says "direct".
 		does := "новые адреса сайта уходят в туннель сразу"
-		if r.NoRedirect {
+		switch {
+		case r.NoRedirect:
 			does = "новые адреса сайта попадают в набор сразу, но правила переправки сейчас нет, и в туннель они не уходят"
+		case r.RedirectErr != nil:
+			does = "новые адреса сайта попадают в набор сразу; в туннель они уходят, если правило переправки на месте, а проверить это не удалось"
 		}
 		fmt.Fprintf(&b, "\nПамять на сайты: заблокирован, проверено %s назад — %s\n", adaptiveroute.FormatLeft(time.Since(r.Remembered.Proven)), does)
 	}
@@ -812,6 +815,20 @@ func (r *explainReport) verdictText() string {
 			parts = append(parts, fmt.Sprintf("%s — %d", word, g.n))
 		}
 		fmt.Fprintf(&b, "Итог: адреса идут по-разному (%s). Подробности — в строках выше.\n", strings.Join(parts, ", "))
+	}
+
+	// What all of it rests on, where that could not be checked. The verdict
+	// on one address says so itself; a summary of several has no room for it,
+	// and the line about the memory is not a verdict at all.
+	if r.RedirectErr != nil {
+		said := len(groups) == 1 && strings.Contains(groups[0].why, "проверить это не удалось")
+		about := r.Remembered != nil
+		for _, a := range r.Addrs {
+			about = about || len(a.Adaptive) > 0
+		}
+		if about && !said {
+			fmt.Fprintf(&b, "⚠️ На месте ли правило переправки адаптивки, проверить не удалось (%v): сказанное про адаптивный набор верно, если оно на месте.\n", r.RedirectErr)
+		}
 	}
 
 	// Two things worth knowing, said once.

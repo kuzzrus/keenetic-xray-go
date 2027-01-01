@@ -97,6 +97,42 @@ func TestReassembler_StartRefusesOversized(t *testing.T) {
 	}
 }
 
+// Any client in the LAN can begin as many hellos as it likes and finish none.
+func TestReassembler_HoldsNoMoreThanMaxPending(t *testing.T) {
+	r := NewReassembler(time.Minute, 16384)
+	flow := func(i int) FlowKey {
+		k := testKey()
+		k.SPort = uint16(10000 + i)
+		return k
+	}
+	for i := 0; i < 4*maxPending; i++ {
+		r.Start(flow(i), 1000, []byte("partial"), 16384)
+	}
+	if len(r.flows) != maxPending {
+		t.Fatalf("%d flows held, want %d", len(r.flows), maxPending)
+	}
+	if r.Lookup(flow(maxPending)) {
+		t.Error("a flow was taken in with the table full")
+	}
+
+	// One that is in already may still start over, and the room that a
+	// finished one leaves is there for the next.
+	rec := buildTLSClientHello("site.example", false)
+	r.Start(flow(0), 2000, rec[:20], len(rec))
+	if full, complete := r.Feed(flow(0), 2020, rec[20:]); !complete || !bytes.Equal(full, rec) {
+		t.Fatalf("a new attempt on a flow that is held: complete=%v", complete)
+	}
+	r.Start(flow(maxPending), 1000, []byte("partial"), 16384)
+	if !r.Lookup(flow(maxPending)) {
+		t.Error("no room for a new flow after one was completed")
+	}
+
+	r.Expire(time.Now().Add(2 * time.Minute))
+	if len(r.flows) != 0 {
+		t.Errorf("%d flows left after all of them expired", len(r.flows))
+	}
+}
+
 func TestReassembler_Drop(t *testing.T) {
 	r := NewReassembler(time.Minute, 4096)
 	key := testKey()

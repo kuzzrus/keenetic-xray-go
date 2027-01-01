@@ -214,6 +214,11 @@ func transportAdaptive(cfg *config.Config, args []string) error {
 }
 
 func adaptiveRouteOn(cfg *config.Config) error {
+	// The bot has always refused this; here it was a line of warning after the
+	// fact. Two redirects of the same connections into two places.
+	if botcontrol.SusaninConfigured(context.Background()) {
+		return errors.New("аддон susanin настроен — сначала отключите его (keenetic-xray addon remove susanin): оба делают одно и то же разными правилами и мешают друг другу")
+	}
 	if !keenetic.Available() {
 		return fmt.Errorf("ndmc не найден — адаптивная маршрутизация работает только на роутере Keenetic")
 	}

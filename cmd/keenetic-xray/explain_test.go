@@ -591,3 +591,37 @@ func TestExplain_ASiteThatIsAlsoReachedByIPv6(t *testing.T) {
 	env.resolve6 = nil // not a router, or adaptive routing is off: nobody asked
 	mustNotHave(t, explainText(t, env, "example.com"), warning)
 }
+
+// An address in the set goes through the tunnel only while the rule that goes
+// by the set is there. The daemon takes it out when the tunnel stops answering:
+// "в туннель" was the answer then, for a site that was going out directly.
+func TestExplain_InTheSetWithoutTheRule(t *testing.T) {
+	env := explainTestEnv()
+	env.resolve = resolvesTo("203.0.113.9")
+	env.members = func(context.Context) ([]adaptiveroute.Member, error) {
+		return []adaptiveroute.Member{{Addr: "203.0.113.9", Left: 5 * time.Hour, HasTimeout: true}}, nil
+	}
+	mustHave(t, explainText(t, env, "blocked.example"), "Итог: в туннель: адаптивный набор") // nobody to ask: as before
+
+	env.redirect = func(context.Context) bool { return true }
+	mustHave(t, explainText(t, env, "blocked.example"), "Итог: в туннель: адаптивный набор")
+
+	env.redirect = func(context.Context) bool { return false }
+	out := explainText(t, env, "blocked.example")
+	mustHave(t, out, "Итог: напрямую: адрес в адаптивном наборе", "правила переправки сейчас нет")
+	mustNotHave(t, out, "Итог: в туннель")
+
+	// A site that is only remembered gets nothing redirected either.
+	env.members = func(context.Context) ([]adaptiveroute.Member, error) { return nil, nil }
+	env.sites = []adaptiveroute.KnownSite{{Name: "blocked.example", Proven: time.Now().Add(-time.Hour)}}
+	mustHave(t, explainText(t, env, "blocked.example"), "Итог: напрямую: адаптивка помнит", "правила переправки сейчас нет")
+
+	// A list that leads into the tunnel does not need the rule.
+	env.cfg.AdaptiveRoute.Enabled = false
+	asked := false
+	env.redirect = func(context.Context) bool { asked = true; return false }
+	explainText(t, env, "blocked.example")
+	if asked {
+		t.Error("the rule was asked about with adaptive routing off")
+	}
+}

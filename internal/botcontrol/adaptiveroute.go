@@ -32,6 +32,10 @@ import (
 // than faking a full addons.Addon and mutating the real, shared,
 // process-global addons registry just to exercise adaptiveRouteOn's
 // refusal path.
+// SusaninConfigured is susaninConfiguredFn for the CLI's own `transport
+// adaptive on`, which used to print a warning where the bot refuses.
+func SusaninConfigured(ctx context.Context) bool { return susaninConfiguredFn(ctx) }
+
 var susaninConfiguredFn = func(ctx context.Context) bool {
 	a, ok := addons.Find("susanin")
 	if !ok {
@@ -478,7 +482,8 @@ func (h *RouterHandler) adaptiveRouteSetBlockThreshold(args []string) (string, e
 		return "", err
 	}
 	if n < 0 {
-		return "укрупнение блоков отключено — в туннель будут попадать только точные подтверждённые адреса", nil
+		return "укрупнение блоков отключено — в туннель будут попадать только точные подтверждённые адреса. " +
+			"Сети, которые уже добавлены, остаются до конца своего срока (до получаса); убрать их сразу — «🧹 Очистить список»", nil
 	}
 	return fmt.Sprintf("порог укрупнения блока: %d адресов", n), nil
 }

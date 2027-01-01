@@ -13,6 +13,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -551,7 +552,12 @@ const firstSummed = "0.32.42"
 // So does a sum that cannot be had: opkg removes the installed version before
 // it unpacks this one, and a package that was cut short on the way leaves the
 // router with neither. Only a release from before firstSummed goes in
-// unchecked, with a line in the log.
+// unchecked, with a line in the log -- and only when its checksums.txt was read
+// and has no line for the package (errNoLine), which is what "the sums of this
+// release do not cover packages" looks like. Every release has the file. One
+// that could not be fetched says nothing of the kind: it used to count the
+// same, so whoever could make that one request fail had the package installed
+// unchecked.
 func verifyIPK(ctx context.Context, fetch func(context.Context, string, string) error, m Marker, ipk string, logf func(string, ...any)) error {
 	name := path.Base(m.IPKURL)
 	want, where := m.SHA256, "суммой, записанной, пока эта версия работала"
@@ -559,7 +565,7 @@ func verifyIPK(ctx context.Context, fetch func(context.Context, string, string) 
 		where = "checksums.txt релиза v" + m.PrevVersion
 		var err error
 		if want, err = releaseSum(ctx, fetch, m, ipk+".checksums", name); err != nil {
-			if updatecheck.IsVersion(m.PrevVersion) && updatecheck.CompareVersions(m.PrevVersion, firstSummed) < 0 {
+			if errors.Is(err, errNoLine) && updatecheck.IsVersion(m.PrevVersion) && updatecheck.CompareVersions(m.PrevVersion, firstSummed) < 0 {
 				logf("откат: %v — релиз старше v%s, у таких сумм пакетов нет, ставлю без проверки sha256", err, firstSummed)
 				return nil
 			}
@@ -577,6 +583,10 @@ func verifyIPK(ctx context.Context, fetch func(context.Context, string, string) 
 	return nil
 }
 
+// errNoLine is releaseSum's error for a checksums.txt that was read and has no
+// line for the package.
+var errNoLine = errors.New("нет строки пакета")
+
 // releaseSum is name's sha256 in the checksums.txt of the release m goes back
 // to, fetched into sumsPath.
 func releaseSum(ctx context.Context, fetch func(context.Context, string, string) error, m Marker, sumsPath, name string) (string, error) {
@@ -592,7 +602,7 @@ func releaseSum(ctx context.Context, fetch func(context.Context, string, string)
 	if want := checksumFor(string(sums), name); want != "" {
 		return want, nil
 	}
-	return "", fmt.Errorf("в checksums.txt релиза v%s нет %s", m.PrevVersion, name)
+	return "", fmt.Errorf("в checksums.txt релиза v%s нет %s: %w", m.PrevVersion, name, errNoLine)
 }
 
 // checksumFor finds name's hash in `sha256sum` output ("<hex>  <name>",

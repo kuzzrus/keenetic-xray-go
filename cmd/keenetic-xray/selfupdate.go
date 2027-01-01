@@ -111,6 +111,14 @@ func watchPostUpdate(ctx context.Context, state steadyStateFn, probe func(contex
 	// A leftover from something else entirely (this build somehow didn't
 	// swap, or the marker is just old) -- don't nag about it, just tidy up.
 	if ok && time.Since(m.StartedAt) > 15*time.Minute {
+		// What it was leaving is still the way back where nothing else is
+		// noted: the first update from a version that kept no such note, and
+		// a daemon that took longer than this to be started again. Tidied
+		// away with the marker, a version that then did not come up had
+		// nothing to go back to.
+		if _, noted := selfupdate.ReadGood(goodPath); !noted && m.IPKURL != "" && m.PrevVersion != "" && m.PrevVersion != running {
+			_ = selfupdate.WriteGood(goodPath, selfupdate.Good{Version: m.PrevVersion, IPKURL: m.IPKURL, Arch: m.Arch, SHA256: m.SHA256, At: m.StartedAt})
+		}
 		_ = selfupdate.ClearMarker(markerPath)
 		ok = false
 	}
@@ -175,7 +183,12 @@ func watchPostUpdate(ctx context.Context, state steadyStateFn, probe func(contex
 	}
 	if up {
 		noteGood(ctx, goodPath, logf)
-		_ = selfupdate.ClearMarker(markerPath)
+		// Noting it asks the network for the package's sum, for up to half a
+		// minute, and "update" may be pressed again meanwhile. The marker
+		// that is there then is that update's, and the way back it names.
+		if now, still := selfupdate.ReadMarker(markerPath); !still || now.StartedAt.Equal(m.StartedAt) {
+			_ = selfupdate.ClearMarker(markerPath)
+		}
 		logf("post-update: демон в эфире (%s), живой пробник прошёл", st)
 		send(ctx, out, botcontrol.Event{
 			Kind: "self_update",

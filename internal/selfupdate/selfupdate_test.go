@@ -298,7 +298,8 @@ func TestRollback(t *testing.T) {
 		DownloadPath: filepath.Join(t.TempDir(), "rb.ipk"),
 		Fetch: func(_ context.Context, url, dest string) error {
 			if url == ChecksumsURL(m.PrevVersion) {
-				return errors.New("404") // a release older than REL-01: installs unverified
+				// a release older than REL-01: its sums are of the archives alone, it installs unverified
+				return writeRaw(dest, "abc  keenetic-xray_0.26.6_linux_arm64.tar.gz\n")
 			}
 			fetchedURL, fetchedDest = url, dest
 			return writeRaw(dest, "ipk-bytes")
@@ -364,7 +365,7 @@ func sumOf(body []byte) string { return fmt.Sprintf("%x", sha256.Sum256(body)) }
 // noted while that version worked. A mismatch stops the rollback before
 // opkg ever sees the file, keeping the marker for a retry; so does a sum
 // that cannot be had. Only a release from before the packages were in
-// checksums.txt goes in unchecked.
+// checksums.txt goes in unchecked, and only when that file was read.
 func TestRollback_ChecksumVerified(t *testing.T) {
 	const ipkBody = "ipk-bytes"
 	goodSum := fmt.Sprintf("%x", sha256.Sum256([]byte(ipkBody)))
@@ -388,7 +389,9 @@ func TestRollback_ChecksumVerified(t *testing.T) {
 		{"no line for it", newer, "abc  something-else.ipk\n", true, false},
 		{"checksums.txt cannot be had", newer, unreachable, true, false},
 		{"a release from before the sums, no line", older, "abc  something-else.ipk\n", false, true},
-		{"a release from before the sums, no checksums.txt", older, unreachable, false, true},
+		// Not the same as "has no line": that it cannot be fetched may be
+		// somebody's doing, and then the package is theirs too.
+		{"a release from before the sums, checksums.txt cannot be had", older, unreachable, true, false},
 		{"the sum noted while it worked, and no checksums.txt", noted, unreachable, false, true},
 		{"the sum noted while it worked does not match", wrong, goodSum + "  " + name + "\n", true, false},
 	}

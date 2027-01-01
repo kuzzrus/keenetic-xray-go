@@ -187,38 +187,79 @@ func TestRouterHandler_AFailedFetchNamesNoPathAtAll(t *testing.T) {
 				}
 			}
 			// The address the request failed at is in the answer, less its
-			// path: as the source it is, or as an address nobody knew.
-			if !strings.Contains(answer, sourceLabel) && !strings.Contains(answer, "/<redacted>") {
-				t.Errorf("%s, %s: the answer names no address the request failed at: %q", what, asked, answer)
+			// path: as the source it is, in the spelling of net/http, or as
+			// an address nobody knew, where it was sent on to.
+			failedAt := `Get "` + sourceLabel + `"`
+			if what == "redirected elsewhere" {
+				failedAt = `Get "` + goneURL + `/<redacted>"`
+			}
+			if !strings.Contains(answer, failedAt) {
+				t.Errorf("%s, %s: the answer does not name the address the request failed at (%s): %q", what, asked, failedAt, answer)
 			}
 		}
 	}
 }
 
-// One source may stand in the address of another: where a panel is asked to
-// send on to, say. Cut one at a time and each to the end of its address, the
-// first took the beginning of the second with it, as far as a quote in it, and
-// the rest of the second was left where it stood.
-func TestScrubSecrets_ASourceInTheAddressOfAnother(t *testing.T) {
-	const second = "https://b.example/o'neil/TOKEN-OF-THE-SECOND"
-	said := `Get "https://a.example/s?next=` + second + `": EOF`
-	kept := &RouterHandler{Config: config.Default()}
-	kept.Config.Subscription = &config.Subscription{URL: "https://a.example/s"}
-	kept.Config.PrimarySource = &config.SlotSource{URL: second}
-	given := &RouterHandler{Config: config.Default()}
-	given.Config.Subscription = &config.Subscription{URL: "https://a.example/s"}
+// cutSources is scrubSecrets with the sources a command came with and nothing
+// else to look for.
+func cutSources(s string, sources ...string) string {
+	return (&RouterHandler{}).scrubSecrets(s, sources...)
+}
+
+// One secret may stand where another does, or begin where another ends: a
+// source in the address of another, where a panel is asked to send on to; a
+// password in the query of a source. Taken out one after another, and a source
+// to the end of its address, the first cut took the beginning of the next
+// secret with it, as far as a quote in it, and the rest of that one was left
+// where it stood. Which of them it was went by the order they were cut in, so
+// here it is every order.
+func TestScrubSecrets_OneSecretInTheAddressOfAnother(t *testing.T) {
+	const (
+		first    = "https://a.example/s"
+		second   = "https://b.example/o'neil/TOKEN-OF-THE-SECOND"
+		password = "abc'SECRET-OF-THE-PROFILE"
+		// One that ends where the second begins.
+		into = "https://a.example/s?next=https://b.example/o"
+	)
+	said := `Get "` + first + `?next=` + second + `": EOF`
+	with := func(sources ...string) *RouterHandler {
+		h := &RouterHandler{Config: config.Default()}
+		h.Config.Profiles = []config.Profile{{Remark: "n", Protocol: "naive", Address: "n.example", Port: 443, User: "alice", Password: password}}
+		for i, u := range sources {
+			switch i {
+			case 0:
+				h.Config.Subscription = &config.Subscription{URL: u}
+			case 1:
+				h.Config.PrimarySource = &config.SlotSource{URL: u}
+			}
+		}
+		return h
+	}
 	for where, got := range map[string]string{
-		"both in the config":              kept.scrubSecrets(said),
-		"the second given with a command": given.scrubSecrets(said, second),
+		"both kept":                               with(first, second).scrubSecrets(said),
+		"both kept, the other way round":          with(second, first).scrubSecrets(said),
+		"the second given with a command":         with(first).scrubSecrets(said, second),
+		"the first given with a command":          with(second).scrubSecrets(said, first),
+		"one given that ends where a kept begins": with(second).scrubSecrets(said, into),
+		"one kept that ends where a given begins": with(into).scrubSecrets(said, second),
+		"a password in the query of a kept one":   with(first).scrubSecrets(`Get "` + first + `?key=` + password + `": EOF`),
+		"a password in the query of a given one":  with().scrubSecrets(`Get "`+first+`?key=`+password+`": EOF`, first),
 	} {
-		for _, left := range []string{"TOKEN-OF-THE-SECOND", "neil", "a.example", "b.example"} {
+		for _, left := range []string{"TOKEN-OF-THE-SECOND", "neil", "SECRET-OF-THE-PROFILE", "a.example", "b.example"} {
 			if strings.Contains(got, left) {
 				t.Errorf("%s: %q is left in %q", where, left, got)
 			}
 		}
-		if !strings.HasSuffix(got, `": EOF`) {
-			t.Errorf("%s: what went wrong is gone with the addresses: %q", where, got)
+		if !strings.HasPrefix(got, `Get "<`) || !strings.HasSuffix(got, `>": EOF`) {
+			t.Errorf("%s: more is gone than the address: %q", where, got)
 		}
+	}
+
+	// And nothing goes but what was found: a label that stood in the text
+	// already is not run on to the end of anything.
+	h := with(first)
+	if got, want := h.scrubSecrets("EU"+sourceLabel+"Berlin via "+first+"/x, then"), "EU"+sourceLabel+"Berlin via "+sourceLabel+", then"; got != want {
+		t.Errorf("scrubSecrets = %q, want %q", got, want)
 	}
 }
 

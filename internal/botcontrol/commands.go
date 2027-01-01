@@ -296,38 +296,32 @@ func selfUpdateChangedNothing(cut error, before, now string) bool {
 // sourceLabel stands in what a chat is sent where a source was.
 const sourceLabel = "<источник-URL>"
 
-// cutSources takes the links or URLs in sources out of s, in every spelling
-// they are quoted in (urlForms) and each to the end of the address it stands
-// in: what follows a source in the same address is as much a secret as the
-// source is. With `https://h/sub` in the config, the cut of that one used to
-// leave `<источник-URL>/TOKEN` of the `https://h/sub/TOKEN` a command had just
-// been given. Anything that is not a link is left: a command's other
-// arguments are words.
-//
-// All of them are taken out as they stand, the longest first, before any cut
-// is run on to the end of its address. Run on one source at a time, the cut of
-// `https://a/s` in `https://a/s?next=https://b/o'neil/TOKEN` took the beginning
-// of the other source with it, as far as the quote, and the rest of that one
-// was no source anybody knew by then.
-func cutSources(s string, sources ...string) string {
-	var forms []string
-	for _, u := range sources {
-		forms = append(forms, urlForms(strings.TrimSpace(u))...)
-	}
-	if len(forms) == 0 {
+// span is a stretch of a text that is to go, and what is to stand there.
+type span struct {
+	from, to int
+	label    string
+}
+
+// cutSpans puts its label where each span was. Spans that overlap are one,
+// under the label of the one that begins first.
+func cutSpans(s string, spans []span) string {
+	if len(spans) == 0 {
 		return s
 	}
-	slices.SortStableFunc(forms, func(a, b string) int { return len(b) - len(a) })
-	for _, form := range forms {
-		s = strings.ReplaceAll(s, form, sourceLabel)
-	}
+	slices.SortStableFunc(spans, func(a, b span) int { return a.from - b.from })
 	var b strings.Builder
-	for i := strings.Index(s, sourceLabel); i >= 0; i = strings.Index(s, sourceLabel) {
-		end := i + len(sourceLabel)
-		b.WriteString(s[:end])
-		s = s[addressEnd(s, end):]
+	at := 0
+	for i := 0; i < len(spans); {
+		cut := spans[i]
+		for i++; i < len(spans) && spans[i].from < cut.to; i++ {
+			cut.to = max(cut.to, spans[i].to)
+		}
+		b.WriteString(s[at:cut.from])
+		b.WriteString(cut.label)
+		at = cut.to
 	}
-	return b.String() + s
+	b.WriteString(s[at:])
+	return b.String()
 }
 
 // urlForms is the link u as it was given; as net/url writes it out again, which
@@ -430,13 +424,46 @@ func (h *RouterHandler) saveConfig() error {
 // boundary, not in the bot.
 //
 // given are the sources a command came with, which are in no config yet.
+//
+// A source is a link or a URL in every spelling it is quoted in (urlForms),
+// and it goes to the end of the address it stands in (addressEnd): what
+// follows a source in the same address is as much a secret as the source is.
+// With `https://h/sub` in the config, `https://h/sub/TOKEN` would keep its
+// token otherwise.
+//
+// Everything is looked for in the text as it came, and only then is anything
+// taken out (cutSpans). Taken out one after another, the cut of one took the
+// beginning of the next with it -- a source run on to the end of its address
+// in `https://a/s?next=https://b/o'neil/TOKEN`, or over a password in
+// `https://a/s?key=abc'SECRET` -- and what was left of that one was no secret
+// anybody knew; which it was went by the order they were cut in.
 func (h *RouterHandler) scrubSecrets(s string, given ...string) string {
 	if s == "" {
 		return s
 	}
-	// The sources first, and all of them at once (cutSources): those that
-	// came with the command and those that are kept. The kept ones then as
-	// they are written, too, where one is no link.
+	var spans []span
+	mark := func(form, label string, toAddressEnd bool) {
+		for at := 0; form != ""; {
+			i := strings.Index(s[at:], form)
+			if i < 0 {
+				return
+			}
+			from := at + i
+			to := from + len(form)
+			if toAddressEnd {
+				to = addressEnd(s, to)
+			}
+			spans = append(spans, span{from, to, label})
+			at = from + 1
+		}
+	}
+	// secret is a secret as it is and as a URL carries it (secretForms).
+	secret := func(v, label string) {
+		for _, form := range secretForms(v) {
+			mark(form, label, false)
+		}
+	}
+
 	var kept []string
 	if c := h.Config; c != nil {
 		if c.Subscription != nil {
@@ -449,37 +476,34 @@ func (h *RouterHandler) scrubSecrets(s string, given ...string) string {
 			kept = append(kept, c.BackupSource.URL)
 		}
 	}
-	s = cutSources(s, append(slices.Clone(given), kept...)...)
-	for _, u := range kept {
-		if u != "" {
-			s = strings.ReplaceAll(s, u, sourceLabel)
+	for _, u := range append(slices.Clone(given), kept...) {
+		for _, form := range urlForms(strings.TrimSpace(u)) {
+			mark(form, sourceLabel, true)
 		}
 	}
-	// cut takes a secret out as it is and as a URL carries it (secretForms).
-	cut := func(secret, label string) {
-		for _, form := range secretForms(secret) {
-			s = strings.ReplaceAll(s, form, label)
-		}
+	for _, u := range kept {
+		// As it is written there, too, where it is no link. Not what came
+		// with a command: its other arguments are words.
+		mark(u, sourceLabel, false)
 	}
 	// The token this agent signs in to the control server with: whoever has it
 	// is this router, as far as the server can tell.
-	cut(h.AgentToken, "<токен-агента>")
-	if h.Config == nil {
-		return s
+	secret(h.AgentToken, "<токен-агента>")
+	if c := h.Config; c != nil {
+		// The WG-transport pre-shared / secret keys can land in a failed
+		// ndmc command echoed back in an error.
+		for _, k := range []string{c.WGTransport.PSK, c.WGTransport.XraySecretKey} {
+			secret(k, "<wg-ключ>")
+		}
+		// The RCI token carries administrator rights on the router.
+		secret(c.RCI.Token, "<rci-токен>")
+		// What is left of config.Secrets after the two above, which have
+		// names of their own: what a profile connects with.
+		for _, v := range c.Secrets() {
+			secret(v, "<секрет-профиля>")
+		}
 	}
-	// The WG-transport pre-shared / secret keys can land in a failed
-	// ndmc command echoed back in an error.
-	for _, k := range []string{h.Config.WGTransport.PSK, h.Config.WGTransport.XraySecretKey} {
-		cut(k, "<wg-ключ>")
-	}
-	// The RCI token carries administrator rights on the router.
-	cut(h.Config.RCI.Token, "<rci-токен>")
-	// What is left of config.Secrets after the two above, which have names of
-	// their own: what a profile connects with.
-	for _, v := range h.Config.Secrets() {
-		cut(v, "<секрет-профиля>")
-	}
-	return s
+	return cutSpans(s, spans)
 }
 
 // secretForms is a secret as it is, and as it stands in a URL: what fails is

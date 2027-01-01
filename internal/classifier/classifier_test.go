@@ -160,6 +160,15 @@ func TestClrFast_TCPClose(t *testing.T) {
 		{"connected and dropped without asking", tcpFlow("CLOSE", 3, 60+ack+rst, 1, synAck), false},
 		{"dropped with the request still on its way", tcpFlow("CLOSE", 4, 60+ack+hello+rst, 1, synAck), false},
 
+		// A server that works and will not have this client: its answer is a TLS
+		// alert, seven bytes, and then it hangs up. That is no filter's reset.
+		{"refused with a TLS alert, then reset", tcpFlow("CLOSE", 4, 60+2*ack+hello, 4, synAck+ack+ack+7+rst), false},
+		{"the same from Windows", tcpFlow("CLOSE", 4, 52+2*w10Ack+w10Hello, 4, w10SynAck+w10Ack+w10Ack+7+rst), false},
+		{"the same, the alert with the ACK", tcpFlow("CLOSE", 4, 52+2*w10Ack+w10Hello, 3, w10SynAck+w10Ack+7+rst), false},
+		// ... and these are: nothing but headers came back, however many resets.
+		{"reset three times over", tcpFlow("CLOSE", 3, 60+ack+hello, 5, synAck+ack+3*rst), true},
+		{"the same from Windows", tcpFlow("CLOSE", 3, 52+w10Ack+w10Hello, 5, w10SynAck+w10Ack+3*rst), true},
+
 		{"answered, then reset", tcpFlow("CLOSE", 5, 60+3*ack+hello, 4, synAck+ack+1492+rst), false},
 		{"reset after a long upload", tcpFlow("CLOSE", 400, 400*1492, 201, synAck+199*ack+rst), false},
 		{"closed the normal way", tcpFlow("TIME_WAIT", 5, 60+3*ack+hello, 3, synAck+2*ack), false},
@@ -651,6 +660,25 @@ func TestClrBlockPromote_KnownRangeLookupWidensPromotedBlock(t *testing.T) {
 	}
 	if !state.Blocks[0].has("1.2.0.0/20", now) {
 		t.Error("the known range should be recorded in state.Blocks")
+	}
+}
+
+// A known range may end in the middle of the naive block. Which of the confirmed
+// addresses the lookup is given must not depend on the order a map hands them out
+// in, or the same evidence widens to one network today and another tomorrow.
+func TestClrBlockPromote_AsksAboutTheSameAddressEveryTime(t *testing.T) {
+	for i := 0; i < 50; i++ {
+		cfg, state, now := testConfig(), NewState(), time.Now()
+		addOK(state, 0, now, cfg.OKTTL, "1.2.3.130", "1.2.3.129", "1.2.3.2", "1.2.3.1")
+		cfg.KnownRangeLookup = func(ip string) (string, bool) {
+			if ip == "1.2.3.1" || ip == "1.2.3.2" {
+				return "1.2.3.0/25", true
+			}
+			return "1.2.3.128/25", true
+		}
+		if got := ClrBlockPromote(cfg, state, now); len(got) != 1 || got[0].IP != "1.2.3.0/25" {
+			t.Fatalf("run %d: actions = %+v, want the range of the first address, 1.2.3.0/25", i, got)
+		}
 	}
 }
 

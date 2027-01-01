@@ -13,6 +13,7 @@ import (
 	"github.com/kuzzrus/keenetic-xray-go/internal/adaptiveroute"
 	"github.com/kuzzrus/keenetic-xray-go/internal/classifier"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
+	"github.com/kuzzrus/keenetic-xray-go/internal/georanges"
 	"github.com/kuzzrus/keenetic-xray-go/internal/keenetic"
 )
 
@@ -535,4 +536,32 @@ func TestExplain_UnroutedGroupIsNotReportedAsNotApplied(t *testing.T) {
 		return []keenetic.LiveRoute{{Group: keenetic.RouteGroupPrefix + "tg", Iface: "", Entries: []string{"x.com"}}}, nil
 	}
 	mustNotHave(t, explainText(t, env, "x.com"), "не применён")
+}
+
+// With the Russian exclusion switched off such addresses are classified like any
+// other, and explain went on saying that adaptive routing never takes them.
+func TestExplainNow_RussianRangeCountsOnlyWhileExcluded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.json")
+	t.Setenv("KEENETIC_XRAY_CONFIG", path)
+	t.Setenv("KEENETIC_XRAY_ADAPTIVE_SNAPSHOT", filepath.Join(t.TempDir(), "none.json"))
+	georanges.SetCurrent(georanges.Parse("5.8.0.0/16\n"))
+	t.Cleanup(func() { georanges.SetCurrent(nil) })
+
+	for _, off := range []bool{false, true} {
+		cfg := config.Default()
+		cfg.AdaptiveRoute.Enabled = true
+		cfg.AdaptiveRoute.DisableRussianExclusion = off
+		if err := cfg.Save(path); err != nil {
+			t.Fatal(err)
+		}
+		out, err := explainNow(context.Background(), "5.8.1.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if off {
+			mustNotHave(t, out, "российский диапазон")
+		} else {
+			mustHave(t, out, "Итог: напрямую: российский диапазон (5.8.0.0/16)")
+		}
+	}
 }

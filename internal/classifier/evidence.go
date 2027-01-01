@@ -53,8 +53,22 @@ func waiting(f Flow) bool {
 // request. At least two replies: with one -- the SYN-ACK -- the reset came from
 // the client, which is how every program that races several connections drops
 // the losers, and says nothing about the address.
+//
+// And replies that add up to a multiple of four, as TCP headers do whatever
+// their options, timestamps or none, a reset included. A server that will not
+// have the client answers its hello with a TLS alert, seven bytes, and hangs
+// up; when a reset follows, that weighs less than bare packets "would" -- the
+// reset has no timestamps, and on a connection without them (Windows asks for
+// none) no packet has -- and silent takes it for nothing at all. A server that
+// works was promoted as one cut off by a filter.
+//
+// The other way it errs on the side of leaving the address alone: replies
+// that are not all TCP headers, an ICMP error counted into the same entry for
+// one, may make an odd weight of a reset that a filter did send. Only here:
+// everywhere else silent is also what sorts a connection into one pass or
+// another, and narrowing it there moves connections between them.
 func resetUnanswered(f Flow) bool {
-	return f.TCPState == "CLOSE" && f.RP >= 2 && asked(f) && silent(f)
+	return f.TCPState == "CLOSE" && f.RP >= 2 && asked(f) && silent(f) && received(f)%4 == 0
 }
 
 // viaTunnel reports whether f went through the tunnel: our REDIRECT sends it to

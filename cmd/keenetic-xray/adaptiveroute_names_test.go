@@ -163,7 +163,7 @@ func TestHandler_PassesNamesOn(t *testing.T) {
 	r.h.names.known.Store(&map[string]bool{"tls.example": true, "example.com": true})
 	r.feed(clientHelloPacket("tls.example", 443), tcpSnap())
 	r.feed(rawTCPv4(testClient, testServer, 54322, 80, 1, nil, []byte("GET / HTTP/1.1\r\nHost: http.example\r\n\r\n")), tcpSnap())
-	r.feed(quicPacket(l7snitest.RFC9001ClientInitial()), quicSnap(config.L7SNIQUICObserve))
+	r.feed(quicPacket(l7snitest.RFC9001ClientInitial()), quicSnap(config.L7SNIQUICAct))
 	for sport, want := range map[uint]string{54321: "tls.example", 54322: "http.example", 52000: "example.com"} {
 		if name, from := r.h.names.of(flowTo(testServer, sport)); name != want || from != classifier.NameAsked {
 			t.Errorf("port %d: %q, %v, want %q", sport, name, from, want)
@@ -177,6 +177,36 @@ func TestHandler_PassesNamesOn(t *testing.T) {
 			}
 		default:
 			t.Errorf("not heard of %+v", want)
+		}
+	}
+}
+
+// Except for QUIC that is only being watched: "nothing gets redirected" holds for
+// a site that is remembered as blocked, too. Its name was passed on, and the
+// address went into the redirect set (2027-01-01). What the connection is for
+// stays known, a check of the direct path needs that.
+func TestHandler_QUICObserveKeepsNamesToItself(t *testing.T) {
+	for name, snap := range map[string]l7sniSnapshot{
+		"observe":                     quicSnap(config.L7SNIQUICObserve),
+		"observe, on a routes list":   quicSnap(config.L7SNIQUICObserve, "example.com"),
+		"act without adaptive routes": {quic: config.L7SNIQUICAct},
+	} {
+		r := newRig(t)
+		r.h.names = newHostNames()
+		r.h.now = time.Now
+		r.h.names.known.Store(&map[string]bool{"example.com": true})
+		r.feed(quicPacket(l7snitest.RFC9001ClientInitial()), snap)
+		if r.count(statQUICName) != 1 {
+			t.Fatalf("%s: setup: %d names seen, want 1", name, r.count(statQUICName))
+		}
+		select {
+		case got := <-r.h.names.heard:
+			t.Errorf("%s: passed on %+v, which redirects the address", name, got)
+		default:
+		}
+		f := flowOf("udp", testClient, testServer, 52000, 443)
+		if got, from := r.h.names.of(f); got != "example.com" || from != classifier.NameAsked {
+			t.Errorf("%s: the connection is for %q, %v, want example.com as asked", name, got, from)
 		}
 	}
 }

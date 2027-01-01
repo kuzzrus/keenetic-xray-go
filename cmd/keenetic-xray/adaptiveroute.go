@@ -638,7 +638,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 		}
 		sites.tick(ctx, clsCfg, state, lanIface, now, logf)
 
-		flows, err := classifier.ScanConntrack("")
+		flows, err := classifier.ScanWebConntrack("")
 		if err != nil {
 			logf("adaptive-route: conntrack scan failed: %v", err)
 			continue

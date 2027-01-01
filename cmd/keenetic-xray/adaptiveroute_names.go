@@ -67,9 +67,17 @@ func newHostNames() *hostNames {
 	return &hostNames{seen: map[string]addressNames{}, heard: make(chan classifier.Heard, 64)}
 }
 
-// saw notes that f has asked for name.
+// saw notes that f has asked for name, and passes it on: if the site is remembered
+// as blocked, the address goes into the redirect set.
 func (h *hostNames) saw(f classifier.Flow, name string, now time.Time) {
 	h.tell(classifier.Heard{Name: name, Addrs: []string{f.Dst}, Flow: f})
+	h.noted(f, name, now)
+}
+
+// noted is saw for a capture that only watches. The name is there for whoever
+// asks what the connection is for, such as a check of the direct path, and
+// nothing else comes of it.
+func (h *hostNames) noted(f classifier.Flow, name string, now time.Time) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	a := h.address(f.Dst, now)

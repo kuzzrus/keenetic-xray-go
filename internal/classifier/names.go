@@ -178,9 +178,11 @@ func ClrNamed(cfg *Config, state *State, h Heard, now time.Time) []Action {
 			actions = append(actions, Action{Kind: ActionAddIP, IP: dst, TTL: cfg.ProvenTTL, Flow: h.Flow, Tier: TierNamed, Reason: ReasonKnownName, Name: h.Name})
 		}
 	}
-	if h.Flow.SPort != 0 && h.Flow.L4Proto == 6 {
+	if h.Flow.SPort != 0 && h.Flow.L4Proto == 6 && fromLAN(cfg, h.Flow.Src) {
 		// Too late for this connection, which is on its way already. It would
-		// only get stuck.
+		// only get stuck. Not one from outside the LAN, a guest network's say:
+		// the next one from there is not redirected either (the rule goes by
+		// the interface), so it would be torn down for nothing, every time.
 		if _, tier := state.tierOf(h.Flow.Dst, now); tier != "" {
 			actions = append(actions, state.tear(h.Flow))
 		}

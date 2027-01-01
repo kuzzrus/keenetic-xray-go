@@ -55,6 +55,10 @@ type l7sniSnapshot struct {
 	enabled bool
 	ttl     time.Duration
 
+	// lan is the network whose clients the redirect serves, nil while nobody
+	// has found it out (servedLAN).
+	lan *lanSeen
+
 	// The names a match is looked for in: domains is what this config's own lists
 	// routed into our xray hold; native is what the router's own DNS-routing lists
 	// (domain-listN, the ones set up in its web interface) routed into it hold,
@@ -141,6 +145,7 @@ func l7sniLoadSnapshot() l7sniSnapshot {
 		return l7sniSnapshot{quic: config.L7SNIQUICOff}
 	}
 	snap := l7sniSnapshot{
+		lan:     servedLAN.Load(),
 		enabled: l7sniEnabled(cfg),
 		ttl:     cfg.AdaptiveRoute.EffectiveOKTTL(),
 		domains: l7sniDomainsFrom(cfg),
@@ -379,6 +384,18 @@ func (h *l7sniHandler) handleQUIC(ctx context.Context, src, dst [4]byte, sport, 
 // which is redirected. It reports whether the address was redirected.
 func (h *l7sniHandler) redirectMatch(ctx context.Context, proto, host string, src, dst [4]byte, sport, dport uint16, previousHost string, shared bool, snap l7sniSnapshot, logf func(string, ...any)) bool {
 	dstIP := net.IP(dst[:]).String()
+	if !snap.lan.serves(net.IP(src[:])) {
+		// The capture rule is for everything that leaves by the WAN, the
+		// redirect for what comes in by the LAN interface. A client of the
+		// guest network, or of a second segment, would have its connection
+		// torn down here and make the next one the same way as this one,
+		// directly, for as long as it tried.
+		if l7sniShouldLogExcluded("unserved "+net.IP(src[:]).String(), h.now()) {
+			logf("l7sni: %s -> %s:%d matched a routes list, but the client %s is not in the LAN that adaptive routing serves (%s) -- left alone",
+				host, dstIP, dport, net.IP(src[:]), snap.lan.subnet)
+		}
+		return false
+	}
 	if l7sniBlockedByExclusion(snap, host, dstIP, uint(dport), h.now(), logf) {
 		return false
 	}

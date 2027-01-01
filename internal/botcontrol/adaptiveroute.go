@@ -44,8 +44,8 @@ var susaninConfiguredFn = func(ctx context.Context) bool {
 // adaptiveRouteLAN mirrors cmd/keenetic-xray/adaptiveroute.go's own
 // unexported helper of the same name: resolves the LAN interface (real
 // kernel device name) and client subnet (cfg.AdaptiveRoute.LANSubnet
-// verbatim if set, else a /24 derived from the router's own detected LAN
-// IP). Duplicated rather than shared -- that command lives in package
+// verbatim if set, else the network of the router's own detected LAN IP,
+// keenetic.LANSubnet). Duplicated rather than shared -- that command lives in package
 // main, so its helpers aren't importable from here. Keep the two in
 // sync if the derivation logic ever changes.
 func adaptiveRouteLAN(ctx context.Context, cfg *config.Config) (iface string, subnet *net.IPNet, err error) {
@@ -68,8 +68,7 @@ func adaptiveRouteLAN(ctx context.Context, cfg *config.Config) (iface string, su
 	if v4 == nil {
 		return "", nil, fmt.Errorf("LAN IP %q: не IPv4", ip)
 	}
-	mask := net.CIDRMask(24, 32)
-	return iface, &net.IPNet{IP: v4.Mask(mask), Mask: mask}, nil
+	return iface, keenetic.LANSubnet(v4), nil
 }
 
 // The parts of the adrt_show answer that the bot's screen looks for

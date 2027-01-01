@@ -711,11 +711,10 @@ type AdaptiveRouteConfig struct {
 	Port    int  `json:"port,omitempty"` // xray dokodemo-door inbound port; 0 -> DefaultAdaptiveRoutePort
 
 	// LANSubnet overrides the auto-detected LAN client subnet (CIDR,
-	// e.g. "192.168.1.0/24"). "" -> derive a /24 around the router's own
-	// detected LAN IP (keenetic.LANIP) -- right for the overwhelming
-	// majority of Keenetic home-router setups, but a real assumption,
-	// not a guarantee; set this explicitly when it's wrong for a given
-	// router.
+	// e.g. "192.168.1.0/24"). "" -> the network of the router's own
+	// detected LAN IP (keenetic.LANIP) with the mask the kernel has for
+	// it (keenetic.LANSubnet; a /24 where that cannot be found). Set this
+	// explicitly when the clients to watch are not that network.
 	LANSubnet string `json:"lan_subnet,omitempty"`
 
 	// OKTTLHours overrides how long a destination the classifier has

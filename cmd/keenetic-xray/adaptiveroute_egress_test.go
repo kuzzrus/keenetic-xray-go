@@ -1,0 +1,176 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/kuzzrus/keenetic-xray-go/internal/config"
+	"github.com/kuzzrus/keenetic-xray-go/internal/xrayctl"
+)
+
+// dialCounter is a SOCKS port that hangs up on everybody: a probe of it fails,
+// and shows in dials.
+func dialCounter(t *testing.T) (cfg *config.Config, dials *atomic.Int64) {
+	t.Helper()
+	t.Cleanup(xrayctl.ForgetLiveProbe)
+	xrayctl.ForgetLiveProbe()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	dials = &atomic.Int64{}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			dials.Add(1)
+			c.Close()
+		}
+	}()
+	cfg = config.Default()
+	cfg.Failover.SOCKSPort = ln.Addr().(*net.TCPAddr).Port
+	cfg.Failover.HealthCheckURL = "http://example.invalid/"
+	cfg.Failover.HealthCheckFallbackURLs = nil
+	cfg.Failover.CheckRetries = 0
+	return cfg, dials
+}
+
+func awaitSignal(t *testing.T, c <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-c:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+// The probe of a tunnel that is going down takes many seconds, and used to be
+// made by the classify loop itself. The loop is only told when the answer is
+// there, and takes it without asking anybody.
+func TestEgressWatch_TheLoopDoesNotWaitForTheProbe(t *testing.T) {
+	cfg, dials := dialCounter(t)
+	dead := errors.New("the tunnel is down")
+	asking, answer := make(chan struct{}, 8), make(chan error)
+	w := startEgressWatch(context.Background(), 5*time.Millisecond, func(ctx context.Context) (error, bool) {
+		asking <- struct{}{}
+		select {
+		case err := <-answer:
+			return err, true
+		case <-ctx.Done():
+			return ctx.Err(), true
+		}
+	})
+	defer w.Stop()
+
+	awaitSignal(t, asking, "the first question")
+	select {
+	case <-w.C:
+		t.Fatal("the loop was woken while the question was still under way")
+	case <-time.After(50 * time.Millisecond): // the loop goes on classifying meanwhile
+	}
+
+	answer <- dead
+	awaitSignal(t, w.C, "the answer")
+	if err := liveEgress(context.Background(), cfg); !errors.Is(err, dead) {
+		t.Errorf("liveEgress = %v, want the answer of the watch", err)
+	}
+	if n := dials.Load(); n != 0 {
+		t.Errorf("%d connection(s) made by the loop itself, want none: the answer was there", n)
+	}
+
+	// Taken once. Anybody who asks without having been told makes the probe.
+	if err := liveEgress(context.Background(), cfg); err == nil || errors.Is(err, dead) {
+		t.Errorf("a second liveEgress = %v, want a probe of its own that fails", err)
+	}
+	if dials.Load() == 0 {
+		t.Error("nothing was probed although no answer was waiting")
+	}
+
+	awaitSignal(t, asking, "the next question")
+	answer <- nil
+	awaitSignal(t, w.C, "the next answer")
+	if err := liveEgress(context.Background(), cfg); err != nil {
+		t.Errorf("after the tunnel came back: %v", err)
+	}
+}
+
+// With adaptive routing off there is nothing to ask, and nobody is woken.
+func TestEgressWatch_NothingToLookAfter(t *testing.T) {
+	asked := make(chan struct{}, 64)
+	w := startEgressWatch(context.Background(), time.Millisecond, func(context.Context) (error, bool) {
+		asked <- struct{}{}
+		return nil, false
+	})
+	defer w.Stop()
+	for i := 0; i < 3; i++ {
+		awaitSignal(t, asked, "a question")
+	}
+	select {
+	case <-w.C:
+		t.Error("the loop was woken for nothing")
+	default:
+	}
+}
+
+// An answer that the loop comes for late says nothing about now.
+func TestEgressWatch_AnOldAnswerIsNotTaken(t *testing.T) {
+	cfg, dials := dialCounter(t)
+	once := make(chan struct{}, 1)
+	once <- struct{}{}
+	w := startEgressWatch(context.Background(), time.Millisecond, func(ctx context.Context) (error, bool) {
+		select {
+		case <-once:
+			return nil, true // "works"
+		case <-ctx.Done():
+			return nil, false
+		}
+	})
+	defer w.Stop()
+	awaitSignal(t, w.C, "the answer")
+	w.mu.Lock()
+	w.at = time.Now().Add(-2 * healthCheckInterval)
+	w.mu.Unlock()
+	if err := liveEgress(context.Background(), cfg); err == nil {
+		t.Error("an answer from long ago was taken for the state of the tunnel")
+	}
+	if dials.Load() == 0 {
+		t.Error("nothing was probed")
+	}
+}
+
+// A daemon that stops does not leave the question behind, and a probe cut
+// short by the stop is not an answer.
+func TestEgressWatch_Stop(t *testing.T) {
+	cfg, dials := dialCounter(t)
+	asking := make(chan struct{}, 1)
+	w := startEgressWatch(context.Background(), time.Millisecond, func(ctx context.Context) (error, bool) {
+		select {
+		case asking <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		return ctx.Err(), true
+	})
+	awaitSignal(t, asking, "the question")
+	stopped := make(chan struct{})
+	go func() { w.Stop(); close(stopped) }()
+	awaitSignal(t, stopped, "the stop")
+	select {
+	case <-w.C:
+		t.Error("the cut-short probe was handed on as an answer")
+	default:
+	}
+	if watchedEgress.Load() != nil {
+		t.Error("the stopped watch is still the one that answers")
+	}
+	if err := liveEgress(context.Background(), cfg); err == nil || dials.Load() == 0 {
+		t.Errorf("after the stop: %v, %d dial(s); want a probe of its own", err, dials.Load())
+	}
+}

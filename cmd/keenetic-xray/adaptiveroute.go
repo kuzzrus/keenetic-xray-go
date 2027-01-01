@@ -398,9 +398,11 @@ func adaptiveRouteFlush() error {
 // adaptiveRouteLAN resolves the LAN interface (real kernel device name,
 // for the REDIRECT rule's -i match) and client subnet (for the
 // classifier's from-LAN check). The subnet is cfg.AdaptiveRoute.LANSubnet
-// verbatim if set, else a /24 derived from the router's own detected LAN
-// IP -- see AdaptiveRouteConfig's doc comment for why that default is
-// reasonable but not a guarantee.
+// verbatim if set, else the network of the router's own detected LAN IP
+// with the mask the kernel has for it (keenetic.LANSubnet). It used to be
+// a /24 around that address whatever the mask: the clients of a wider
+// network that were outside it got redirected without anybody watching
+// how their connections fared.
 func adaptiveRouteLAN(ctx context.Context, cfg *config.Config) (iface string, subnet *net.IPNet, err error) {
 	iface, err = keenetic.LANInterfaceOSName(ctx)
 	if err != nil {
@@ -411,6 +413,7 @@ func adaptiveRouteLAN(ctx context.Context, cfg *config.Config) (iface string, su
 		if perr != nil {
 			return "", nil, fmt.Errorf("lan_subnet %q: %w", cfg.AdaptiveRoute.LANSubnet, perr)
 		}
+		servedLAN.Store(&lanSeen{iface: iface, subnet: n})
 		return iface, n, nil
 	}
 	ip, err := keenetic.LANIP(ctx, cfg.Proxy0.LANIP)
@@ -421,9 +424,34 @@ func adaptiveRouteLAN(ctx context.Context, cfg *config.Config) (iface string, su
 	if v4 == nil {
 		return "", nil, fmt.Errorf("LAN IP %q: не IPv4", ip)
 	}
-	mask := net.CIDRMask(24, 32)
-	return iface, &net.IPNet{IP: v4.Mask(mask), Mask: mask}, nil
+	subnet = keenetic.LANSubnet(v4)
+	servedLAN.Store(&lanSeen{iface: iface, subnet: subnet})
+	return iface, subnet, nil
 }
+
+// lanSeen is the home network as adaptiveRouteLAN last found it.
+type lanSeen struct {
+	iface  string
+	subnet *net.IPNet
+}
+
+// servedLAN is the latest of them. The reconcile loop asks every two minutes
+// and whenever the router reports a change of its interfaces, so this is how
+// the classifier and the L7 capture, which asked once at their start, come to
+// hear that the LAN has another address or another mask now: they used to
+// look at the old network until the daemon was restarted.
+var servedLAN atomic.Pointer[lanSeen]
+
+// is reports whether l is this interface and this network.
+func (l *lanSeen) is(iface string, subnet *net.IPNet) bool {
+	return l.iface == iface && l.subnet.String() == subnet.String()
+}
+
+// serves reports whether the redirect applies to what src sends: the rule is
+// for the LAN interface alone, so a guest network or a second segment is not
+// served, and neither is the classifier looking at their connections. With
+// nothing known yet everybody is taken for served, as before.
+func (l *lanSeen) serves(src net.IP) bool { return l == nil || l.subnet.Contains(src) }
 
 // applyAdaptiveRouteAtStartup brings up Susanin Phase 2's dataplane
 // (ipset + REDIRECT) when the daemon starts, same best-effort pattern as
@@ -482,12 +510,11 @@ func applyAdaptiveRouteAtStartup(cfg *config.Config, logf func(string, ...any)) 
 // Runs on its own ticker, independent of routerReconcileLoop's 2-minute
 // cadence -- this needs to run every couple of seconds to mean anything.
 //
-// LAN subnet/interface are resolved once, on the first tick after the
-// feature is (re-)found enabled, and kept for the rest of this process's
-// life -- a real LAN topology change mid-run is rare enough that picking
-// it up on the next daemon restart (which happens for plenty of other
-// reasons already) is an acceptable simplification over re-resolving on
-// every single tick.
+// LAN subnet/interface are resolved on the first tick after the feature
+// is (re-)found enabled. Resolving them again on every tick would cost an
+// ndmc call twice a second; the reconcile loop does that every two minutes
+// and on a change of the router's interfaces anyway, and what it finds is
+// taken over here (servedLAN).
 func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 	statePath := adaptiveRouteStatePath()
 	state := loadAdaptiveState(statePath, adaptiveRouteResetMarkerPath(), func() error {
@@ -519,7 +546,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 	defer t.Stop()
 	save := time.NewTicker(5 * time.Minute)
 	defer save.Stop()
-	health := time.NewTicker(healthCheckInterval)
+	health := watchEgress(ctx) // asks on a goroutine of its own; here only the answer is acted on
 	defer health.Stop()
 	summary := time.NewTicker(adaptiveSummaryInterval)
 	defer summary.Stop()
@@ -595,14 +622,17 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 			clsCfg, lanIface = &c, iface
 			logf("adaptive-route: classifier started (LAN subnet %s)", subnet)
 		}
-		// Re-applied every tick, unlike LANSubnets above (resolved once
-		// -- a real topology change is rare enough to just wait for the
-		// next restart, per that block's own comment): OKTTL is meant to
+		// Re-applied every tick. The LAN first, when the reconcile loop
+		// has found another one than this loop started with. OKTTL is meant to
 		// be live-tunable from the bot's TTL buttons, and cfg itself is
 		// already checked for changes above on every tick anyway, so this
 		// is free and makes a changed setting apply within one tick
 		// instead of needing clsCfg rebuilt (which only happens on
 		// AdaptiveRoute.Enabled going false then true again).
+		if lan := servedLAN.Load(); lan != nil && !lan.is(lanIface, clsCfg.LANSubnets[0]) {
+			logf("adaptive-route: the LAN is %s on %s now (was %s on %s)", lan.subnet, lan.iface, clsCfg.LANSubnets[0], lanIface)
+			clsCfg.LANSubnets, lanIface = []*net.IPNet{lan.subnet}, lan.iface
+		}
 		clsCfg.RedirectPort = uint(cfg.AdaptiveRoute.EffectivePort())
 		clsCfg.OKTTL = cfg.AdaptiveRoute.EffectiveOKTTL()
 		clsCfg.BlockThreshold = cfg.AdaptiveRoute.EffectiveBlockThreshold()
@@ -702,9 +732,10 @@ func loadAdaptiveState(statePath, markerPath string, flushSet func() error, logf
 	return classifier.NewState()
 }
 
-// liveEgress says whether the tunnel works right now: the failover daemon's
-// last result while it is fresh, a probe of our own otherwise.
-func liveEgress(ctx context.Context, cfg *config.Config) error {
+// probeEgress finds out whether the tunnel works right now: the failover
+// daemon's last result while it is fresh, a probe of our own otherwise. That
+// one may take ten seconds, see liveEgress for who waits for it.
+func probeEgress(ctx context.Context, cfg *config.Config) error {
 	if err, ok := xrayctl.RecentLiveProbe(sharedProbeMaxAge); ok {
 		return err
 	}

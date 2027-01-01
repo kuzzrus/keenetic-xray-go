@@ -401,6 +401,17 @@ func TestClrNamed_TheConnectionIsOnItsWay(t *testing.T) {
 	s.wantNothing(ClrNamed(s.cfg, s.state, heard, s.now), "this address works, so the connection does")
 }
 
+// The capture sees the connections of the guest network as well, but the
+// redirect is for the LAN interface: one of those made again goes the same way.
+func TestClrNamed_AConnectionThatTheRedirectDoesNotServe(t *testing.T) {
+	s := newNamesSim(t)
+	s.known(site1)
+	guest := Flow{L4Proto: 6, Proto: "tcp", Src: "10.1.30.7", Dst: newAddr, SPort: 43000, DPort: 443}
+	heard := Heard{Name: site1, Addrs: []string{newAddr}, Flow: guest}
+	wantKinds(t, "the address is still the site's", ClrNamed(s.cfg, s.state, heard, s.now), "+"+newAddr+" named/known-name")
+	s.wantNothing(ClrNamed(s.cfg, s.state, heard, s.now), "and its connection is left alone")
+}
+
 // --- the operator's list ---
 
 func TestExcludedNames(t *testing.T) {

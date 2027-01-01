@@ -80,8 +80,9 @@ func viaTunnel(cfg *Config, f Flow) bool {
 }
 
 // maxLookGap caps how much waiting one look can add: the loop shares its
-// goroutine with health probes that can hold it for many seconds, and stands
-// still while the redirect is failed open.
+// goroutine with the changes of rules that a fail-open and the way back from
+// it take, which can hold it for many seconds, and stands still while the
+// redirect is failed open.
 const maxLookGap = time.Second
 
 // look compares the web connections from the LAN with what conntrack showed of

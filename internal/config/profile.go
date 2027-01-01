@@ -7,7 +7,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -1162,6 +1164,11 @@ const CurrentSchemaVersion = 1
 
 // Config is the full persisted /opt/etc/keenetic-xray/config.json shape.
 type Config struct {
+	// loaded is what the file looked like when Load read this config from
+	// it, or Save last wrote it: how Save tells that somebody else has
+	// changed the file meanwhile. No part of the config, and not in its JSON.
+	loaded loadedFile
+
 	// SchemaVersion is 0 in any file written before this field existed;
 	// migrateConfig treats 0 as "the pre-versioning shape".
 	SchemaVersion int           `json:"schema_version,omitempty"`
@@ -1580,15 +1587,18 @@ func Default() *Config {
 // treat "not configured yet" as ordinary state instead of special-casing
 // os.IsNotExist everywhere.
 func Load(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
+	data, info, err := readWithInfo(path)
 	if os.IsNotExist(err) {
-		return Default(), nil
+		cfg := Default()
+		cfg.loaded = loadedFile{path: absPath(path)}
+		return cfg, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
 
 	cfg := Default()
+	cfg.loaded = sawFile(path, info)
 	cfg.SchemaVersion = 0 // Default() sets nothing; a file without the field is v0
 	if err := json.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", path, err)
@@ -1610,11 +1620,90 @@ func migrateConfig(c *Config) {
 	c.SchemaVersion = CurrentSchemaVersion
 }
 
+// loadedFile is a config file as one reader saw it: which file it was, and
+// what was in it as far as that shows from outside. Plain values, so that two
+// configs read from one file that nobody touched in between are still equal.
+type loadedFile struct {
+	path     string // absolute; "" for a config that was not read from a file
+	exists   bool   // false: there was no file at path
+	dev, ino uint64 // which file; 0 where the system does not say (see fileID)
+	size     int64
+	modNano  int64
+}
+
+func sawFile(path string, info os.FileInfo) loadedFile {
+	dev, ino := fileID(info)
+	return loadedFile{path: absPath(path), exists: true, dev: dev, ino: ino, size: info.Size(), modNano: info.ModTime().UnixNano()}
+}
+
+// ErrChangedMeanwhile is Save's refusal to replace a config file that another
+// command has changed since this one read it.
+var ErrChangedMeanwhile = errors.New("config.json was changed by another command after this one read it: nothing is written, run the command again")
+
+// errLockBusy: somebody has held the lock for all of lockWait.
+var errLockBusy = errors.New("config.json is being written by another command")
+
+// How long Save waits for another save to be through, and how often it looks.
+// A save holds the lock for the time of one write.
+const (
+	lockWait = 5 * time.Second
+	lockPoll = 20 * time.Millisecond
+)
+
+func absPath(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return filepath.Clean(path)
+}
+
+// readWithInfo reads the file at path, and says what that very file looks
+// like: both from one descriptor, so that a save in between cannot give the
+// contents of one file and the looks of another.
+func readWithInfo(path string) ([]byte, os.FileInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	data, err := io.ReadAll(f)
+	return data, info, err
+}
+
+// changedSince reports whether the file at seen.path is another one than seen,
+// or has been written to since: Save replaces the file, and an editor may
+// write into it.
+func changedSince(seen loadedFile) bool {
+	info, err := os.Stat(seen.path)
+	switch {
+	case os.IsNotExist(err):
+		return seen.exists
+	case err != nil:
+		return false // cannot tell; the write below will say what is wrong
+	}
+	return sawFile(seen.path, info) != seen
+}
+
 // Save writes the config as indented JSON to path with 0600 permissions
 // (it may hold a subscription URL and WG keys). The write is atomic:
 // data goes to a temp file in the same directory, then os.Rename swaps it
 // in -- so a power loss on a router mid-write leaves the old config
 // intact instead of a truncated one the daemon can't parse.
+//
+// Every command that changes the config reads it, changes its copy and saves
+// the copy whole; the CLI, the bot's handler and the daemon's own jobs each
+// have one. Two of them at once used to mean that the later save undid the
+// earlier one without a word: a profile added over SSH was gone after the
+// next tap in the bot. So a config that Load read from path is only written
+// back over the file it was read from: if the file has been replaced or
+// written to since, Save returns ErrChangedMeanwhile and leaves it alone.
+// The look and the replacement happen under a lock, so that two saves cannot
+// both find the file as they left it. A config that was not read from path --
+// a new one, or one read elsewhere -- is written as before.
 func (c *Config) Save(path string) error {
 	if err := c.Validate(); err != nil {
 		return fmt.Errorf("refusing to save invalid config: %w", err)
@@ -1631,6 +1720,16 @@ func (c *Config) Save(path string) error {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("creating config directory: %w", err)
 		}
+	}
+
+	unlock, err := lockFile(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	abs := absPath(path)
+	if c.loaded.path == abs && changedSince(c.loaded) {
+		return ErrChangedMeanwhile
 	}
 
 	tmp, err := os.CreateTemp(dir, ".config-*.json.tmp")
@@ -1657,6 +1756,11 @@ func (c *Config) Save(path string) error {
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		return fmt.Errorf("replacing config: %w", err)
+	}
+	// What this config is the contents of now, for its next save. Still under
+	// the lock: nobody has replaced the file since the rename.
+	if info, err := os.Stat(path); err == nil {
+		c.loaded = sawFile(path, info)
 	}
 	return nil
 }

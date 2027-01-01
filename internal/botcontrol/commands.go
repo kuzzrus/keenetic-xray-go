@@ -288,6 +288,12 @@ func (h *RouterHandler) adoptReloadedConfig() {
 // now, so that adoptReloadedConfig can tell this write from somebody else's.
 func (h *RouterHandler) saveConfig() error {
 	if err := h.Config.Save(h.ConfigPath); err != nil {
+		if errors.Is(err, config.ErrChangedMeanwhile) {
+			// Somebody saved between the start of this command and now. The
+			// next command reads the file again (adoptReloadedConfig), and
+			// what this one changed in memory goes with the old copy.
+			return fmt.Errorf("настройки только что изменила другая команда (по SSH или сам демон) — эта ничего не записала, повторите её: %w", err)
+		}
 		return err
 	}
 	if now, err := os.Stat(h.ConfigPath); err == nil {

@@ -2156,7 +2156,8 @@ func RedactURL(u string) string { return redactURLPath(u) }
 // redactURLPath keeps scheme://host of a URL but replaces the path and
 // query with "/<redacted>" -- a DoH URL's path segment is often a
 // per-client token. A name and a password before the host go as well:
-// `https://user:pass@host/sub` used to keep both.
+// `https://user:pass@host/sub` used to keep both. Where there is no host to
+// keep, nothing of what follows the scheme is.
 func redactURLPath(u string) string {
 	scheme := ""
 	rest := u
@@ -2172,7 +2173,10 @@ func redactURLPath(u string) string {
 		host = host[i+1:]
 	}
 	if host == "" {
-		return u
+		if rest == "" {
+			return u
+		}
+		return scheme + "<redacted>"
 	}
 	return scheme + host + "/<redacted>"
 }

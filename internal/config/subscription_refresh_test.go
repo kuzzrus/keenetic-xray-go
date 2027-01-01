@@ -108,4 +108,16 @@ func TestRedactURL(t *testing.T) {
 			t.Errorf("RedactURL(%q) = %q", u, got)
 		}
 	}
+	// With no host there is nothing to keep: what follows is what is hidden,
+	// and it used to be given back whole.
+	for u, want := range map[string]string{
+		"https://user:pa55@/sub/TOKEN": "https://<redacted>",
+		"https:///sub/TOKEN":           "https://<redacted>",
+		"https://":                     "https://",
+		"":                             "",
+	} {
+		if got := RedactURL(u); got != want {
+			t.Errorf("RedactURL(%q) = %q, want %q", u, got, want)
+		}
+	}
 }

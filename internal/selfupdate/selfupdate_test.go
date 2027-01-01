@@ -397,6 +397,7 @@ func TestRollback_ChecksumVerified(t *testing.T) {
 		{"a release from before the sums, a page in place of the list", older, "<html><body>Sign in to continue</body></html>\n", true, false},
 		{"a release from before the sums, a list that was cut", older, other + goodSum[:40] + "\n", true, false},
 		{"a release from before the sums, a line for it that is no sum", older, other + goodSum + "  " + path.Base(older.IPKURL) + " extra\n", true, false},
+		{"a release from before the sums, a sum of nothing", older, other + goodSum + " *\n", true, false},
 		// Not the same as "has no line": that it cannot be fetched may be
 		// somebody's doing, and then the package is theirs too.
 		{"a release from before the sums, checksums.txt cannot be had", older, unreachable, true, false},
@@ -551,5 +552,73 @@ func TestClearMarkerOf_LeavesTheMarkerOfALaterUpdate(t *testing.T) {
 	}
 	if err := ClearMarkerOf(path, later); err != nil {
 		t.Errorf("with no marker: %v", err)
+	}
+}
+
+// An update that installed nothing puts back the marker it found. Whose the
+// marker is by then is looked at and acted on in one go, and only a marker
+// that is the update's own is replaced.
+func TestReplaceMarkerOf(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "self-update.json")
+	at := time.Now().Truncate(time.Second)
+	before := Marker{PrevVersion: "1.0.0", IPKURL: "https://h/a.ipk", Arch: "aarch64-3.10", StartedAt: at.Add(-time.Hour)}
+	mine := Marker{PrevVersion: "1.0.1", IPKURL: "https://h/b.ipk", Arch: "aarch64-3.10", StartedAt: at}
+	later := Marker{PrevVersion: "1.0.2", IPKURL: "https://h/c.ipk", Arch: "aarch64-3.10", StartedAt: at.Add(time.Minute)}
+	version := func() string {
+		m, _ := ReadMarker(path)
+		return m.PrevVersion
+	}
+
+	writeMarkerT(t, path, mine)
+	if err := ReplaceMarkerOf(path, mine, &before); err != nil || version() != "1.0.0" {
+		t.Errorf("its own marker: %v, and the marker is of %q; want the one from before put back", err, version())
+	}
+	writeMarkerT(t, path, later)
+	if err := ReplaceMarkerOf(path, mine, &before); err != nil || version() != "1.0.2" {
+		t.Errorf("the marker of a later update: %v, and the marker is of %q; want it left", err, version())
+	}
+	// One that cannot be read is nobody's to replace or to remove.
+	if err := writeRaw(path, "{ half a marker"); err != nil {
+		t.Fatal(err)
+	}
+	for _, with := range []*Marker{&before, nil} {
+		if err := ReplaceMarkerOf(path, mine, with); err != nil {
+			t.Error(err)
+		}
+		if b, _ := os.ReadFile(path); string(b) != "{ half a marker" {
+			t.Errorf("a marker that cannot be read became %q", b)
+		}
+	}
+	// With none there, the one from before is put back all the same.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReplaceMarkerOf(path, mine, &before); err != nil || version() != "1.0.0" {
+		t.Errorf("with no marker: %v, and the marker is of %q", err, version())
+	}
+}
+
+// A rollback clears the marker it went by. "Update" pressed while it was at it
+// has written another, and that one stays.
+func TestRollback_LeavesTheMarkerOfAnUpdateBegunMeanwhile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "self-update.json")
+	m := Marker{PrevVersion: "0.26.6", IPKURL: "https://host/keenetic-xray_0.26.6-1_aarch64-3.10.ipk", Arch: "aarch64-3.10", StartedAt: time.Now().Add(-time.Minute)}
+	writeMarkerT(t, path, m)
+	later := Marker{PrevVersion: "0.27.0", IPKURL: "https://host/keenetic-xray_0.27.0-1_aarch64-3.10.ipk", Arch: "aarch64-3.10", StartedAt: time.Now()}
+	err := Rollback(context.Background(), path, RollbackOptions{
+		DownloadPath: filepath.Join(t.TempDir(), "rb.ipk"),
+		Fetch: func(_ context.Context, url, dest string) error {
+			if url == ChecksumsURL(m.PrevVersion) {
+				return writeRaw(dest, strings.Repeat("a", 64)+"  keenetic-xray_0.26.6_linux_arm64.tar.gz\n")
+			}
+			return writeRaw(dest, "ipk-bytes")
+		},
+		OpkgInstall: func(context.Context, string) error { return WriteMarker(path, later) },
+	})
+	if err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	if now, ok := ReadMarker(path); !ok || now.PrevVersion != "0.27.0" {
+		t.Errorf("the marker of the update begun meanwhile: %+v, there %v; want it left", now, ok)
 	}
 }

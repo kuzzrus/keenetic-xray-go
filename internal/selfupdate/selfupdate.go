@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/diskspace"
@@ -64,7 +65,17 @@ func (m Marker) From() string {
 
 // WriteMarker saves m atomically (0644 -- it holds no secrets, only a
 // public release URL).
-func WriteMarker(path string, m Marker) error { return writeJSON(path, m) }
+func WriteMarker(path string, m Marker) error {
+	markerMu.Lock()
+	defer markerMu.Unlock()
+	return writeJSON(path, m)
+}
+
+// markerMu is held from looking whose the marker is to replacing or removing
+// it. Those who do both are in one process, the daemon: the bot's update, and
+// the watch of the update before it. Between the look and the removal the
+// other one's marker could come in, and went.
+var markerMu sync.Mutex
 
 func writeJSON(path string, v any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -97,9 +108,26 @@ func ReadMarker(path string) (m Marker, ok bool) {
 // ClearMarkerOf removes the marker if it is still m's: that of the update which
 // began when m says. "Update" may have been pressed again since m was read, and
 // the marker that is there then is that update's, with the way back it names.
-func ClearMarkerOf(path string, m Marker) error {
-	if now, ok := ReadMarker(path); ok && !now.StartedAt.Equal(m.StartedAt) {
+func ClearMarkerOf(path string, m Marker) error { return ReplaceMarkerOf(path, m, nil) }
+
+// ReplaceMarkerOf puts with in the place of m's marker, or nothing for nil: the
+// marker an update found when it began, put back when it has installed
+// nothing. A marker that is not m's by now is left as it is, and so is one
+// that cannot be read: whose that is, there is no telling.
+func ReplaceMarkerOf(path string, m Marker, with *Marker) error {
+	markerMu.Lock()
+	defer markerMu.Unlock()
+	b, err := os.ReadFile(path)
+	if err == nil {
+		var now Marker
+		if json.Unmarshal(b, &now) != nil || !now.StartedAt.Equal(m.StartedAt) {
+			return nil
+		}
+	} else if !os.IsNotExist(err) {
 		return nil
+	}
+	if with != nil {
+		return writeJSON(path, *with)
 	}
 	return ClearMarker(path)
 }
@@ -387,7 +415,7 @@ func Rollback(ctx context.Context, markerPath string, o RollbackOptions) error {
 		}
 		return err
 	}
-	_ = ClearMarker(markerPath)
+	_ = ClearMarkerOf(markerPath, m)
 	logf("откат до %s выполнен — демон перезапустит postinst пакета", m.PrevVersion)
 	return nil
 }
@@ -632,7 +660,7 @@ func sumIn(sums, name string) (string, error) {
 			continue
 		}
 		f := strings.Fields(line)
-		if len(f) != 2 || len(f[0]) != 64 || strings.Trim(strings.ToLower(f[0]), "0123456789abcdef") != "" {
+		if len(f) != 2 || len(f[0]) != 64 || strings.Trim(strings.ToLower(f[0]), "0123456789abcdef") != "" || strings.TrimPrefix(f[1], "*") == "" {
 			return "", fmt.Errorf("строка %d не похожа на сумму sha256", lines+1)
 		}
 		lines++

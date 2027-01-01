@@ -10,6 +10,7 @@ import (
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/netfetch"
+	"github.com/kuzzrus/keenetic-xray-go/internal/selfupdate"
 )
 
 // The router's own tunnel -- the production xray's local SOCKS inbound --
@@ -54,6 +55,21 @@ func cmdFetch(args []string) error {
 	}
 	_, err = os.Stdout.Write(b)
 	return err
+}
+
+// cmdSHA256 is `sha256sum <file>` for a router without one: install.sh checks
+// the package it has downloaded against the release's checksums.txt, and on an
+// update this program is there to count for it.
+func cmdSHA256(args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: keenetic-xray internal sha256 <file>")
+	}
+	sum, err := selfupdate.FileSHA256(args[0])
+	if err != nil {
+		return err
+	}
+	fmt.Println(sum)
+	return nil
 }
 
 func tunnelSOCKS() string {

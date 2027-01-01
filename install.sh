@@ -48,6 +48,11 @@
 #                          TLS, REALITY) and NaiveProxy -- no WebSocket, gRPC,
 #                          AmneziaWG or TUN transport. A router whose links need
 #                          more gets the lite build instead.
+#   --no-verify            install the package even where its sha256 cannot be
+#                          checked against the release's checksums.txt (no list,
+#                          no line for it, nothing here that computes a sha256).
+#                          Without it such a package is refused. A sum that is
+#                          there and does not match is refused either way.
 #   (default: try vendored, fall back to Entware; Proxy0 on for a Keenetic.
 #    The setup wizard asks about the core unless one of these flags did.)
 set -eu
@@ -60,6 +65,11 @@ if [ -n "${KEENETIC_XRAY_POSTINST:-}" ]; then
     unset KEENETIC_XRAY_POSTINST KEENETIC_XRAY_SETUP_FROM KEENETIC_XRAY_NO_PROXY0 \
         KEENETIC_XRAY_VARIANT KEENETIC_XRAY_CORE KEENETIC_XRAY_CORE_TAG KEENETIC_XRAY_CORE_FLAVOR
 fi
+# For this run alone. Out of the environment at once, so that it is not handed
+# down to the daemon that opkg starts below: an update that one runs later must
+# check its package whatever this run was told.
+NO_VERIFY="${KEENETIC_XRAY_NO_VERIFY:-}"
+unset KEENETIC_XRAY_NO_VERIFY
 
 REPO="kuzzrus/keenetic-xray-go"
 # Suffixed with this shell's own PID ($$, POSIX-guaranteed, no mktemp
@@ -121,6 +131,7 @@ for arg in "$@"; do
         --vless=*)           export KEENETIC_XRAY_SETUP_FROM="${arg#--vless=}" ;;
         vless://* | http://* | https://*) export KEENETIC_XRAY_SETUP_FROM="$arg" ;;
         --no-proxy0)         export KEENETIC_XRAY_NO_PROXY0=1 ;;
+        --no-verify)         NO_VERIFY=1 ;;
         --mini)             export KEENETIC_XRAY_VARIANT=mini ;;
         --full)            export KEENETIC_XRAY_VARIANT=full ;;
         *) echo "keenetic-xray: unknown option: $arg" >&2; exit 2 ;;
@@ -243,7 +254,21 @@ echo "keenetic-xray: detected architecture $ARCH"
 # Ask the GitHub API for the latest release's asset list instead of
 # hardcoding a version number here -- a static URL would go stale the
 # moment a new release ships, since asset filenames embed the version.
-API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+#
+# An update that the agent starts names the release this very script was cut
+# from (KEENETIC_XRAY_RELEASE_TAG), so that the script and the package it
+# installs are of one version. Taken out of the environment at once: the daemon
+# that opkg starts below would hand it down to every update after this one.
+RELEASE_TAG="${KEENETIC_XRAY_RELEASE_TAG:-}"
+unset KEENETIC_XRAY_RELEASE_TAG
+case "$RELEASE_TAG" in
+    "") API_URL="https://api.github.com/repos/${REPO}/releases/latest" ;;
+    *[!0-9.v]* | [!v]*)
+        echo "keenetic-xray: not a release tag: $RELEASE_TAG" >&2
+        exit 2
+        ;;
+    *) API_URL="https://api.github.com/repos/${REPO}/releases/tags/${RELEASE_TAG}" ;;
+esac
 RELEASE_JSON="$(fetch "$API_URL")"
 # asset_url <pattern> -- the first asset whose name ends like that, if any.
 asset_url() {
@@ -265,34 +290,53 @@ fi
 echo "keenetic-xray: downloading $ASSET_URL"
 fetch "$ASSET_URL" "$TMP_IPK"
 
-# REL-01: best-effort checksum verification against the release's own
-# checksums.txt (release.yml extends goreleaser's checksums.txt with each
-# .ipk's sha256 once it's built). Skipped quietly, not a hard failure,
-# when this router's busybox build lacks sha256sum -- same "don't
-# require a specific tool" reasoning as fetch()'s own curl/wget fallback
-# above. Every other on-router checksum check in this project
-# (internal/xraycore, internal/naivecore, internal/susanincore) hashes
-# inside the Go binary instead of shelling out, precisely because this
-# script runs before that binary even exists on the router -- there's no
-# equivalent to fall back on here.
-if command -v sha256sum >/dev/null 2>&1; then
-    CHECKSUMS_URL="$(asset_url "checksums\.txt")"
-    ASSET_NAME="$(basename "$ASSET_URL")"
-    WANT_SUM=""
-    if [ -n "$CHECKSUMS_URL" ]; then
-        WANT_SUM="$(fetch "$CHECKSUMS_URL" | grep "  ${ASSET_NAME}\$" | awk '{print $1}' | head -n 1)"
+# sha256_of <file> -- its sha256, by whatever this router has for that:
+# sha256sum (busybox's or coreutils'), openssl, or -- on an update -- the
+# program that is installed already, if it is recent enough to know
+# `internal sha256`. Prints nothing where there is none of them.
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$1" | awk '{print $NF}'
+    elif [ -x /opt/sbin/keenetic-xray ]; then
+        /opt/sbin/keenetic-xray internal sha256 "$1" 2>/dev/null || true
     fi
-    if [ -n "$WANT_SUM" ]; then
-        GOT_SUM="$(sha256sum "$TMP_IPK" | awk '{print $1}')"
-        if [ "$GOT_SUM" != "$WANT_SUM" ]; then
-            echo "keenetic-xray: checksum mismatch for $ASSET_URL: got $GOT_SUM, want $WANT_SUM -- refusing to install" >&2
-            exit 1
-        fi
-    else
-        echo "keenetic-xray: no checksum for ${ASSET_NAME} in the latest release -- installing unverified" >&2
+}
+
+# unverified <what is missing> <what to do> -- the package cannot be checked:
+# goes on if --no-verify said so, and is the end of this run if not.
+unverified() {
+    if [ -n "$NO_VERIFY" ]; then
+        echo "keenetic-xray: $1 -- installing unverified, as --no-verify says" >&2
+        return 0
     fi
-else
-    echo "keenetic-xray: sha256sum not found -- installing without checksum verification" >&2
+    echo "keenetic-xray: $1 -- not installing a package that cannot be checked. $2" >&2
+    exit 1
+}
+
+# REL-01: the package is checked against the release's own checksums.txt
+# (release.yml extends goreleaser's checksums.txt with each .ipk's sha256 once
+# it's built) before opkg sees it. opkg removes the installed version first and
+# unpacks the new one after that, so a package that was cut short on the way
+# leaves the router with neither -- and all of this runs as root, straight off
+# the network. It used to install unverified wherever the list, the line for
+# this package or sha256sum was missing; now that takes --no-verify, which a
+# person says. The agent's own update never does.
+ASSET_NAME="$(basename "$ASSET_URL")"
+CHECKSUMS_URL="$(asset_url "checksums\.txt")"
+WANT_SUM=""
+if [ -n "$CHECKSUMS_URL" ]; then
+    WANT_SUM="$(fetch "$CHECKSUMS_URL" | grep "  ${ASSET_NAME}\$" | awk '{print $1}' | head -n 1)"
+fi
+GOT_SUM="$(sha256_of "$TMP_IPK")"
+if [ -z "$WANT_SUM" ]; then
+    unverified "no checksum for ${ASSET_NAME} in the release" "Try again later, or say --no-verify."
+elif [ -z "$GOT_SUM" ]; then
+    unverified "nothing here computes a sha256 (no sha256sum, no openssl)" "opkg install coreutils-sha256sum, or say --no-verify."
+elif [ "$GOT_SUM" != "$WANT_SUM" ]; then
+    echo "keenetic-xray: checksum mismatch for $ASSET_URL: got $GOT_SUM, want $WANT_SUM -- refusing to install" >&2
+    exit 1
 fi
 
 # opkg removes the installed version first and unpacks the new one after that: if

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -595,6 +596,32 @@ func TestReplaceMarkerOf(t *testing.T) {
 	}
 	if err := ReplaceMarkerOf(path, mine, &before); err != nil || version() != "1.0.0" {
 		t.Errorf("with no marker: %v, and the marker is of %q", err, version())
+	}
+}
+
+// Whose the marker is and what is done about it are one step. Between the two
+// the marker of an update that begins just then could come in, and went with
+// the one that was looked at. It takes two goroutines to meet, so there are
+// four hundred rounds of them: without the lock that was enough to fail the
+// test in each of thirty runs.
+func TestClearMarkerOf_AgainstAnUpdateThatBeginsJustThen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "self-update.json")
+	at := time.Now().Truncate(time.Second)
+	mine := Marker{PrevVersion: "1.0.1", IPKURL: "https://h/b.ipk", Arch: "aarch64-3.10", StartedAt: at}
+	for round := range 400 {
+		later := Marker{PrevVersion: "1.0.2", IPKURL: "https://h/c.ipk", Arch: "aarch64-3.10", StartedAt: at.Add(time.Duration(round+1) * time.Minute)}
+		writeMarkerT(t, path, mine)
+		var both sync.WaitGroup
+		both.Go(func() { _ = ClearMarkerOf(path, mine) })
+		both.Go(func() {
+			if err := WriteMarker(path, later); err != nil {
+				t.Error(err)
+			}
+		})
+		both.Wait()
+		if now, ok := ReadMarker(path); !ok || !now.StartedAt.Equal(later.StartedAt) {
+			t.Fatalf("round %d: the marker of the update that began meanwhile is gone (there is one: %v, of %q)", round, ok, now.PrevVersion)
+		}
 	}
 }
 

@@ -603,23 +603,54 @@ func TestExplain_InTheSetWithoutTheRule(t *testing.T) {
 	}
 	mustHave(t, explainText(t, env, "blocked.example"), "Итог: в туннель: адаптивный набор") // nobody to ask: as before
 
-	env.redirect = func(context.Context) bool { return true }
-	mustHave(t, explainText(t, env, "blocked.example"), "Итог: в туннель: адаптивный набор")
+	there := func(context.Context) (bool, error) { return true, nil }
+	gone := func(context.Context) (bool, error) { return false, nil }
+	unknown := func(context.Context) (bool, error) { return false, errors.New("iptables: not found") }
 
-	env.redirect = func(context.Context) bool { return false }
+	env.redirect = there
 	out := explainText(t, env, "blocked.example")
+	mustHave(t, out, "Итог: в туннель: адаптивный набор")
+	mustNotHave(t, out, "проверить это не удалось")
+
+	env.redirect = gone
+	out = explainText(t, env, "blocked.example")
 	mustHave(t, out, "Итог: напрямую: адрес в адаптивном наборе", "правила переправки сейчас нет")
 	mustNotHave(t, out, "Итог: в туннель")
 
-	// A site that is only remembered gets nothing redirected either.
+	// Could not be found out is neither: the verdict is what the set says,
+	// and it says what it rests on. (It used to pass for a rule that is there.)
+	env.redirect = unknown
+	out = explainText(t, env, "blocked.example")
+	mustHave(t, out, "Итог: в туннель: адаптивный набор", "проверить это не удалось (iptables: not found)")
+	mustNotHave(t, out, "правила переправки сейчас нет")
+
+	// With no rule of ours to take the connection first, a list that leads
+	// elsewhere is where it goes: not "direct".
+	env.routes = func(context.Context) ([]keenetic.LiveRoute, error) {
+		return []keenetic.LiveRoute{{Group: "domain-list9", Iface: "UsbLte0", Entries: []string{"blocked.example"}}}, nil
+	}
+	env.redirect = gone
+	out = explainText(t, env, "blocked.example")
+	mustHave(t, out, "Итог: не в туннель: список «domain-list9» ведёт через UsbLte0", "правила переправки сейчас нет")
+	mustNotHave(t, out, "Итог: напрямую", "Итог: в туннель")
+	env.routes = func(context.Context) ([]keenetic.LiveRoute, error) { return nil, nil }
+
+	// A site that is only remembered gets nothing redirected either, and the
+	// line about the memory does not say otherwise.
 	env.members = func(context.Context) ([]adaptiveroute.Member, error) { return nil, nil }
 	env.sites = []adaptiveroute.KnownSite{{Name: "blocked.example", Proven: time.Now().Add(-time.Hour)}}
-	mustHave(t, explainText(t, env, "blocked.example"), "Итог: напрямую: адаптивка помнит", "правила переправки сейчас нет")
+	out = explainText(t, env, "blocked.example")
+	mustHave(t, out, "Итог: напрямую: адаптивка помнит", "правила переправки сейчас нет", "в туннель они не уходят")
+	mustNotHave(t, out, "уходят в туннель сразу")
+	env.redirect = unknown
+	mustHave(t, explainText(t, env, "blocked.example"), "Итог: в туннель: адаптивка помнит", "проверить это не удалось", "уходят в туннель сразу")
+	env.redirect = there
+	mustHave(t, explainText(t, env, "blocked.example"), "Итог: в туннель: адаптивка помнит", "уходят в туннель сразу")
 
 	// A list that leads into the tunnel does not need the rule.
 	env.cfg.AdaptiveRoute.Enabled = false
 	asked := false
-	env.redirect = func(context.Context) bool { asked = true; return false }
+	env.redirect = func(context.Context) (bool, error) { asked = true; return false, nil }
 	explainText(t, env, "blocked.example")
 	if asked {
 		t.Error("the rule was asked about with adaptive routing off")

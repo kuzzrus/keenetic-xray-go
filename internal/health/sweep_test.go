@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -115,5 +116,26 @@ func TestWaitListening_StopsWithItsContext(t *testing.T) {
 	}
 	if err := waitListening(context.Background(), addr, nil, 50*time.Millisecond); err == nil {
 		t.Error("nothing listens there, want an error once the limit has passed")
+	}
+}
+
+// A sweep starts a core per profile, every few minutes, for as long as the
+// daemon runs. What os/exec keeps for a command must go when the core does.
+func TestStartScratchXray_LeavesNoGoroutinesBehind(t *testing.T) {
+	sw := helperSweeper(t, "exit", nil)
+	before := runtime.NumGoroutine()
+	const cores = 12
+	for i := 0; i < cores; i++ {
+		if stop, err := sw.startScratchXray(context.Background(), sw.ConfigPath); err == nil {
+			stop()
+			t.Fatal("setup: a core that exits at once was reported as started")
+		}
+	}
+	after := runtime.NumGoroutine()
+	for end := time.Now().Add(3 * time.Second); after > before+2 && time.Now().Before(end); after = runtime.NumGoroutine() {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if after > before+2 {
+		t.Errorf("%d goroutines before starting %d cores, %d after they are gone", before, cores, after)
 	}
 }

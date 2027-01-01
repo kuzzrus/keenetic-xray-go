@@ -193,7 +193,10 @@ func (s *Sweeper) startScratchXray(ctx context.Context, cfgPath string) (func(),
 		return nil, err
 	}
 	done := make(chan struct{})
-	go func() { _, _ = c.Process.Wait(); close(done) }()
+	// Cmd.Wait, not Process.Wait: only that one lets go of what os/exec has
+	// started for the command, the goroutine that watches its context among
+	// it. Each probe of each profile used to leave one behind.
+	go func() { _ = c.Wait(); close(done) }()
 	stop := func() {
 		cancel()
 		if c.Process != nil {

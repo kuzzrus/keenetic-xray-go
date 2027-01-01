@@ -2079,7 +2079,7 @@ func TestRouterHandler_SelfUpdate_WithoutCurl(t *testing.T) {
 	if err := os.Mkdir(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, tool := range []string{"sh", "sleep", "rm"} {
+	for _, tool := range []string{"sh", "sleep", "rm", "mkdir"} {
 		p, err := exec.LookPath(tool)
 		if err != nil || os.Symlink(p, filepath.Join(bin, tool)) != nil {
 			t.Skip("cannot build a PATH without curl here:", tool, err)

@@ -26,7 +26,7 @@ func withoutCurl(t *testing.T) (dir string) {
 	}
 	dir = t.TempDir()
 	self := filepath.Join(dir, "keenetic-xray")
-	fake := "#!/bin/sh\necho \"asked: $1 $2 $3\"\necho 'echo \"installed release=$KEENETIC_XRAY_RELEASE_TAG\"' > \"$5\"\n"
+	fake := "#!/bin/sh\necho \"asked: $1 $2 $3\"\necho 'echo \"installed release=$KEENETIC_XRAY_RELEASE_TAG unchecked=[${KEENETIC_XRAY_NO_VERIFY:-}]\"' > \"$5\"\n"
 	if err := os.WriteFile(self, []byte(fake), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +34,7 @@ func withoutCurl(t *testing.T) (dir string) {
 	if err := os.Mkdir(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, tool := range []string{"sh", "sleep", "rm"} {
+	for _, tool := range []string{"sh", "sleep", "rm", "mkdir"} {
 		p, err := exec.LookPath(tool)
 		if err != nil || os.Symlink(p, filepath.Join(bin, tool)) != nil {
 			t.Skip("cannot build a PATH without curl here:", tool, err)
@@ -52,6 +52,9 @@ func withoutCurl(t *testing.T) (dir string) {
 // no draft and none of a release's tests.
 func TestRouterHandler_SelfUpdate_RunsTheInstallerOfTheLatestRelease(t *testing.T) {
 	dir := withoutCurl(t)
+	// What the shell that started the daemon was told about its own install
+	// is not for the updates that the daemon runs.
+	t.Setenv("KEENETIC_XRAY_NO_VERIFY", "1")
 	logged := make(chan string, 1)
 	h := &RouterHandler{
 		Config:        config.Default(),
@@ -67,7 +70,7 @@ func TestRouterHandler_SelfUpdate_RunsTheInstallerOfTheLatestRelease(t *testing.
 		for _, want := range []string{
 			"install.sh finished",
 			"asked: internal fetch https://raw.githubusercontent.com/kuzzrus/keenetic-xray-go/v9.9.9/install.sh",
-			"installed release=v9.9.9",
+			"installed release=v9.9.9 unchecked=[]",
 		} {
 			if !strings.Contains(got, want) {
 				t.Errorf("the update did not get to %q:\n%s", want, got)

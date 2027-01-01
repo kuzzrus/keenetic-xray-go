@@ -135,7 +135,7 @@ if [ -n "$out" ]; then echo "$body" > "$out"; else echo "$body"; fi
 			if got := readLines(t, filepath.Join(dir, "told"))[1:]; !slices.Equal(got, tc.want) {
 				t.Errorf("the package is told %q, want %q\n%s", got, tc.want, out)
 			}
-			if left, _ := filepath.Glob(filepath.Join(dir, "*.ipk")); len(left) > 0 {
+			if left, _ := filepath.Glob(filepath.Join(dir, "keenetic-xray-install.*")); len(left) > 0 {
 				t.Errorf("left behind: %q", left)
 			}
 		})

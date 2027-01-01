@@ -30,6 +30,8 @@ esac
 		putFile(t, filepath.Join(dir, "checksums"), checksums)
 	}
 	putFile(t, filepath.Join(dir, "release"), release+"\n")
+	// An older release, with a package of its own: what a tag asks for.
+	putFile(t, filepath.Join(dir, "release-v0.9"), strings.ReplaceAll(release, "_1.0_", "_0.9_")+"\n")
 	putFile(t, filepath.Join(dir, "bin", "curl"), `#!/bin/sh
 out=/dev/stdout url=
 while [ $# -gt 0 ]; do
@@ -39,7 +41,8 @@ done
 echo "$url" >> '`+dir+`/asked'
 case $url in
 https://api.github.com/repos/kuzzrus/keenetic-xray-go/releases/latest) cat '`+dir+`/release' > "$out" ;;
-https://api.github.com/repos/kuzzrus/keenetic-xray-go/releases/tags/v1.0) cat '`+dir+`/release' > "$out" ;;
+https://api.github.com/repos/kuzzrus/keenetic-xray-go/releases/tags/v0.9) cat '`+dir+`/release-v0.9' > "$out" ;;
+*_0.9_*.ipk) echo 'the .ipk of 0.9' > "$out" ;;
 *.ipk) echo 'the .ipk' > "$out" ;;
 */checksums.txt) cat '`+dir+`/checksums' > "$out" ;;
 *) exit 22 ;;
@@ -51,6 +54,9 @@ esac
 const (
 	ipkName = "keenetic-xray_1.0_mipsel-3.4.ipk"
 	ipkBody = "the .ipk\n"
+	// The package of the release before it.
+	oldIPKName = "keenetic-xray_0.9_mipsel-3.4.ipk"
+	oldIPKBody = "the .ipk of 0.9\n"
 )
 
 // installed reports whether opkg was given the package.
@@ -81,6 +87,7 @@ func TestInstaller_ChecksThePackage(t *testing.T) {
 		{"no line for the package", other, nil, nil, false, "no checksum for " + ipkName},
 		{"no line, --no-verify", other, nil, []string{"--no-verify"}, true, "installing unverified"},
 		{"no line, KEENETIC_XRAY_NO_VERIFY", other, []string{"KEENETIC_XRAY_NO_VERIFY=1"}, nil, true, "installing unverified"},
+		{"no line, KEENETIC_XRAY_NO_VERIFY=0", other, []string{"KEENETIC_XRAY_NO_VERIFY=0"}, nil, false, "no checksum for " + ipkName},
 		{"a release without checksums.txt", "", nil, nil, false, "no checksum for " + ipkName},
 		{"without one, --no-verify", "", nil, []string{"--no-verify"}, true, "installing unverified"},
 	} {
@@ -98,7 +105,7 @@ func TestInstaller_ChecksThePackage(t *testing.T) {
 			if told, _ := os.ReadFile(filepath.Join(dir, "told")); strings.Contains(string(told), "NO_VERIFY") {
 				t.Errorf("the package's scripts inherit it:\n%s", told)
 			}
-			if left, _ := filepath.Glob(filepath.Join(dir, "*.ipk")); len(left) > 0 {
+			if left, _ := filepath.Glob(filepath.Join(dir, "keenetic-xray-install.*")); len(left) > 0 {
 				t.Errorf("left behind: %q", left)
 			}
 		})
@@ -113,7 +120,7 @@ func TestInstaller_WhatCountsTheSum(t *testing.T) {
 		t.Skip("a busybox has a sha256sum of its own, whatever PATH says")
 	}
 	// A PATH with what install.sh needs and nothing that counts a sha256.
-	tools := []string{"sh", "awk", "sed", "grep", "head", "basename", "df", "wc", "rm", "cat", "tr", "sync", "env", "sort", "mktemp"}
+	tools := []string{"sh", "awk", "sed", "grep", "head", "basename", "df", "wc", "rm", "cat", "tr", "sync", "env", "sort", "mktemp", "mkdir"}
 	bare := func(t *testing.T, dir string) string {
 		t.Helper()
 		min := filepath.Join(dir, "min")
@@ -132,6 +139,13 @@ func TestInstaller_WhatCountsTheSum(t *testing.T) {
 		return "PATH=" + filepath.Join(dir, "bin") + ":" + min
 	}
 	good := sumOf(ipkBody) + "  " + ipkName + "\n"
+	// The stand-ins below count the sum of the file they are given, with the
+	// sha256sum of this machine by its full path: a sum that they knew
+	// beforehand would pass whatever file install.sh handed them.
+	sumTool, err := exec.LookPath("sha256sum")
+	if err != nil {
+		t.Skip("no sha256sum here")
+	}
 
 	t.Run("nothing", func(t *testing.T) {
 		dir, script := verifyBench(t, good)
@@ -142,14 +156,14 @@ func TestInstaller_WhatCountsTheSum(t *testing.T) {
 	})
 	t.Run("openssl", func(t *testing.T) {
 		dir, script := verifyBench(t, good)
-		putFile(t, filepath.Join(dir, "bin", "openssl"), "#!/bin/sh\necho \"SHA2-256($3)= "+sumOf(ipkBody)+"\"\n")
+		putFile(t, filepath.Join(dir, "bin", "openssl"), "#!/bin/sh\ns=$("+sumTool+" \"$3\")\necho \"SHA2-256($3)= ${s%% *}\"\n")
 		if out, code := runScript(t, dir, script, []string{bare(t, dir)}); code != 0 || !installed(dir) {
 			t.Errorf("exit %d, installed %v:\n%s", code, installed(dir), out)
 		}
 	})
 	t.Run("the installed program", func(t *testing.T) {
 		dir, script := verifyBench(t, good)
-		putFile(t, filepath.Join(dir, "sbin", "keenetic-xray"), "#!/bin/sh\n[ \"$1 $2\" = 'internal sha256' ] && echo "+sumOf(ipkBody)+"\n")
+		putFile(t, filepath.Join(dir, "sbin", "keenetic-xray"), "#!/bin/sh\n[ \"$1 $2\" = 'internal sha256' ] || exit 1\ns=$("+sumTool+" \"$3\")\necho \"${s%% *}\"\n")
 		if out, code := runScript(t, dir, script, []string{bare(t, dir)}); code != 0 || !installed(dir) {
 			t.Errorf("exit %d, installed %v:\n%s", code, installed(dir), out)
 		}
@@ -167,27 +181,29 @@ func TestInstaller_WhatCountsTheSum(t *testing.T) {
 // so that the script and the package are of one version. Only a version tag
 // is taken, and the daemon that opkg starts does not inherit it.
 func TestInstaller_TheReleaseItIsTold(t *testing.T) {
-	good := sumOf(ipkBody) + "  " + ipkName + "\n"
+	good := sumOf(ipkBody) + "  " + ipkName + "\n" + sumOf(oldIPKBody) + "  " + oldIPKName + "\n"
 	asked := func(dir string) string {
 		data, _ := os.ReadFile(filepath.Join(dir, "asked"))
 		return string(data)
 	}
 
+	// The release it is told is not the latest one here, and has another
+	// package: what opkg gets is that one.
 	dir, script := verifyBench(t, good)
-	out, code := runScript(t, dir, script, []string{"KEENETIC_XRAY_RELEASE_TAG=v1.0"})
-	if code != 0 || !installed(dir) {
-		t.Fatalf("exit %d:\n%s", code, out)
+	out, code := runScript(t, dir, script, []string{"KEENETIC_XRAY_RELEASE_TAG=v0.9"})
+	if told, _ := os.ReadFile(filepath.Join(dir, "told")); code != 0 || !strings.HasPrefix(string(told), "installed "+oldIPKBody) {
+		t.Fatalf("exit %d, opkg was given %q, want the package of v0.9:\n%s", code, told, out)
 	}
-	if got := asked(dir); !strings.Contains(got, "/releases/tags/v1.0\n") || strings.Contains(got, "/releases/latest") {
-		t.Errorf("asked for:\n%s\nwant the release v1.0 and not the latest", got)
+	if got := asked(dir); !strings.Contains(got, "/releases/tags/v0.9\n") || strings.Contains(got, "/releases/latest") || !strings.Contains(got, oldIPKName) {
+		t.Errorf("asked for:\n%s\nwant the release v0.9 and its package, and not the latest", got)
 	}
 	if told, _ := os.ReadFile(filepath.Join(dir, "told")); strings.Contains(string(told), "RELEASE_TAG") {
 		t.Errorf("the package's scripts inherit the tag:\n%s", told)
 	}
 
 	dir, script = verifyBench(t, good)
-	if out, code := runScript(t, dir, script, nil); code != 0 || !strings.Contains(asked(dir), "/releases/latest\n") {
-		t.Errorf("without a tag: exit %d, asked for:\n%s\n%s", code, asked(dir), out)
+	if out, code := runScript(t, dir, script, nil); code != 0 || !installed(dir) || !strings.Contains(asked(dir), "/releases/latest\n") {
+		t.Errorf("without a tag: exit %d, the latest installed: %v, asked for:\n%s\n%s", code, installed(dir), asked(dir), out)
 	}
 
 	for _, tag := range []string{"main", "v1.0;reboot", "1.0", "v1.0/../../main", "v1.0 x"} {

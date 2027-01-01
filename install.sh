@@ -68,7 +68,10 @@ fi
 # For this run alone. Out of the environment at once, so that it is not handed
 # down to the daemon that opkg starts below: an update that one runs later must
 # check its package whatever this run was told.
-NO_VERIFY="${KEENETIC_XRAY_NO_VERIFY:-}"
+# "1" and nothing else: KEENETIC_XRAY_NO_VERIFY=0 used to switch the check off
+# like any other value did.
+NO_VERIFY=
+if [ "${KEENETIC_XRAY_NO_VERIFY:-}" = 1 ]; then NO_VERIFY=1; fi
 unset KEENETIC_XRAY_NO_VERIFY
 
 REPO="kuzzrus/keenetic-xray-go"
@@ -113,12 +116,24 @@ if [ -n "$MEM_TOTAL" ] && [ "$MEM_TOTAL" -lt 184320 ] && [ -n "$OPT_FREE" ]; the
     esac
     [ "$OPT_FREE" -lt "$un_min" ] || UNPACKED=1
 fi
-TMP_IPK="$TMP_DIR/keenetic-xray-install.$$.ipk"
+# In a directory of this run's own, that nobody but root can get into. The
+# package used to be a file with a name anybody could work out ahead of time,
+# and /tmp is for everybody to write to: whatever was put there under that name
+# first -- a link to some other file, say -- is what root then downloaded into
+# and handed to opkg. mkdir does not follow a link and fails on a name that is
+# taken, and what is taken before it is removed by name, not by where it leads.
+TMP_OWN="$TMP_DIR/keenetic-xray-install.$$"
+rm -rf "$TMP_OWN"
+if ! (umask 077 && mkdir "$TMP_OWN"); then
+    echo "keenetic-xray: cannot make $TMP_OWN to download the package into" >&2
+    exit 1
+fi
+TMP_IPK="$TMP_OWN/keenetic-xray.ipk"
 # Cleaned up on every exit path -- set -e above means a failed `opkg
 # install` would otherwise skip a plain trailing `rm`, leaving it behind
 # on the router's limited flash (same reasoning as packaging/build-ipk.sh's
-# own trap). Only ever removes this invocation's own file.
-trap 'rm -f "$TMP_IPK"' EXIT
+# own trap). Only ever removes this invocation's own directory.
+trap 'rm -rf "$TMP_OWN"' EXIT
 
 for arg in "$@"; do
     case "$arg" in

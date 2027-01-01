@@ -116,10 +116,19 @@ func watchPostUpdate(ctx context.Context, state steadyStateFn, probe func(contex
 		// a daemon that took longer than this to be started again. Tidied
 		// away with the marker, a version that then did not come up had
 		// nothing to go back to.
+		kept := false
 		if _, noted := selfupdate.ReadGood(goodPath); !noted && m.IPKURL != "" && m.PrevVersion != "" && m.PrevVersion != running {
-			_ = selfupdate.WriteGood(goodPath, selfupdate.Good{Version: m.PrevVersion, IPKURL: m.IPKURL, Arch: m.Arch, SHA256: m.SHA256, At: m.StartedAt})
+			if err := selfupdate.WriteGood(goodPath, selfupdate.Good{Version: m.PrevVersion, IPKURL: m.IPKURL, Arch: m.Arch, SHA256: m.SHA256, At: m.StartedAt}); err != nil {
+				// A flash that is full, most likely. The marker is then the
+				// only note of the way back that there is: it stays, for the
+				// next start to try again.
+				logf("post-update: путь отката на %s записать не удалось (%v) — старый маркер оставлен до следующего запуска", m.PrevVersion, err)
+				kept = true
+			}
 		}
-		_ = selfupdate.ClearMarker(markerPath)
+		if !kept {
+			_ = selfupdate.ClearMarkerOf(markerPath, m)
+		}
 		ok = false
 	}
 	if !ok {
@@ -140,7 +149,7 @@ func watchPostUpdate(ctx context.Context, state steadyStateFn, probe func(contex
 		// brought us here is somebody else's, and to call it "reinstalled" is
 		// to report an update that did not happen.
 		if m.Program != "" && m.Program == selfupdate.ProgramStamp(programPath()) {
-			_ = selfupdate.ClearMarker(markerPath)
+			_ = selfupdate.ClearMarkerOf(markerPath, m)
 			logf("post-update: программа та же, что до обновления — установщик её не заменил")
 			send(ctx, out, botcontrol.Event{
 				Kind: "self_update",
@@ -161,7 +170,7 @@ func watchPostUpdate(ctx context.Context, state steadyStateFn, probe func(contex
 		// "update" pressed again after an update that did not come up: that
 		// one is watched like any other, and the way back stays.
 		if m.PrevVersion == running {
-			_ = selfupdate.ClearMarker(markerPath)
+			_ = selfupdate.ClearMarkerOf(markerPath, m)
 			logf("post-update: переустановка версии %s завершена", running)
 			send(ctx, out, botcontrol.Event{
 				Kind: "self_update",
@@ -186,9 +195,7 @@ func watchPostUpdate(ctx context.Context, state steadyStateFn, probe func(contex
 		// Noting it asks the network for the package's sum, for up to half a
 		// minute, and "update" may be pressed again meanwhile. The marker
 		// that is there then is that update's, and the way back it names.
-		if now, still := selfupdate.ReadMarker(markerPath); !still || now.StartedAt.Equal(m.StartedAt) {
-			_ = selfupdate.ClearMarker(markerPath)
-		}
+		_ = selfupdate.ClearMarkerOf(markerPath, m)
 		logf("post-update: демон в эфире (%s), живой пробник прошёл", st)
 		send(ctx, out, botcontrol.Event{
 			Kind: "self_update",

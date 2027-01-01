@@ -299,7 +299,7 @@ func TestRollback(t *testing.T) {
 		Fetch: func(_ context.Context, url, dest string) error {
 			if url == ChecksumsURL(m.PrevVersion) {
 				// a release older than REL-01: its sums are of the archives alone, it installs unverified
-				return writeRaw(dest, "abc  keenetic-xray_0.26.6_linux_arm64.tar.gz\n")
+				return writeRaw(dest, strings.Repeat("a", 64)+"  keenetic-xray_0.26.6_linux_arm64.tar.gz\n")
 			}
 			fetchedURL, fetchedDest = url, dest
 			return writeRaw(dest, "ipk-bytes")
@@ -375,6 +375,7 @@ func TestRollback_ChecksumVerified(t *testing.T) {
 	noted.SHA256, wrong.SHA256 = goodSum, strings.Repeat("0", 64)
 	name := path.Base(newer.IPKURL)
 	const unreachable = "\x00unreachable"
+	other := strings.Repeat("a", 64) + "  something-else.ipk\n" // a list of sums, none of them this package's
 
 	cases := []struct {
 		name      string
@@ -384,11 +385,18 @@ func TestRollback_ChecksumVerified(t *testing.T) {
 		installed bool
 	}{
 		{"match", newer, goodSum + "  " + name + "\n", false, true},
-		{"match, binary-mode line among others", newer, "abc  keenetic-xray_0.32.84_linux_arm64.tar.gz\n" + goodSum + " *" + name + "\n", false, true},
+		{"match, binary-mode line among others", newer, strings.Repeat("a", 64) + "  keenetic-xray_0.32.84_linux_arm64.tar.gz\n" + goodSum + " *" + name + "\n", false, true},
 		{"mismatch", newer, strings.Repeat("0", 64) + "  " + name + "\n", true, false},
-		{"no line for it", newer, "abc  something-else.ipk\n", true, false},
+		{"no line for it", newer, other, true, false},
 		{"checksums.txt cannot be had", newer, unreachable, true, false},
-		{"a release from before the sums, no line", older, "abc  something-else.ipk\n", false, true},
+		{"a release from before the sums, no line", older, other, false, true},
+		// What came in place of the list says nothing about what the list
+		// has: each of these used to pass for "no line", and the package went
+		// in unchecked.
+		{"a release from before the sums, an empty answer", older, "", true, false},
+		{"a release from before the sums, a page in place of the list", older, "<html><body>Sign in to continue</body></html>\n", true, false},
+		{"a release from before the sums, a list that was cut", older, other + goodSum[:40] + "\n", true, false},
+		{"a release from before the sums, a line for it that is no sum", older, other + goodSum + "  " + path.Base(older.IPKURL) + " extra\n", true, false},
 		// Not the same as "has no line": that it cannot be fetched may be
 		// somebody's doing, and then the package is theirs too.
 		{"a release from before the sums, checksums.txt cannot be had", older, unreachable, true, false},
@@ -511,5 +519,37 @@ func TestRollback_OpkgHasItsOwnTime(t *testing.T) {
 	})
 	if err != nil || left < 5*time.Minute {
 		t.Errorf("err = %v, %s left for opkg; want it to outlive the caller's deadline", err, left)
+	}
+}
+
+// "Update" may be pressed again while the daemon watches how the last update
+// fared. The marker that is there then is the new update's, with the way back
+// that it names, and is not cleared for the old one.
+func TestClearMarkerOf_LeavesTheMarkerOfALaterUpdate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "self-update.json")
+	first := Marker{PrevVersion: "1.0.0", IPKURL: "https://h/a.ipk", Arch: "aarch64-3.10", StartedAt: time.Now().Add(-time.Hour).Truncate(time.Second)}
+	writeMarkerT(t, path, first)
+	read, ok := ReadMarker(path)
+	if !ok {
+		t.Fatal("the marker just written is not read")
+	}
+
+	later := Marker{PrevVersion: "1.0.1", IPKURL: "https://h/b.ipk", Arch: "aarch64-3.10", StartedAt: time.Now().Truncate(time.Second)}
+	writeMarkerT(t, path, later)
+	if err := ClearMarkerOf(path, read); err != nil {
+		t.Fatal(err)
+	}
+	if now, ok := ReadMarker(path); !ok || now.PrevVersion != "1.0.1" {
+		t.Fatalf("the marker of the later update: %+v, there %v; want it left", now, ok)
+	}
+
+	if err := ClearMarkerOf(path, later); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := ReadMarker(path); ok {
+		t.Error("its own marker was not cleared")
+	}
+	if err := ClearMarkerOf(path, later); err != nil {
+		t.Errorf("with no marker: %v", err)
 	}
 }

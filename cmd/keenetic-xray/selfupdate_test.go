@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -389,5 +390,35 @@ func TestDecideWatchdog(t *testing.T) {
 				t.Errorf("paused to confirm = %v, want %v", *slept, c.wantPaused)
 			}
 		})
+	}
+}
+
+// The way back that an old marker was leaving is written down before the
+// marker is tidied away. Where it cannot be -- a flash that is full -- the
+// marker is the only note of it, and stays for the next start.
+func TestWatchPostUpdate_StaleMarkerStaysWhenTheWayBackCannotBeNoted(t *testing.T) {
+	origArch := packageArch
+	packageArch = func() (string, error) { return "", errors.New("not a router") }
+	t.Cleanup(func() { packageArch = origArch })
+
+	path := filepath.Join(t.TempDir(), "self-update.json")
+	// A directory where the note would go: it can be neither read nor written.
+	if err := os.Mkdir(selfupdate.GoodPath(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now().Add(-30 * time.Minute).Truncate(time.Second)
+	stale := selfupdate.Marker{PrevVersion: "0.26.6", IPKURL: "https://h/x.ipk", Arch: "aarch64-3.10", SHA256: "feed", StartedAt: began}
+	_ = selfupdate.WriteMarker(path, stale)
+
+	var logged []string
+	out := make(chan botcontrol.Event, 1)
+	watchPostUpdate(context.Background(), fixedState(failover.StateCooldown), probeFail, path, out, func(format string, a ...any) {
+		logged = append(logged, fmt.Sprintf(format, a...))
+	})
+	if m, present := selfupdate.ReadMarker(path); !present || m.PrevVersion != "0.26.6" {
+		t.Errorf("the marker: %+v, there %v; want it kept, it is the only way back", m, present)
+	}
+	if !strings.Contains(strings.Join(logged, "\n"), "путь отката на 0.26.6") {
+		t.Errorf("nothing said about it: %q", logged)
 	}
 }

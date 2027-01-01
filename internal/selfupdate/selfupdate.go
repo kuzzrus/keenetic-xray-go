@@ -94,6 +94,16 @@ func ReadMarker(path string) (m Marker, ok bool) {
 	return m, true
 }
 
+// ClearMarkerOf removes the marker if it is still m's: that of the update which
+// began when m says. "Update" may have been pressed again since m was read, and
+// the marker that is there then is that update's, with the way back it names.
+func ClearMarkerOf(path string, m Marker) error {
+	if now, ok := ReadMarker(path); ok && !now.StartedAt.Equal(m.StartedAt) {
+		return nil
+	}
+	return ClearMarker(path)
+}
+
 // ClearMarker removes the marker; a missing file is not an error.
 func ClearMarker(path string) error {
 	err := os.Remove(path)
@@ -552,12 +562,13 @@ const firstSummed = "0.32.42"
 // So does a sum that cannot be had: opkg removes the installed version before
 // it unpacks this one, and a package that was cut short on the way leaves the
 // router with neither. Only a release from before firstSummed goes in
-// unchecked, with a line in the log -- and only when its checksums.txt was read
-// and has no line for the package (errNoLine), which is what "the sums of this
-// release do not cover packages" looks like. Every release has the file. One
-// that could not be fetched says nothing of the kind: it used to count the
-// same, so whoever could make that one request fail had the package installed
-// unchecked.
+// unchecked, with a line in the log -- and only when its checksums.txt was read,
+// is a list of sums, and has no line for the package (errNoLine), which is what
+// "the sums of this release do not cover packages" looks like. Every release
+// has the file. One that could not be fetched says nothing of the kind, nor
+// does what came in its place (a provider's page, nothing at all): either used
+// to count the same, so whoever could spoil that one request had the package
+// installed unchecked.
 func verifyIPK(ctx context.Context, fetch func(context.Context, string, string) error, m Marker, ipk string, logf func(string, ...any)) error {
 	name := path.Base(m.IPKURL)
 	want, where := m.SHA256, "суммой, записанной, пока эта версия работала"
@@ -599,10 +610,40 @@ func releaseSum(ctx context.Context, fetch func(context.Context, string, string)
 	if err != nil {
 		return "", fmt.Errorf("не читается %s (%v)", sumsPath, err)
 	}
-	if want := checksumFor(string(sums), name); want != "" {
+	want, err := sumIn(string(sums), name)
+	switch {
+	case err != nil:
+		return "", fmt.Errorf("checksums.txt релиза v%s не читается как список сумм (%v)", m.PrevVersion, err)
+	case want != "":
 		return want, nil
 	}
 	return "", fmt.Errorf("в checksums.txt релиза v%s нет %s: %w", m.PrevVersion, name, errNoLine)
+}
+
+// sumIn is name's hash in sums, "" when sums has no line for it -- and an error
+// when sums is not `sha256sum` output at all: every line "<64 hex>  <name>",
+// and one of them at least. checksumFor takes any line it can use and makes
+// nothing of the rest, which is right for noting a sum and wrong for deciding
+// that there is none to be had.
+func sumIn(sums, name string) (string, error) {
+	found, lines := "", 0
+	for _, line := range strings.Split(sums, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		f := strings.Fields(line)
+		if len(f) != 2 || len(f[0]) != 64 || strings.Trim(strings.ToLower(f[0]), "0123456789abcdef") != "" {
+			return "", fmt.Errorf("строка %d не похожа на сумму sha256", lines+1)
+		}
+		lines++
+		if strings.TrimPrefix(f[1], "*") == name {
+			found = strings.ToLower(f[0])
+		}
+	}
+	if lines == 0 {
+		return "", errors.New("он пуст")
+	}
+	return found, nil
 }
 
 // checksumFor finds name's hash in `sha256sum` output ("<hex>  <name>",

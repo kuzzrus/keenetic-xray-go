@@ -23,14 +23,22 @@ PIDFILE="${KEENETIC_XRAY_PID_FILE:-/opt/var/run/keenetic-xray.pid}"
 [ -f "$PIDFILE" ] || exit 0
 # Line 1 is the PID; line 2, when present, is a start-time token the CLI
 # uses to spot PID reuse (see writeDaemonPIDFile).
-read -r PID < "$PIDFILE" 2>/dev/null
+PID='' TOK=''
+{ read -r PID; read -r TOK; } 2>/dev/null < "$PIDFILE"
 case $PID in '' | *[!0-9]*) exit 0 ;; esac
 # The daemon and nobody else. The file outlives a daemon that was killed, its
 # number goes to whatever starts next, and a process that does not expect
-# SIGUSR1 is ended by it. Same test as the init script's daemon_pid.
+# SIGUSR1 is ended by it. Same test as the init script's daemon_pid: the name,
+# the command, and -- where the file has it -- when the process started
+# (/proc/<pid>/stat field 22, the 20th after the name), which a later process
+# with the same number does not share.
 read -r COMM 2>/dev/null < "/proc/$PID/comm" || exit 0
 [ "$COMM" = keenetic-xray ] || exit 0
 tr '\0' '\n' 2>/dev/null < "/proc/$PID/cmdline" | grep -qx daemon || exit 0
+if [ -n "$TOK" ]; then
+    read -r STAT 2>/dev/null < "/proc/$PID/stat" || exit 0
+    [ "$(echo "${STAT##*) }" | awk '{print $20}')" = "$TOK" ] || exit 0
+fi
 kill -USR1 "$PID" 2>/dev/null
 
 exit 0

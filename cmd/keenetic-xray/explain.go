@@ -48,6 +48,12 @@ type explainEnv struct {
 	// so the answer is the one its clients get.
 	resolve func(ctx context.Context, name string) ([]string, error)
 
+	// resolve6 returns the IPv6 addresses of a name, and lanIPv6 says whether
+	// the home network has IPv6 at all. Adaptive routing is IPv4 only: where
+	// both hold, the devices have a way to the site that nothing below is about.
+	resolve6 func(ctx context.Context, name string) []string
+	lanIPv6  bool
+
 	// cname returns the canonical name behind a name (the end of its CNAME chain).
 	// The router follows CNAME chains when it matches a DNS-routing list, so a
 	// name whose CDN target is on a list is routed although it is not itself.
@@ -242,6 +248,7 @@ type explainReport struct {
 	ResolveErr error
 	CNAME      string // the canonical name behind Name, "" when there is none
 	Addrs      []explainAddr
+	IPv6       []string // Name's IPv6 addresses, when the home network has IPv6 to reach them by
 
 	Source    string // where the lists were read from: "роутер" | "конфиг"
 	RoutesErr error  // why the router's lists could not be read (Source is "конфиг" then)
@@ -358,6 +365,10 @@ func buildExplain(ctx context.Context, env explainEnv, query string) (*explainRe
 				r.Remembered = &env.sites[i]
 			}
 		}
+	}
+
+	if name != "" && env.lanIPv6 && env.resolve6 != nil {
+		r.IPv6 = env.resolve6(ctx, name)
 	}
 
 	var ips []net.IP
@@ -582,6 +593,16 @@ func renderExplain(r *explainReport) string {
 			}
 			fmt.Fprintf(&b, "Имя → %s (%s)\n", strings.Join(ips, ", "), how)
 		}
+	}
+
+	if len(r.IPv6) > 0 {
+		shown := r.IPv6
+		more := ""
+		if len(shown) > 2 {
+			shown, more = shown[:2], fmt.Sprintf(" и ещё %d", len(r.IPv6)-2)
+		}
+		fmt.Fprintf(&b, "⚠️ У сайта есть и адреса IPv6 (%s%s), а в домашней сети IPv6 включён: устройства могут ходить на сайт по нему. Всё ниже — про IPv4: соединения по IPv6 адаптивная маршрутизация не видит и в туннель не переправляет.\n",
+			strings.Join(shown, ", "), more)
 	}
 
 	if !r.OnRouter {
@@ -811,6 +832,27 @@ func explainResolve(ctx context.Context, name string) ([]string, error) {
 	return out, nil
 }
 
+// explainResolve6 returns name's IPv6 addresses by the same resolver, none if
+// it has none or cannot be resolved: explainResolve says what went wrong.
+func explainResolve6(ctx context.Context, name string) []string {
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(rctx, name)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, a := range addrs {
+		if a.IP.To4() == nil && a.IP.IsGlobalUnicast() && !seen[a.IP.String()] {
+			seen[a.IP.String()] = true
+			out = append(out, a.IP.String())
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // explainMaxCNAMEHops bounds the chain followed.
 const explainMaxCNAMEHops = 8
 
@@ -882,6 +924,9 @@ func explainNow(ctx context.Context, query string) (string, error) {
 		env.sites = snap.Sites
 	}
 	if keenetic.Available() {
+		if iface, err := keenetic.LANInterfaceOSName(ctx); err == nil && cfg.AdaptiveRoute.Enabled {
+			env.resolve6, env.lanIPv6 = explainResolve6, keenetic.InterfaceHasPublicIPv6(iface)
+		}
 		env.routes = keenetic.AllRoutes
 		env.members = func(ctx context.Context) ([]adaptiveroute.Member, error) {
 			return adaptiveroute.MembersDetailed(ctx, adaptiveRouteIPSet)

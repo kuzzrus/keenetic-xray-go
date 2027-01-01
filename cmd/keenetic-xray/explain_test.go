@@ -565,3 +565,29 @@ func TestExplainNow_RussianRangeCountsOnlyWhileExcluded(t *testing.T) {
 		}
 	}
 }
+
+// Adaptive routing is IPv4 only. Where the home network has IPv6 and the site
+// does too, a device may be going there by a way that the rest of the answer
+// says nothing about -- and "напрямую" was read as "not blocked".
+func TestExplain_ASiteThatIsAlsoReachedByIPv6(t *testing.T) {
+	const warning = "У сайта есть и адреса IPv6"
+	six := func(addrs ...string) func(context.Context, string) []string {
+		return func(context.Context, string) []string { return addrs }
+	}
+	env := explainTestEnv()
+	env.resolve = resolvesTo("198.51.100.1")
+	env.resolve6, env.lanIPv6 = six("2001:db8::1", "2001:db8::2", "2001:db8::3"), true
+	out := explainText(t, env, "example.com")
+	mustHave(t, out, warning, "2001:db8::1, 2001:db8::2 и ещё 1", "Всё ниже — про IPv4")
+
+	mustNotHave(t, explainText(t, env, "198.51.100.1"), warning) // asked about an address, not a site
+
+	env.lanIPv6 = false // the site has them, the devices have no way there
+	mustNotHave(t, explainText(t, env, "example.com"), warning)
+
+	env.resolve6, env.lanIPv6 = six(), true // IPv4 only
+	mustNotHave(t, explainText(t, env, "example.com"), warning)
+
+	env.resolve6 = nil // not a router, or adaptive routing is off: nobody asked
+	mustNotHave(t, explainText(t, env, "example.com"), warning)
+}

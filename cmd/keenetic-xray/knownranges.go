@@ -68,6 +68,10 @@ func runKnownRangesRefresh(ctx context.Context, logf func(string, ...any)) {
 		logf("known-ranges: refresh returned no usable ranges -- keeping the previous copy")
 		return
 	}
+	if prev := knownranges.CurrentLen(); knownRangesShrink.refuses(prev, table.Len()) {
+		logf("known-ranges: refresh returned %d ranges where there are %d -- keeping the previous copy unless the next one says the same", table.Len(), prev)
+		return
+	}
 	if err := knownranges.SaveCacheRaw(knownRangesCachePath(), raw); err != nil {
 		// The freshly fetched table is still good even if persisting it
 		// failed -- no reason to throw away a successful fetch over a

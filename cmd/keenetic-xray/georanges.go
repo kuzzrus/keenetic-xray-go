@@ -365,6 +365,10 @@ func runGeorangesRefresh(ctx context.Context, logf func(string, ...any)) bool {
 		logf("georanges: refresh failed: %v", err)
 		return false
 	}
+	if prev := georanges.CurrentLen(); georangesShrink.refuses(prev, table.Len()) {
+		logf("georanges: refresh returned %d Russian ranges where there are %d -- keeping the previous copy unless the next one says the same", table.Len(), prev)
+		return false
+	}
 	if err := knownranges.SaveCacheRaw(georangesCachePath(), raw); err != nil {
 		// The freshly fetched table is still good even if persisting it
 		// failed -- no reason to throw away a successful fetch over a

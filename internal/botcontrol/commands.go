@@ -25,6 +25,7 @@ import (
 	"github.com/kuzzrus/keenetic-xray-go/internal/selfupdate"
 	"github.com/kuzzrus/keenetic-xray-go/internal/subscription"
 	"github.com/kuzzrus/keenetic-xray-go/internal/tungate"
+	"github.com/kuzzrus/keenetic-xray-go/internal/updatecheck"
 	"github.com/kuzzrus/keenetic-xray-go/internal/version"
 	"github.com/kuzzrus/keenetic-xray-go/internal/xraycore"
 	"github.com/kuzzrus/keenetic-xray-go/internal/xrayctl"
@@ -114,8 +115,16 @@ type RouterHandler struct {
 	InitScript string
 
 	// InstallURL is the install.sh the self_update action re-runs.
-	// Empty -> defaultInstallURL.
+	// Empty -> that of the latest release, fetched by its tag (LatestRelease).
 	InstallURL string
+
+	// LatestRelease names the release an update installs: its tag, "v0.32.140".
+	// The install.sh that runs as root is then the one that release was cut
+	// from, and it installs that release -- not whatever `main` holds when the
+	// button is pressed, which a commit reaches with no tag, no draft and none
+	// of a release's tests. nil with no InstallURL -> self_update returns an
+	// error.
+	LatestRelease func(ctx context.Context) (string, error)
 
 	// CronFile, WatchdogScript and WatchdogLog back the watchdog_*
 	// actions -- same path helpers cmd/keenetic-xray uses
@@ -218,7 +227,10 @@ type RouterHandler struct {
 	SelfUpdateEvents chan<- Event
 }
 
-const defaultInstallURL = "https://raw.githubusercontent.com/kuzzrus/keenetic-xray-go/main/install.sh"
+// installURL is the install.sh of one release.
+func installURL(tag string) string {
+	return "https://raw.githubusercontent.com/" + selfupdate.Repo + "/" + tag + "/install.sh"
+}
 
 // Handle implements Handler. It scrubs known secrets out of both the
 // output and any error before they leave the router for the control
@@ -429,7 +441,7 @@ func (h *RouterHandler) handle(ctx context.Context, cmd Command) (string, error)
 	case ActionUpdateCore:
 		return h.updateCore(ctx, cmd.Args)
 	case ActionSelfUpdate:
-		return h.selfUpdate()
+		return h.selfUpdate(ctx)
 	case ActionFailoverShow:
 		return h.Config.Failover.TunablesText(), nil
 	case ActionFailoverSet:
@@ -1594,9 +1606,9 @@ func (h *RouterHandler) setPorts(ctx context.Context, args []string) (string, er
 // so this process can post the result before opkg replaces the binary
 // under it.
 //
-// First it drops a rollback marker (the version being left + the exact
-// .ipk URL to get back to it) so the restarted daemon can watch itself
-// come up and, if it doesn't, hand the operator a one-line
+// First it drops a rollback marker (where to go back to: the last version
+// seen working here, and the exact .ipk of it) so the restarted daemon can
+// watch itself come up and, if it doesn't, hand the operator a one-line
 // `keenetic-xray internal self-rollback`.
 // selfUpdateOverallTimeout bounds the detached self-update chain as a
 // WHOLE (curl, install.sh's own fetches, opkg install, postinst --
@@ -1619,7 +1631,7 @@ func (h *RouterHandler) setPorts(ctx context.Context, args []string) (string, er
 // gets logged instead of hanging indefinitely.
 const selfUpdateOverallTimeout = 15 * time.Minute
 
-func (h *RouterHandler) selfUpdate() (string, error) {
+func (h *RouterHandler) selfUpdate(ctx context.Context) (string, error) {
 	// A second click while one run is already in flight used to just
 	// race it -- two overlapping opkg installs, two prerm/postinst
 	// cycles. Lock freshness (not mere existence) so a run that crashed
@@ -1632,20 +1644,51 @@ func (h *RouterHandler) selfUpdate() (string, error) {
 		_ = os.WriteFile(h.SelfUpdateLock, nil, 0o644) // best-effort -- a write failure just means no lock, not a blocked update
 	}
 
-	url := h.InstallURL
-	if url == "" {
-		url = defaultInstallURL
+	unlock := func() {
+		if h.SelfUpdateLock != "" {
+			_ = os.Remove(h.SelfUpdateLock)
+		}
 	}
 
+	url, tag := h.InstallURL, ""
+	if url == "" {
+		var err error
+		if tag, err = h.latestRelease(ctx); err != nil {
+			unlock()
+			return "", fmt.Errorf("не узнал, какой релиз последний (%w) — обновление не начато, попробуйте позже", err)
+		}
+		url = installURL(tag)
+	}
+
+	// The marker is one attempt; the way back it names is not this version
+	// unless this version has been seen working (selfupdate.WayBack). Pressed
+	// a second time after an update that did not come up, "update" used to
+	// write the version that did not come up over the one that had worked.
 	rollbackNote := ""
+	var marker selfupdate.Marker
 	wroteMarker := false
+	before, hadMarker := selfupdate.Marker{}, false
 	if h.SelfUpdateMarker != "" {
-		if m, err := selfupdate.NewMarker(version.Version, nil); err != nil {
+		before, hadMarker = selfupdate.ReadMarker(h.SelfUpdateMarker)
+		program, _ := selfExe()
+		m, err := selfupdate.NewMarker(version.Version, program, selfupdate.WayBack(h.SelfUpdateMarker, version.Version), nil)
+		if err != nil {
 			rollbackNote = " (без точки отката: " + err.Error() + ")"
 		} else if err := selfupdate.WriteMarker(h.SelfUpdateMarker, m); err != nil {
 			rollbackNote = " (маркер отката не записан: " + err.Error() + ")"
 		} else {
-			wroteMarker = true
+			marker, wroteMarker = m, true
+		}
+	}
+	// unmark takes this attempt's marker back, when the attempt installed
+	// nothing: what was there before it is the operator's rollback point.
+	unmark := func() {
+		switch {
+		case !wroteMarker:
+		case hadMarker:
+			_ = selfupdate.WriteMarker(h.SelfUpdateMarker, before)
+		default:
+			_ = selfupdate.ClearMarker(h.SelfUpdateMarker)
 		}
 	}
 
@@ -1687,6 +1730,10 @@ func (h *RouterHandler) selfUpdate() (string, error) {
 		self, _ = selfExe()
 	}
 	fetch, fetchEnv := selfUpdateFetch(url, tmpScript, h.Config.Failover.SOCKSPort, self)
+	if tag != "" {
+		// The release this install.sh is of is the one it installs.
+		fetchEnv += "KEENETIC_XRAY_RELEASE_TAG=" + tag + " "
+	}
 	cmd := "sleep 2; " + fetch + " && " + fetchEnv + "sh " + tmpScript + "; rc=$?; rm -f " + tmpScript + rmLock + "; exit $rc"
 	// See selfUpdateOverallTimeout's own doc comment for why this needs
 	// its own fresh, independent deadline rather than reusing whatever
@@ -1727,16 +1774,22 @@ func (h *RouterHandler) selfUpdate() (string, error) {
 		// selfUpdateOverallTimeout, and the marker had the next daemon
 		// start announce a reinstall that never happened. Only a marker
 		// this call wrote: one kept from an earlier update that didn't
-		// come up is the operator's rollback point.
-		if h.SelfUpdateLock != "" {
-			_ = os.Remove(h.SelfUpdateLock)
-		}
-		if wroteMarker {
-			_ = selfupdate.ClearMarker(h.SelfUpdateMarker)
-		}
+		// come up is the operator's rollback point, and it goes back.
+		unlock()
+		unmark()
 		return "", fmt.Errorf("запуск обновления: %w", err)
 	}
-	go h.logSelfUpdateOutcome(c, cancel)
+	go h.logSelfUpdateOutcome(c, cancel, func() {
+		// An installer that failed before opkg replaced the program has
+		// changed nothing: then it is not "an update that did not come up",
+		// and a restart of the daemon for any other reason must not report
+		// a reinstall. One that got further leaves the marker to the next
+		// daemon, which watches what it became.
+		program, _ := selfExe()
+		if wroteMarker && marker.Program != "" && marker.Program == selfupdate.ProgramStamp(program) {
+			unmark()
+		}
+	})
 	// "~2с" used to describe the whole update here -- it's actually only
 	// the pause before the download even starts (c's own leading `sleep
 	// 2`), not the full cycle (fetch, opkg install/postinst, daemon
@@ -1749,6 +1802,24 @@ func (h *RouterHandler) selfUpdate() (string, error) {
 	// window (still unexplained) makes either a short or a long number
 	// equally likely to read as wrong.
 	return "обновление агента запущено — результат появится в этом же сообщении" + rollbackNote, nil
+}
+
+// latestRelease is LatestRelease, bounded, with its answer checked: the tag
+// goes into a URL and a shell command.
+func (h *RouterHandler) latestRelease(ctx context.Context) (string, error) {
+	if h.LatestRelease == nil {
+		return "", errors.New("этому агенту не сказали, где смотреть релизы")
+	}
+	lctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	tag, err := h.LatestRelease(lctx)
+	if err != nil {
+		return "", err
+	}
+	if !updatecheck.IsVersion(tag) {
+		return "", fmt.Errorf("неожиданное имя релиза %q", tag)
+	}
+	return tag, nil
 }
 
 // selfUpdateFetch is the self-update chain's download of install.sh, as
@@ -1790,9 +1861,14 @@ func selfUpdateFetch(url, dest string, socksPort int, self string) (fetch, env s
 // to see the child finish -- if prerm kills it first, that's fine: the
 // child now keeps going regardless (see selfUpdate's own doc comment),
 // and the *next* process's watchPostUpdate takes over the reporting job.
-func (h *RouterHandler) logSelfUpdateOutcome(c *exec.Cmd, cancel context.CancelFunc) {
+//
+// failed is called when install.sh did not succeed, before anything is said.
+func (h *RouterHandler) logSelfUpdateOutcome(c *exec.Cmd, cancel context.CancelFunc, failed func()) {
 	defer cancel() // releases selfUpdateOverallTimeout's context once c.Wait() returns, one way or another
 	err := c.Wait()
+	if err != nil {
+		failed()
+	}
 	if h.Logf == nil {
 		return
 	}

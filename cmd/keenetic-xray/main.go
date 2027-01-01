@@ -437,6 +437,7 @@ func startAgent(ctx context.Context, cfg *config.Config, d *failover.Daemon, log
 		Logf:                   logf,
 		QualityStatePath:       qualityStatePath(),
 		SubRefreshStatePath:    subscriptionRefreshStatePath(),
+		LatestRelease:          latestRelease,
 		SelfUpdateMarker:       selfUpdateMarkerPath(),
 		SelfUpdateLog:          selfUpdateLogPath(),
 		SelfUpdateLock:         selfUpdateLockPath(),

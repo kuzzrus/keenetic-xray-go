@@ -17,7 +17,9 @@ import (
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/diskspace"
 	"github.com/kuzzrus/keenetic-xray-go/internal/failover"
+	"github.com/kuzzrus/keenetic-xray-go/internal/netfetch"
 	"github.com/kuzzrus/keenetic-xray-go/internal/selfupdate"
+	"github.com/kuzzrus/keenetic-xray-go/internal/updatecheck"
 	"github.com/kuzzrus/keenetic-xray-go/internal/version"
 	"github.com/kuzzrus/keenetic-xray-go/internal/xrayctl"
 )
@@ -54,6 +56,15 @@ func postUpdateProbe(cfg *config.Config) func(context.Context) error {
 	}
 }
 
+// latestRelease is the tag of the newest release, asked of GitHub the way this
+// router downloads everything else: as is, with a small TLS hello, through its
+// own tunnel. Asked anew every time: an answer an hour old would have the
+// update button install the release before the one it was pressed for.
+func latestRelease(ctx context.Context) (string, error) {
+	c := updatecheck.Checker{HTTP: netfetch.Client(40 * time.Second)}
+	return c.LatestAppVersion(ctx)
+}
+
 // postUpdateWindow is how long the daemon waits for itself to reach a
 // steady state after a self-update before declaring the update bad.
 // postUpdatePoll is the gap between checks. Both overridden in tests.
@@ -87,51 +98,112 @@ type steadyStateFn func(context.Context) (failover.State, bool)
 // initial ActivePrimary value forever with no working xray process
 // behind it at all. A real probe through the actual SOCKS/HTTP inbound
 // can't be fooled by that.
+//
+// It is also what moves the way back on (selfupdate.Good): to the running
+// version, once that has passed the same check -- after an update, or with no
+// marker at all on a router that has no version noted yet, or another one.
 func watchPostUpdate(ctx context.Context, state steadyStateFn, probe func(context.Context) error, markerPath string, out chan<- botcontrol.Event, logf func(string, ...any)) {
 	defer close(out)
+	running := trimV(version.Version)
+	goodPath := selfupdate.GoodPath(markerPath)
 
 	m, ok := selfupdate.ReadMarker(markerPath)
-	if !ok {
-		return
-	}
 	// A leftover from something else entirely (this build somehow didn't
 	// swap, or the marker is just old) -- don't nag about it, just tidy up.
-	if time.Since(m.StartedAt) > 15*time.Minute {
+	if ok && time.Since(m.StartedAt) > 15*time.Minute {
 		_ = selfupdate.ClearMarker(markerPath)
+		ok = false
+	}
+	if !ok {
+		if g, noted := selfupdate.ReadGood(goodPath); noted && g.Version == running {
+			return
+		}
+		if _, err := packageArch(); err != nil {
+			return // not a router's build: nothing to note
+		}
+		if _, up := waitUp(ctx, state, probe, func(string, ...any) {}); up {
+			noteGood(ctx, goodPath, logf)
+		}
 		return
 	}
-	// A fresh marker whose PrevVersion already matches what's running:
-	// a same-version reinstall (`update` re-run with nothing new to
-	// install). Real work happened -- opkg genuinely reinstalled and
-	// restarted the daemon -- so this gets its own confirmation instead
-	// of silently vanishing the way a stale leftover does; before this,
-	// the operator had no way to tell "reinstalled cleanly" apart from
-	// "the marker just got lost" (2026-09-20 audit, UPD-02).
-	if m.PrevVersion == trimV(version.Version) {
+	if m.From() == running {
+		// The program is the file it was when the update began: the installer
+		// did not get as far as opkg, or opkg let it be. The restart that
+		// brought us here is somebody else's, and to call it "reinstalled" is
+		// to report an update that did not happen.
+		if m.Program != "" && m.Program == selfupdate.ProgramStamp(programPath()) {
+			_ = selfupdate.ClearMarker(markerPath)
+			logf("post-update: программа та же, что до обновления — установщик её не заменил")
+			send(ctx, out, botcontrol.Event{
+				Kind: "self_update",
+				Text: fmt.Sprintf("⚠️ обновление не состоялось: установщик не заменил программу, работает прежняя %s.\nПодробности: keenetic-xray logs / 📜 Логи", running),
+				Time: time.Now(),
+			})
+			return
+		}
+		// A fresh marker whose version already matches what's running:
+		// a same-version reinstall (`update` re-run with nothing new to
+		// install). Real work happened -- opkg genuinely reinstalled and
+		// restarted the daemon -- so this gets its own confirmation instead
+		// of silently vanishing the way a stale leftover does; before this,
+		// the operator had no way to tell "reinstalled cleanly" apart from
+		// "the marker just got lost" (2026-09-20 audit, UPD-02).
+		//
+		// Not for a version that has not been seen working yet, though --
+		// "update" pressed again after an update that did not come up: that
+		// one is watched like any other, and the way back stays.
+		if m.PrevVersion == running {
+			_ = selfupdate.ClearMarker(markerPath)
+			logf("post-update: переустановка версии %s завершена", running)
+			send(ctx, out, botcontrol.Event{
+				Kind: "self_update",
+				Text: fmt.Sprintf("✅ переустановка %s завершена", running),
+				Time: time.Now(),
+			})
+			return
+		}
+	}
+
+	what := fmt.Sprintf("обновление %s → %s", m.From(), running)
+	if m.From() == running {
+		what = "переустановка " + running
+	}
+	logf("post-update: слежу за тем, как поднимется %s (до %s); откат, если что, на %s", running, postUpdateWindow, m.PrevVersion)
+	st, up := waitUp(ctx, state, probe, logf)
+	if ctx.Err() != nil {
+		return
+	}
+	if up {
+		noteGood(ctx, goodPath, logf)
 		_ = selfupdate.ClearMarker(markerPath)
-		logf("post-update: переустановка версии %s завершена", trimV(version.Version))
+		logf("post-update: демон в эфире (%s), живой пробник прошёл", st)
 		send(ctx, out, botcontrol.Event{
 			Kind: "self_update",
-			Text: fmt.Sprintf("✅ переустановка %s завершена", trimV(version.Version)),
+			Text: fmt.Sprintf("✅ %s: демон в эфире", what),
 			Time: time.Now(),
 		})
 		return
 	}
 
-	logf("post-update: слежу за переходом %s → %s (до %s)", m.PrevVersion, trimV(version.Version), postUpdateWindow)
+	logf("post-update: демон не вышел в эфир за %s после обновления до %s", postUpdateWindow, running)
+	send(ctx, out, botcontrol.Event{
+		Kind: "self_update",
+		Text: fmt.Sprintf("⚠️ обновление до %s: демон не вышел в эфир за %s.\nОткат на %s:  keenetic-xray internal self-rollback", running, postUpdateWindow, m.PrevVersion),
+		Time: time.Now(),
+	})
+	// Marker kept on purpose: `internal self-rollback` needs it.
+}
+
+// waitUp waits, for postUpdateWindow at most, for the daemon to be past the
+// pause after a switch and to pass the live probe. st is the state it was up
+// in.
+func waitUp(ctx context.Context, state steadyStateFn, probe func(context.Context) error, logf func(string, ...any)) (st failover.State, up bool) {
 	deadline := time.Now().Add(postUpdateWindow)
 	for {
 		if st, ran := state(ctx); ran && st != failover.StateCooldown {
 			perr := probe(ctx)
 			if perr == nil {
-				_ = selfupdate.ClearMarker(markerPath)
-				logf("post-update: демон в эфире (%s), живой пробник прошёл", st)
-				send(ctx, out, botcontrol.Event{
-					Kind: "self_update",
-					Text: fmt.Sprintf("✅ обновление %s → %s: демон в эфире", m.PrevVersion, trimV(version.Version)),
-					Time: time.Now(),
-				})
-				return
+				return st, true
 			}
 			// A freshly-restarted xray may just need another moment to
 			// actually start accepting connections -- same reasoning as
@@ -140,22 +212,36 @@ func watchPostUpdate(ctx context.Context, state steadyStateFn, probe func(contex
 			logf("post-update: состояние %s, но живой пробник пока не проходит (%v)", st, perr)
 		}
 		if !time.Now().Before(deadline) {
-			break
+			return st, false
 		}
 		select {
 		case <-ctx.Done():
-			return
+			return st, false
 		case <-time.After(postUpdatePoll):
 		}
 	}
+}
 
-	logf("post-update: демон не вышел в эфир за %s после обновления до %s", postUpdateWindow, trimV(version.Version))
-	send(ctx, out, botcontrol.Event{
-		Kind: "self_update",
-		Text: fmt.Sprintf("⚠️ обновление до %s: демон не вышел в эфир за %s.\nОткат:  keenetic-xray internal self-rollback", trimV(version.Version), postUpdateWindow),
-		Time: time.Now(),
-	})
-	// Marker kept on purpose: `internal self-rollback` needs it.
+// Variables so that a test can be a router of either architecture, and need no
+// network.
+var (
+	packageArch      = selfupdate.RuntimeArch
+	releaseChecksums = func(ctx context.Context, url string) ([]byte, error) { return netfetch.Get(ctx, url, 1<<20) }
+)
+
+// noteGood records the running version as the one to roll back to from now on
+// (selfupdate.Good): it has just passed its check.
+func noteGood(ctx context.Context, goodPath string, logf func(string, ...any)) {
+	arch, err := packageArch()
+	if err != nil {
+		return // not a router's build: there is no package to go back to
+	}
+	gctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	g := selfupdate.Installed(version.Version, programPath(), arch)
+	if err := selfupdate.NoteGood(gctx, goodPath, g, releaseChecksums); err != nil {
+		logf("post-update: не записалось, что %s работает (%v) — точка отката осталась прежней", g.Version, err)
+	}
 }
 
 func send(ctx context.Context, out chan<- botcontrol.Event, ev botcontrol.Event) {
@@ -308,6 +394,7 @@ func runRollback(markerPath, dir string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	opts := selfupdate.RollbackOptions{
+		Running: version.Version,
 		OpkgLog: rollbackLogPath(),
 		Program: programPath(),
 		Log:     func(format string, a ...any) { fmt.Printf(format+"\n", a...) },

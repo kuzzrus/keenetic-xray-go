@@ -8,6 +8,7 @@
 package selfupdate
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,33 +19,57 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/diskspace"
 	"github.com/kuzzrus/keenetic-xray-go/internal/netfetch"
+	"github.com/kuzzrus/keenetic-xray-go/internal/updatecheck"
 )
 
 // Repo is the GitHub owner/repo the release .ipk assets live under.
 const Repo = "kuzzrus/keenetic-xray-go"
 
 // Marker is what the agent writes before triggering an update, so a
-// post-update health check (or a manual rollback) can get back to the
-// exact build it left.
+// post-update health check (or a manual rollback) can get back to a build
+// that worked. It is one attempt: the way back itself is Good, and an
+// attempt only carries a copy of it.
 type Marker struct {
-	PrevVersion string    `json:"prev_version"` // e.g. "0.27.0" (no leading v)
+	PrevVersion string    `json:"prev_version"` // where a rollback goes, e.g. "0.27.0" (no leading v)
 	IPKURL      string    `json:"ipk_url"`
 	Arch        string    `json:"arch"` // "aarch64-3.10" | "mipsel-3.4"
 	StartedAt   time.Time `json:"started_at"`
+
+	// SHA256 of that package, if it was noted while the version worked.
+	// "" -> Rollback asks the release's checksums.txt.
+	SHA256 string `json:"sha256,omitempty"`
+	// FromVersion is what ran when the update began, where that is not
+	// PrevVersion: a version that never came up is not the way back, so an
+	// update started from one keeps the way back it had.
+	FromVersion string `json:"from_version,omitempty"`
+	// Program is what the installed program was then (ProgramStamp). Still
+	// the same afterwards: the installer did not get to replace it.
+	Program string `json:"program,omitempty"`
+}
+
+// From is the version that ran when the update began.
+func (m Marker) From() string {
+	if m.FromVersion != "" {
+		return m.FromVersion
+	}
+	return m.PrevVersion
 }
 
 // WriteMarker saves m atomically (0644 -- it holds no secrets, only a
 // public release URL).
-func WriteMarker(path string, m Marker) error {
+func WriteMarker(path string, m Marker) error { return writeJSON(path, m) }
+
+func writeJSON(path string, v any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(m, "", "  ")
+	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -107,30 +132,154 @@ func DetectArch(runOpkg func(args ...string) (string, error)) (string, error) {
 
 // IPKURL is the deterministic release-asset URL for one version+arch,
 // e.g. .../releases/download/v0.27.0/keenetic-xray_0.27.0-1_aarch64-3.10.ipk
-func IPKURL(version, arch string) string {
+func IPKURL(version, arch string) string { return PackageURL(version, arch, false) }
+
+// unpackedArch is the one architecture a release has the second package for:
+// the program as it was built, without UPX, for the routers with 128 MB of RAM
+// (.github/workflows/release.yml; install.sh picks it there).
+const unpackedArch = "mipsel-3.4"
+
+// PackageURL is IPKURL for the package a router really has: the unpacked one
+// where that is what is installed. A rollback that fetched the packed one
+// regardless put back a program such a router may not have the RAM to start.
+func PackageURL(version, arch string, unpacked bool) string {
 	v := strings.TrimPrefix(version, "v")
-	return fmt.Sprintf("https://github.com/%s/releases/download/v%s/keenetic-xray_%s-1_%s.ipk", Repo, v, v, arch)
+	suffix := ""
+	if unpacked && arch == unpackedArch {
+		suffix = "_unpacked"
+	}
+	return fmt.Sprintf("https://github.com/%s/releases/download/v%s/keenetic-xray_%s-1_%s%s.ipk", Repo, v, v, arch, suffix)
 }
 
-// NewMarker builds a Marker for the currently-running version, detecting
-// the arch. version is version.Version (may carry a leading "v").
-func NewMarker(version string, runOpkg func(args ...string) (string, error)) (Marker, error) {
-	arch, err := DetectArch(runOpkg)
+// Unpacked reports whether the program at path is one that UPX has not packed.
+// A packed one carries UPX's mark right after its ELF headers: at 152 bytes in
+// for mipsel, 236 for aarch64 (UPX 4.2.2, which is what the releases are packed
+// with). False where the file cannot be read: the packed package is the
+// ordinary one.
+func Unpacked(path string) bool {
+	f, err := os.Open(path)
 	if err != nil {
-		return Marker{}, err
+		return false
 	}
+	defer f.Close()
+	head := make([]byte, 1024)
+	n, _ := io.ReadFull(f, head)
+	head = head[:n]
+	return bytes.HasPrefix(head, []byte("\x7fELF")) && !bytes.Contains(head, []byte("UPX!"))
+}
+
+// RuntimeArch is the opkg architecture of the package this very program came
+// in. Unlike DetectArch it asks nobody, so it is safe while opkg runs -- which
+// is when a daemon that an install has just started looks.
+func RuntimeArch() (string, error) {
+	switch runtime.GOARCH {
+	case "arm64":
+		return "aarch64-3.10", nil
+	case "mipsle":
+		return "mipsel-3.4", nil
+	}
+	return "", fmt.Errorf("no package is built for %s", runtime.GOARCH)
+}
+
+// Good is the last version that was seen working on this router, with the
+// exact package it came in: where a rollback goes. Only a version that has
+// come up and passed its check moves it on, never a press of "update" --
+// kept in the marker alone, the way back was overwritten by the second press
+// after an update that did not come up, and removed by the restart after it.
+type Good struct {
+	Version string    `json:"version"` // no leading v
+	IPKURL  string    `json:"ipk_url"`
+	Arch    string    `json:"arch"`
+	SHA256  string    `json:"sha256,omitempty"` // of that package; "" if the release's checksums.txt could not be had
+	At      time.Time `json:"at"`
+}
+
+// GoodPath is where Good is kept: next to the marker.
+func GoodPath(markerPath string) string {
+	return filepath.Join(filepath.Dir(markerPath), "self-update-good.json")
+}
+
+// WriteGood saves g atomically.
+func WriteGood(path string, g Good) error { return writeJSON(path, g) }
+
+// ReadGood loads Good; ok is false when there is none or it's unreadable.
+func ReadGood(path string) (g Good, ok bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return Good{}, false
+	}
+	if err := json.Unmarshal(b, &g); err != nil || g.Version == "" || g.IPKURL == "" {
+		return Good{}, false
+	}
+	return g, true
+}
+
+// Installed describes the package that version came in on this router, as far
+// as the program itself tells: its architecture and whether it is packed.
+func Installed(version, program, arch string) Good {
 	v := strings.TrimPrefix(version, "v")
-	return Marker{
-		PrevVersion: v,
-		IPKURL:      IPKURL(v, arch),
-		Arch:        arch,
-		StartedAt:   time.Now(),
-	}, nil
+	return Good{Version: v, IPKURL: PackageURL(v, arch, Unpacked(program)), Arch: arch, At: time.Now()}
+}
+
+// NoteGood records that the running version works. get fetches the release's
+// checksums.txt for the package's sha256, so that a rollback to it can be
+// checked against what the package was while it worked, and needs nothing but
+// the package itself; an error from get leaves the sum out. A version that is
+// noted already, sum and all, is left alone.
+func NoteGood(ctx context.Context, goodPath string, g Good, get func(ctx context.Context, url string) ([]byte, error)) error {
+	if old, ok := ReadGood(goodPath); ok && old.Version == g.Version && old.IPKURL == g.IPKURL {
+		if old.SHA256 != "" {
+			return nil
+		}
+		g.At = old.At
+	}
+	if get != nil {
+		if sums, err := get(ctx, ChecksumsURL(g.Version)); err == nil {
+			g.SHA256 = checksumFor(string(sums), path.Base(g.IPKURL))
+		}
+	}
+	return WriteGood(goodPath, g)
+}
+
+// WayBack is where a rollback would go from the running version: the last one
+// seen working, or, on a router that has none noted yet, what an update that
+// never came up was leaving. nil: the running version is all there is.
+func WayBack(markerPath, running string) *Good {
+	if g, ok := ReadGood(GoodPath(markerPath)); ok {
+		return &g
+	}
+	if m, ok := ReadMarker(markerPath); ok && m.PrevVersion != strings.TrimPrefix(running, "v") {
+		return &Good{Version: m.PrevVersion, IPKURL: m.IPKURL, Arch: m.Arch, SHA256: m.SHA256}
+	}
+	return nil
+}
+
+// NewMarker builds the marker of an update that begins now from the running
+// version (version.Version, may carry a leading "v"), whose program is at
+// program. back is WayBack; nil -> the running version itself, in the package
+// that is installed, with the arch asked of opkg.
+func NewMarker(running, program string, back *Good, runOpkg func(args ...string) (string, error)) (Marker, error) {
+	v := strings.TrimPrefix(running, "v")
+	m := Marker{StartedAt: time.Now(), Program: ProgramStamp(program)}
+	if back == nil {
+		arch, err := DetectArch(runOpkg)
+		if err != nil {
+			return Marker{}, err
+		}
+		g := Installed(v, program, arch)
+		back = &g
+	}
+	m.PrevVersion, m.IPKURL, m.Arch, m.SHA256 = back.Version, back.IPKURL, back.Arch, back.SHA256
+	if back.Version != v {
+		m.FromVersion = v
+	}
+	return m, nil
 }
 
 // RollbackOptions carries the seams Rollback needs; all nil-able for the
 // real thing.
 type RollbackOptions struct {
+	Running      string // the version that is installed now; "" -> not known
 	DownloadPath string // where the .ipk is fetched to; "" -> /opt/keenetic-xray-rollback.ipk
 	OpkgLog      string // where opkg's own output goes; "" -> /opt/var/log/keenetic-xray/rollback.log
 	Program      string // the installed program; "" -> /opt/sbin/keenetic-xray
@@ -157,10 +306,21 @@ const (
 // downgrade, since opkg won't step back a version on its own). The
 // package's own postinst restarts the daemon. On success the marker is
 // cleared.
+//
+// With no marker -- the update is long over, or its marker went with a
+// restart -- the way back is the last version seen working, unless that is
+// the one installed.
 func Rollback(ctx context.Context, markerPath string, o RollbackOptions) error {
 	m, ok := ReadMarker(markerPath)
 	if !ok {
-		return fmt.Errorf("нет маркера обновления (%s) — откатывать не к чему", markerPath)
+		g, known := ReadGood(GoodPath(markerPath))
+		switch {
+		case !known:
+			return fmt.Errorf("нет маркера обновления (%s) — откатывать не к чему", markerPath)
+		case g.Version == strings.TrimPrefix(o.Running, "v"):
+			return fmt.Errorf("стоит %s — последняя версия, которая здесь работала, откатывать не к чему", g.Version)
+		}
+		m = Marker{PrevVersion: g.Version, IPKURL: g.IPKURL, Arch: g.Arch, SHA256: g.SHA256}
 	}
 	logf := o.Log
 	if logf == nil {
@@ -380,40 +540,59 @@ func ChecksumsURL(version string) string {
 	return fmt.Sprintf("https://github.com/%s/releases/download/v%s/checksums.txt", Repo, v)
 }
 
-// verifyIPK checks the downloaded .ipk against the checksums.txt of the
-// release it came from, as install.sh does for an install (2026-09-27
-// external review, R-4). A mismatch refuses the rollback. A checksums.txt
-// that can't be fetched, or that has no line for this .ipk (releases
-// older than REL-01), is only logged: a rollback is the way back from a
-// broken update and must not need more than the .ipk itself.
+// firstSummed is the first release whose checksums.txt has the packages in it
+// (REL-01). Nothing older can be checked.
+const firstSummed = "0.32.42"
+
+// verifyIPK checks the downloaded .ipk, as install.sh does for an install
+// (2026-09-27 external review, R-4): against the sum noted while that version
+// worked (Marker.SHA256), which needs nothing more from the network, or else
+// against the checksums.txt of its release. A mismatch refuses the rollback.
+// So does a sum that cannot be had: opkg removes the installed version before
+// it unpacks this one, and a package that was cut short on the way leaves the
+// router with neither. Only a release from before firstSummed goes in
+// unchecked, with a line in the log.
 func verifyIPK(ctx context.Context, fetch func(context.Context, string, string) error, m Marker, ipk string, logf func(string, ...any)) error {
-	sumsPath := ipk + ".checksums"
-	defer os.Remove(sumsPath)
-	url := ChecksumsURL(m.PrevVersion)
-	if err := fetch(ctx, url, sumsPath); err != nil {
-		logf("откат: %s недоступен (%v) — ставлю без проверки sha256", url, err)
-		return nil
-	}
-	sums, err := os.ReadFile(sumsPath)
-	if err != nil {
-		logf("откат: не читается %s (%v) — ставлю без проверки sha256", sumsPath, err)
-		return nil
-	}
 	name := path.Base(m.IPKURL)
-	want := checksumFor(string(sums), name)
+	want, where := m.SHA256, "суммой, записанной, пока эта версия работала"
 	if want == "" {
-		logf("откат: в checksums.txt релиза v%s нет %s — ставлю без проверки sha256", m.PrevVersion, name)
-		return nil
+		where = "checksums.txt релиза v" + m.PrevVersion
+		var err error
+		if want, err = releaseSum(ctx, fetch, m, ipk+".checksums", name); err != nil {
+			if updatecheck.IsVersion(m.PrevVersion) && updatecheck.CompareVersions(m.PrevVersion, firstSummed) < 0 {
+				logf("откат: %v — релиз старше v%s, у таких сумм пакетов нет, ставлю без проверки sha256", err, firstSummed)
+				return nil
+			}
+			return fmt.Errorf("%w — без проверки sha256 пакет не ставлю, откат отменён, установленная версия не тронута", err)
+		}
 	}
-	got, err := fileSHA256(ipk)
+	got, err := FileSHA256(ipk)
 	if err != nil {
 		return fmt.Errorf("sha256 %s: %w", ipk, err)
 	}
 	if got != want {
-		return fmt.Errorf("sha256 скачанного %s не совпадает с checksums.txt релиза v%s (%s, ожидался %s) — откат отменён", name, m.PrevVersion, got, want)
+		return fmt.Errorf("sha256 скачанного %s не совпадает с %s (%s, ожидался %s) — откат отменён", name, where, got, want)
 	}
-	logf("откат: sha256 %s совпадает с checksums.txt", name)
+	logf("откат: sha256 %s совпадает с %s", name, where)
 	return nil
+}
+
+// releaseSum is name's sha256 in the checksums.txt of the release m goes back
+// to, fetched into sumsPath.
+func releaseSum(ctx context.Context, fetch func(context.Context, string, string) error, m Marker, sumsPath, name string) (string, error) {
+	defer os.Remove(sumsPath)
+	url := ChecksumsURL(m.PrevVersion)
+	if err := fetch(ctx, url, sumsPath); err != nil {
+		return "", fmt.Errorf("%s недоступен (%v)", url, err)
+	}
+	sums, err := os.ReadFile(sumsPath)
+	if err != nil {
+		return "", fmt.Errorf("не читается %s (%v)", sumsPath, err)
+	}
+	if want := checksumFor(string(sums), name); want != "" {
+		return want, nil
+	}
+	return "", fmt.Errorf("в checksums.txt релиза v%s нет %s", m.PrevVersion, name)
 }
 
 // checksumFor finds name's hash in `sha256sum` output ("<hex>  <name>",
@@ -428,7 +607,8 @@ func checksumFor(sums, name string) string {
 	return ""
 }
 
-func fileSHA256(p string) (string, error) {
+// FileSHA256 is the sha256 of the file at p, in hex.
+func FileSHA256(p string) (string, error) {
 	f, err := os.Open(p)
 	if err != nil {
 		return "", err

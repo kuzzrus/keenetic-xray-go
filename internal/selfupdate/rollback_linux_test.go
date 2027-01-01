@@ -26,7 +26,7 @@ func rollbackFixture(t *testing.T) (marker, logPath string, opts RollbackOptions
 	t.Helper()
 	dir := t.TempDir()
 	marker = filepath.Join(dir, "self-update.json")
-	writeMarkerT(t, marker, Marker{PrevVersion: "0.32.81", IPKURL: "https://host/x.ipk", Arch: "aarch64-3.10", StartedAt: time.Now()})
+	writeMarkerT(t, marker, Marker{PrevVersion: "0.32.81", IPKURL: "https://host/x.ipk", Arch: "aarch64-3.10", StartedAt: time.Now(), SHA256: sumOf([]byte("ipk"))})
 	logPath = filepath.Join(dir, "log", "rollback.log")
 	return marker, logPath, RollbackOptions{
 		DownloadPath: filepath.Join(dir, "rb.ipk"),

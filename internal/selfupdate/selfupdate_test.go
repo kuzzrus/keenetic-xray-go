@@ -91,11 +91,11 @@ func TestIPKURL(t *testing.T) {
 }
 
 func TestNewMarker(t *testing.T) {
-	m, err := NewMarker("v1.2.3", func(...string) (string, error) { return "arch aarch64-3.10 10\n", nil })
+	m, err := NewMarker("v1.2.3", "", nil, func(...string) (string, error) { return "arch aarch64-3.10 10\n", nil })
 	if err != nil {
 		t.Fatalf("NewMarker: %v", err)
 	}
-	if m.PrevVersion != "1.2.3" || m.Arch != "aarch64-3.10" {
+	if m.PrevVersion != "1.2.3" || m.Arch != "aarch64-3.10" || m.From() != "1.2.3" {
 		t.Errorf("marker = %+v", m)
 	}
 	if m.IPKURL != IPKURL("1.2.3", "aarch64-3.10") {
@@ -103,6 +103,182 @@ func TestNewMarker(t *testing.T) {
 	}
 	if time.Since(m.StartedAt) > time.Minute {
 		t.Errorf("StartedAt not recent: %v", m.StartedAt)
+	}
+}
+
+// The way back is the last version seen working, not the one "update" was
+// pressed on: a version that did not come up must not become it.
+func TestNewMarker_KeepsTheWayBack(t *testing.T) {
+	back := &Good{Version: "1.2.2", IPKURL: PackageURL("1.2.2", "mipsel-3.4", true), Arch: "mipsel-3.4", SHA256: "abc"}
+	noOpkg := func(...string) (string, error) { return "", errors.New("opkg must not be asked") }
+	m, err := NewMarker("v1.2.3", "", back, noOpkg)
+	if err != nil {
+		t.Fatalf("NewMarker: %v", err)
+	}
+	if m.PrevVersion != "1.2.2" || m.IPKURL != back.IPKURL || m.SHA256 != "abc" || m.Arch != "mipsel-3.4" {
+		t.Errorf("the way back is not the one given: %+v", m)
+	}
+	if m.From() != "1.2.3" {
+		t.Errorf("From() = %q, want the running version 1.2.3", m.From())
+	}
+}
+
+// elf is the beginning of a program as Unpacked looks at it: packed by UPX, or
+// not.
+func elf(t *testing.T, packed bool) string {
+	t.Helper()
+	head := make([]byte, 1024)
+	copy(head, "\x7fELF")
+	if packed {
+		copy(head[152:], "UPX!") // where UPX 4.2.2 puts it for mipsel; 236 for aarch64
+	}
+	p := filepath.Join(t.TempDir(), "keenetic-xray")
+	if err := os.WriteFile(p, head, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// A router with 128 MB of RAM runs the program unpacked, and a rollback has to
+// bring that package back: the packed one may not start there.
+func TestInstalled_IsThePackageThatIsThere(t *testing.T) {
+	const base = "https://github.com/kuzzrus/keenetic-xray-go/releases/download/v0.32.140/keenetic-xray_0.32.140-1_"
+	cases := []struct {
+		name   string
+		packed bool
+		arch   string
+		want   string
+	}{
+		{"mipsel, packed", true, "mipsel-3.4", base + "mipsel-3.4.ipk"},
+		{"mipsel, unpacked", false, "mipsel-3.4", base + "mipsel-3.4_unpacked.ipk"},
+		{"aarch64, packed", true, "aarch64-3.10", base + "aarch64-3.10.ipk"},
+		// A release has no unpacked package for aarch64: a program put there by
+		// hand goes back as the ordinary one.
+		{"aarch64, unpacked", false, "aarch64-3.10", base + "aarch64-3.10.ipk"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := Installed("v0.32.140", elf(t, tc.packed), tc.arch)
+			if g.IPKURL != tc.want || g.Version != "0.32.140" || g.Arch != tc.arch {
+				t.Errorf("Installed = %+v, want the package %s", g, tc.want)
+			}
+		})
+	}
+	if Unpacked(filepath.Join(t.TempDir(), "none")) {
+		t.Error("a program that cannot be read counts as unpacked")
+	}
+}
+
+func TestGood_RoundTrip(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "self-update.json")
+	if _, ok := ReadGood(GoodPath(marker)); ok {
+		t.Fatal("ReadGood on a missing file should report !ok")
+	}
+	g := Good{Version: "0.32.140", IPKURL: IPKURL("0.32.140", "mipsel-3.4"), Arch: "mipsel-3.4", SHA256: "abc", At: time.Now().Truncate(time.Second)}
+	if err := WriteGood(GoodPath(marker), g); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := ReadGood(GoodPath(marker))
+	if !ok || got.Version != g.Version || got.IPKURL != g.IPKURL || got.SHA256 != g.SHA256 || !got.At.Equal(g.At) {
+		t.Errorf("round-trip: got %+v ok=%v, want %+v", got, ok, g)
+	}
+	if filepath.Dir(GoodPath(marker)) != filepath.Dir(marker) {
+		t.Errorf("GoodPath(%s) = %s: not next to the marker", marker, GoodPath(marker))
+	}
+}
+
+// NoteGood keeps the sum of the package as it was while the version worked.
+func TestNoteGood(t *testing.T) {
+	path := GoodPath(filepath.Join(t.TempDir(), "self-update.json"))
+	g := Installed("0.32.140", elf(t, true), "mipsel-3.4")
+	asked := 0
+	sums := func(_ context.Context, url string) ([]byte, error) {
+		asked++
+		if url != ChecksumsURL("0.32.140") {
+			t.Errorf("asked for %s", url)
+		}
+		return []byte("aaa  other.ipk\nfeed  keenetic-xray_0.32.140-1_mipsel-3.4.ipk\n"), nil
+	}
+	down := func(context.Context, string) ([]byte, error) { asked++; return nil, errors.New("no network") }
+
+	// No checksums.txt to be had: noted all the same, without a sum.
+	if err := NoteGood(context.Background(), path, g, down); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := ReadGood(path); !ok || got.Version != "0.32.140" || got.SHA256 != "" {
+		t.Fatalf("noted without a network: %+v ok=%v", got, ok)
+	}
+	// The next time it is there: the sum is added.
+	if err := NoteGood(context.Background(), path, g, sums); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := ReadGood(path); got.SHA256 != "feed" {
+		t.Fatalf("sha256 = %q, want the release's", got.SHA256)
+	}
+	// And once it is all there, nobody is asked again.
+	asked = 0
+	if err := NoteGood(context.Background(), path, g, sums); err != nil || asked != 0 {
+		t.Errorf("a version noted already: err=%v, checksums.txt asked for %d times", err, asked)
+	}
+}
+
+func TestWayBack(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "self-update.json")
+	if WayBack(marker, "v1.2.3") != nil {
+		t.Error("nothing noted and no marker: there is no way back but the running version")
+	}
+	// An update 1.2.2 -> 1.2.3 that did not come up, on a router that has no
+	// version noted yet: its marker is the way back.
+	writeMarkerT(t, marker, Marker{PrevVersion: "1.2.2", IPKURL: IPKURL("1.2.2", "mipsel-3.4"), Arch: "mipsel-3.4", StartedAt: time.Now()})
+	if g := WayBack(marker, "v1.2.3"); g == nil || g.Version != "1.2.2" {
+		t.Errorf("WayBack = %+v, want what the unfinished update was leaving", g)
+	}
+	// A marker that names the running version says nothing.
+	if WayBack(marker, "1.2.2") != nil {
+		t.Error("a marker of the running version is no way back")
+	}
+	// What was seen working wins.
+	if err := WriteGood(GoodPath(marker), Good{Version: "1.2.1", IPKURL: IPKURL("1.2.1", "mipsel-3.4"), Arch: "mipsel-3.4"}); err != nil {
+		t.Fatal(err)
+	}
+	if g := WayBack(marker, "v1.2.3"); g == nil || g.Version != "1.2.1" {
+		t.Errorf("WayBack = %+v, want the version seen working", g)
+	}
+}
+
+// With the marker gone -- the update was long ago, or a restart took it -- the
+// way back is still there.
+func TestRollback_ToTheLastGoodVersionWithoutAMarker(t *testing.T) {
+	const ipkBody = "ipk-bytes"
+	marker := filepath.Join(t.TempDir(), "self-update.json")
+	g := Good{Version: "0.32.139", IPKURL: PackageURL("0.32.139", "mipsel-3.4", true), Arch: "mipsel-3.4", SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(ipkBody)))}
+	if err := WriteGood(GoodPath(marker), g); err != nil {
+		t.Fatal(err)
+	}
+	var fetched []string
+	opts := RollbackOptions{
+		DownloadPath: filepath.Join(t.TempDir(), "rb.ipk"),
+		Fetch: func(_ context.Context, url, dest string) error {
+			fetched = append(fetched, url)
+			return writeRaw(dest, ipkBody)
+		},
+		OpkgInstall: func(context.Context, string) error { return nil },
+	}
+
+	opts.Running = "v0.32.139"
+	if err := Rollback(context.Background(), marker, opts); err == nil {
+		t.Error("the version seen working is the one installed: there is nowhere to go back to")
+	}
+	opts.Running = "v0.32.140"
+	if err := Rollback(context.Background(), marker, opts); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	// The unpacked package, and no checksums.txt: the sum was noted.
+	if len(fetched) != 1 || fetched[0] != g.IPKURL {
+		t.Errorf("fetched %q, want only %s", fetched, g.IPKURL)
+	}
+	if _, ok := ReadGood(GoodPath(marker)); !ok {
+		t.Error("the version seen working is forgotten after the rollback to it")
 	}
 }
 
@@ -180,29 +356,45 @@ func writeRaw(path, body string) error {
 	return os.WriteFile(path, []byte(body), 0o644)
 }
 
+// sumOf is the sha256 a marker carries for a package with this body.
+func sumOf(body []byte) string { return fmt.Sprintf("%x", sha256.Sum256(body)) }
+
 // TestRollback_ChecksumVerified is R-4: the rollback .ipk is checked
-// against checksums.txt of the release it came from. A mismatch stops
-// the rollback before opkg ever sees the file, keeping the marker for a
-// retry; a matching sum, or a release with no line for it, goes ahead.
+// against checksums.txt of the release it came from, or against the sum
+// noted while that version worked. A mismatch stops the rollback before
+// opkg ever sees the file, keeping the marker for a retry; so does a sum
+// that cannot be had. Only a release from before the packages were in
+// checksums.txt goes in unchecked.
 func TestRollback_ChecksumVerified(t *testing.T) {
 	const ipkBody = "ipk-bytes"
 	goodSum := fmt.Sprintf("%x", sha256.Sum256([]byte(ipkBody)))
-	m := Marker{PrevVersion: "0.32.84", IPKURL: IPKURL("0.32.84", "aarch64-3.10"), Arch: "aarch64-3.10", StartedAt: time.Now()}
-	name := path.Base(m.IPKURL)
+	newer := Marker{PrevVersion: "0.32.84", IPKURL: IPKURL("0.32.84", "aarch64-3.10"), Arch: "aarch64-3.10", StartedAt: time.Now()}
+	older := Marker{PrevVersion: "0.32.41", IPKURL: IPKURL("0.32.41", "aarch64-3.10"), Arch: "aarch64-3.10", StartedAt: time.Now()}
+	noted, wrong := newer, newer
+	noted.SHA256, wrong.SHA256 = goodSum, strings.Repeat("0", 64)
+	name := path.Base(newer.IPKURL)
+	const unreachable = "\x00unreachable"
 
 	cases := []struct {
 		name      string
+		m         Marker
 		sums      string
 		wantErr   bool
 		installed bool
 	}{
-		{"match", goodSum + "  " + name + "\n", false, true},
-		{"match, binary-mode line among others", "abc  keenetic-xray_0.32.84_linux_arm64.tar.gz\n" + goodSum + " *" + name + "\n", false, true},
-		{"mismatch", strings.Repeat("0", 64) + "  " + name + "\n", true, false},
-		{"no line for it", "abc  something-else.ipk\n", false, true},
+		{"match", newer, goodSum + "  " + name + "\n", false, true},
+		{"match, binary-mode line among others", newer, "abc  keenetic-xray_0.32.84_linux_arm64.tar.gz\n" + goodSum + " *" + name + "\n", false, true},
+		{"mismatch", newer, strings.Repeat("0", 64) + "  " + name + "\n", true, false},
+		{"no line for it", newer, "abc  something-else.ipk\n", true, false},
+		{"checksums.txt cannot be had", newer, unreachable, true, false},
+		{"a release from before the sums, no line", older, "abc  something-else.ipk\n", false, true},
+		{"a release from before the sums, no checksums.txt", older, unreachable, false, true},
+		{"the sum noted while it worked, and no checksums.txt", noted, unreachable, false, true},
+		{"the sum noted while it worked does not match", wrong, goodSum + "  " + name + "\n", true, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			m := tc.m
 			marker := filepath.Join(t.TempDir(), "self-update.json")
 			writeMarkerT(t, marker, m)
 			installed := false
@@ -213,6 +405,9 @@ func TestRollback_ChecksumVerified(t *testing.T) {
 					case m.IPKURL:
 						return writeRaw(dest, ipkBody)
 					case ChecksumsURL(m.PrevVersion):
+						if tc.sums == unreachable {
+							return errors.New("404")
+						}
 						return writeRaw(dest, tc.sums)
 					}
 					return fmt.Errorf("unexpected fetch of %s", url)
@@ -275,7 +470,7 @@ func TestRollback_RefusedWhereItDoesNotFit(t *testing.T) {
 			} else if err := os.WriteFile(program, make([]byte, old), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			writeMarkerT(t, marker, Marker{PrevVersion: "0.32.128", IPKURL: "https://host/x.ipk", StartedAt: time.Now()})
+			writeMarkerT(t, marker, Marker{PrevVersion: "0.32.128", IPKURL: "https://host/x.ipk", StartedAt: time.Now(), SHA256: sumOf(make([]byte, pkg))})
 			installed := false
 			ipk := filepath.Join(dir, "rb.ipk")
 			err := Rollback(context.Background(), marker, RollbackOptions{
@@ -298,7 +493,7 @@ func TestRollback_RefusedWhereItDoesNotFit(t *testing.T) {
 func TestRollback_OpkgHasItsOwnTime(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "self-update.json")
-	writeMarkerT(t, marker, Marker{PrevVersion: "0.32.128", IPKURL: "https://host/x.ipk", StartedAt: time.Now()})
+	writeMarkerT(t, marker, Marker{PrevVersion: "0.32.128", IPKURL: "https://host/x.ipk", StartedAt: time.Now(), SHA256: sumOf([]byte("ipk"))})
 	ctx, cancel := context.WithCancel(context.Background())
 	var left time.Duration
 	err := Rollback(ctx, marker, RollbackOptions{

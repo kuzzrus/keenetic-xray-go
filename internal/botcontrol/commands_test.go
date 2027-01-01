@@ -2097,7 +2097,7 @@ func TestRouterHandler_SelfUpdate_WithoutCurl(t *testing.T) {
 		SelfUpdateLog: filepath.Join(dir, "self-update.log"),
 		Logf:          func(f string, a ...any) { logged <- fmt.Sprintf(f, a...) },
 	}
-	if _, err := h.selfUpdate(); err != nil {
+	if _, err := h.selfUpdate(context.Background()); err != nil {
 		t.Fatal(err, sh)
 	}
 	select {

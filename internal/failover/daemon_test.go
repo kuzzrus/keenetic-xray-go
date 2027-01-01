@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -554,8 +555,10 @@ func TestRealActions_SwitchLiveTo_NaiveProfile_StartsSidecarAndPointsXrayAtIt(t 
 	}
 }
 
-// A file that was there with a looser mode -- os.WriteFile keeps it -- is the
-// owner's alone once the settings are in it.
+// A file that was there with a looser mode is replaced by one that is the
+// owner's alone. The password is never in the file that anybody could read:
+// written into it and tightened afterwards (os.WriteFile keeps the mode of a
+// file it finds), it was there for whoever had the file open already.
 func TestWriteNaiveSettings_TightensAFileThatWasThere(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("no such modes there")
@@ -564,12 +567,23 @@ func TestWriteNaiveSettings_TightensAFileThatWasThere(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	reader, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
 	p := naiveProfile("primary")
 	if err := writeNaiveSettings(path, 1090, &p); err != nil {
 		t.Fatal(err)
 	}
 	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
 		t.Errorf("mode = %v (%v), want 0600", info.Mode().Perm(), err)
+	}
+	if now, _ := os.ReadFile(path); !strings.Contains(string(now), p.Password) {
+		t.Fatalf("the settings are not in the file: %s", now)
+	}
+	if seen, err := io.ReadAll(reader); err != nil || string(seen) != "{}" {
+		t.Errorf("whoever had the old file open reads %q (%v), want what it held before", seen, err)
 	}
 }
 

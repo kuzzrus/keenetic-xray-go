@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/atomicfile"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/xrayctl"
 )
@@ -367,11 +368,11 @@ func writeNaiveSettings(path string, port int, p *config.Profile) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return err
-	}
-	// WriteFile keeps the mode of a file that was there already.
-	return os.Chmod(path, 0o600)
+	// A new file that takes the place of the old one, and is the owner's from
+	// the moment it is made. Written into the one that was there, the password
+	// was in a file of that one's mode until the chmod after it: os.WriteFile
+	// keeps the mode of a file it finds.
+	return atomicfile.Write(path, data, 0o600)
 }
 
 // ensureNaiveSidecar reconciles a naive sidecar Supervisor against the

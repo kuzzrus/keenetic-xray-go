@@ -73,8 +73,12 @@ func wantListen(t *testing.T, path, want string) {
 func wantListenOf(t *testing.T, path, proxy0, want string) {
 	t.Helper()
 	got := productionListen(t, path)
-	if len(got) == 0 {
-		t.Fatal("production config has no inbounds")
+	// Both of them, before their addresses are compared: with one missing the
+	// loop below had nothing to find wrong about it.
+	for _, protocol := range []string{"socks", "http"} {
+		if _, there := got[protocol]; !there {
+			t.Fatalf("production config has no %s inbound: %v", protocol, got)
+		}
 	}
 	for protocol, listen := range got {
 		wantThis := "127.0.0.1"

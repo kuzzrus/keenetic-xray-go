@@ -4,19 +4,22 @@ package config
 
 import (
 	"os"
+	"sync"
 	"time"
 )
 
 // Only Linux runs on the router. Elsewhere the saves of one process still take
-// their turns.
-var saveLock = make(chan struct{}, 1)
+// their turns, each path's among themselves.
+var saveLocks sync.Map // path -> chan struct{}
 
-func lockFile(string) (unlock func(), err error) {
+func lockFile(path string) (unlock func(), err error) {
+	held, _ := saveLocks.LoadOrStore(path, make(chan struct{}, 1))
+	lock := held.(chan struct{})
 	t := time.NewTimer(lockWait)
 	defer t.Stop()
 	select {
-	case saveLock <- struct{}{}:
-		return func() { <-saveLock }, nil
+	case lock <- struct{}{}:
+		return func() { <-lock }, nil
 	case <-t.C:
 		return nil, errLockBusy
 	}

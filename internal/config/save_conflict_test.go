@@ -233,3 +233,27 @@ func TestSave_NothingIsLostBetweenManyWriters(t *testing.T) {
 		t.Errorf("%d profiles of %d writers are in the file (%d distinct)", len(got.Profiles), writers, len(seen))
 	}
 }
+
+// A file that is gone was not saved by anybody: there is nothing in it for a
+// save to undo, and the copy in memory is the only one there is. A file that
+// has appeared is another matter, see TestSave_AFileThatWasNotThere.
+func TestSave_AFileThatWasRemoved(t *testing.T) {
+	path := configFile(t)
+	mine := mustLoad(t, path)
+	mine.Profiles = append(mine.Profiles, named("held in memory"))
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if !mine.IsFile(path) {
+		t.Error("with the file gone, what was read from it passes for changed by somebody")
+	}
+	if err := mine.Save(path); err != nil {
+		t.Fatalf("a save with the file gone: %v", err)
+	}
+	if got := mustLoad(t, path); len(got.Profiles) != 1 || got.Profiles[0].Remark != "held in memory" {
+		t.Errorf("the file that is back has %d profile(s), want the one that was held", len(got.Profiles))
+	}
+	if err := mine.Save(path); err != nil {
+		t.Errorf("and the save after it: %v", err)
+	}
+}

@@ -1639,6 +1639,12 @@ func sawFile(path string, info os.FileInfo) loadedFile {
 // command has changed since this one read it.
 var ErrChangedMeanwhile = errors.New("config.json was changed by another command after this one read it: nothing is written, run the command again")
 
+// LockPath is a lock that a change of several files is made under, so that two
+// of the same command do not take turns at them: the lock Save itself takes,
+// on a name of its own (path + ".lock"). Not for path == the config's: Save
+// takes that one, and would wait for the caller.
+func LockPath(path string) (unlock func(), err error) { return lockFile(path) }
+
 // errLockBusy: somebody has held the lock for all of lockWait.
 var errLockBusy = errors.New("config.json is being written by another command")
 
@@ -1680,7 +1686,10 @@ func changedSince(seen loadedFile) bool {
 	info, err := os.Stat(seen.path)
 	switch {
 	case os.IsNotExist(err):
-		return seen.exists
+		// Gone is not "saved by somebody else": there is nothing there for a
+		// save to undo, and the copy in memory is the only one left. A program
+		// that keeps its config (the bot) had every save refused from then on.
+		return false
 	case err != nil:
 		return false // cannot tell; the write below will say what is wrong
 	}

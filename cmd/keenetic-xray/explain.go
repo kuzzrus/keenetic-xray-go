@@ -867,7 +867,7 @@ func explainNow(ctx context.Context, query string) (string, error) {
 		resolve:    explainResolve,
 		cname:      explainCNAME,
 		exclusions: ex,
-		ruRange:    georanges.Lookup,
+		ruRange:    exclusionLookupFor(cfg), // none if the operator has switched that off
 		notes: func(addr string) (adaptiveroute.Note, bool) {
 			if n, ok := adaptiveroute.LookupNote(addr); ok {
 				return n, true

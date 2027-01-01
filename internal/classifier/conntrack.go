@@ -32,6 +32,7 @@ package classifier
 
 import (
 	"bufio"
+	"bytes"
 	"os"
 	"strconv"
 	"strings"
@@ -160,6 +161,48 @@ func ParseConntrackLine(line string) (Flow, bool) {
 // defaults to DefaultConntrackPath). Invalid lines (conntrack_parse_line
 // returning false upstream) are silently skipped, same as upstream.
 func ScanConntrack(path string) ([]Flow, error) {
+	return scanConntrack(path, nil, &lastScan)
+}
+
+// ScanWebConntrack is ScanConntrack for the passes of this package, which look at
+// nothing but the connections to a web port (promotableDst). On a router with a
+// torrent client those are a few in a table of thousands, and the table is read
+// twice a second: a line that has no such port in it is dropped before it costs a
+// string and a parse.
+func ScanWebConntrack(path string) ([]Flow, error) {
+	return scanConntrack(path, webLine, &lastWebScan)
+}
+
+// The ports of promotableDst, as a line has them. The reply tuple has a dport of
+// its own -- the client's source port -- so a line that gets past this need not be
+// one of theirs: what matters is that none of theirs is stopped.
+var (
+	dportHTTPS = []byte(" dport=443")
+	dportHTTP  = []byte(" dport=80")
+)
+
+func webLine(line []byte) bool {
+	return hasField(line, dportHTTPS) || hasField(line, dportHTTP)
+}
+
+// hasField reports whether line has field, which begins with a space, as a whole
+// token: " dport=80" is not in " dport=8080".
+func hasField(line, field []byte) bool {
+	for {
+		i := bytes.Index(line, field)
+		if i < 0 {
+			return false
+		}
+		line = line[i+len(field):]
+		if len(line) == 0 || line[0] == ' ' || line[0] == '\t' {
+			return true
+		}
+	}
+}
+
+// scanConntrack is both of them. keep, unless nil, sees every line before it is
+// parsed; hint is how many flows the last scan of its kind has found.
+func scanConntrack(path string, keep func([]byte) bool, hint *atomic.Int64) ([]Flow, error) {
 	if path == "" {
 		path = DefaultConntrackPath
 	}
@@ -172,19 +215,24 @@ func ScanConntrack(path string) ([]Flow, error) {
 	// bufio.Scanner's default 64KiB max line length is already far more
 	// generous than upstream's own fixed 4KiB fgets() buffer -- no real
 	// nf_conntrack line comes anywhere close to either.
-	last := lastScan.Load()
+	last := hint.Load()
 	flows := make([]Flow, 0, last+last/8)
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		if flow, ok := ParseConntrackLine(sc.Text()); ok {
-			flows = append(flows, flow)
+		if keep != nil && !keep(sc.Bytes()) {
+			continue
 		}
+		flow, ok := ParseConntrackLine(sc.Text())
+		if !ok || (keep != nil && !promotableDst(flow.L4Proto == 17, flow.DPort)) {
+			continue
+		}
+		flows = append(flows, flow)
 	}
-	lastScan.Store(int64(len(flows)))
+	hint.Store(int64(len(flows)))
 	return flows, sc.Err()
 }
 
 // lastScan is how many flows the latest scan has found. The next one will find
 // about as many: growing the list step by step instead makes twice the garbage,
-// and that twice a second.
-var lastScan atomic.Int64
+// and that twice a second. lastWebScan is the same for ScanWebConntrack.
+var lastScan, lastWebScan atomic.Int64

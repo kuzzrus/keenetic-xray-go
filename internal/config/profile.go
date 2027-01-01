@@ -1687,6 +1687,14 @@ func changedSince(seen loadedFile) bool {
 	return sawFile(seen.path, info) != seen
 }
 
+// IsFile reports whether c is what the file at path holds as far as Save can
+// tell: read from it or saved to it, and the file neither replaced nor written
+// to since. A program that keeps a config for longer than one command asks
+// this before it changes its copy, and reads the file again when it is not.
+func (c *Config) IsFile(path string) bool {
+	return c.loaded.path == absPath(path) && !changedSince(c.loaded)
+}
+
 // Save writes the config as indented JSON to path with 0600 permissions
 // (it may hold a subscription URL and WG keys). The write is atomic:
 // data goes to a temp file in the same directory, then os.Rename swaps it
@@ -2029,6 +2037,9 @@ func (c *Config) Clone() *Config {
 	if err != nil {
 		d = *c // a Config always makes it to JSON and back; if not, what callers did before
 	}
+	// A copy of what was read from the file is still that: saved, it must not
+	// go over somebody else's change any more than the original would.
+	d.loaded = c.loaded
 	return &d
 }
 

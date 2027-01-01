@@ -35,6 +35,36 @@ func named(remark string) Profile {
 	return p
 }
 
+// IsFile is how a program that keeps its config between commands learns that
+// the file has moved on; and a copy (Clone) is as much the file's as what it
+// was copied from.
+func TestIsFile(t *testing.T) {
+	path := configFile(t)
+	if Default().IsFile(path) {
+		t.Error("a config that was never read from the file passes for it")
+	}
+	mine := mustLoad(t, path)
+	if !mine.IsFile(path) || !mine.Clone().IsFile(path) {
+		t.Fatal("a config just read, or a copy of one, is not taken for the file")
+	}
+	if mine.IsFile(filepath.Join(t.TempDir(), "config.json")) {
+		t.Error("it passes for a file somewhere else")
+	}
+
+	theirs := mustLoad(t, path)
+	theirs.Profiles = append(theirs.Profiles, named("added over SSH"))
+	if err := theirs.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	if mine.IsFile(path) || !theirs.IsFile(path) {
+		t.Errorf("after their save: mine %v, theirs %v; want false, true", mine.IsFile(path), theirs.IsFile(path))
+	}
+	// The copy of an old read is an old read: it does not go over their change.
+	if err := mine.Clone().Save(path); !errors.Is(err, ErrChangedMeanwhile) {
+		t.Errorf("a copy saved over their change: %v, want it refused", err)
+	}
+}
+
 // The CLI, the bot's handler and the daemon's jobs each read the config,
 // change their copy and save it whole. The later save used to undo the
 // earlier one without a word: a profile added over SSH was gone after the

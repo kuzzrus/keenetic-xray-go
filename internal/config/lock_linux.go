@@ -16,9 +16,20 @@ import (
 // system has no such locks, or the lock file cannot be made, there is none,
 // and Save still compares and replaces in a moment.
 func lockFile(path string) (unlock func(), err error) {
+	unlock, err = lockPath(path)
+	if err != nil && !errors.Is(err, errLockBusy) {
+		return func() {}, nil
+	}
+	return unlock, err
+}
+
+// lockPath is lockFile for LockPath, which is asked for by a command that has
+// nothing else to keep two of it apart: a lock file that cannot be made is an
+// error there. (A file system without such locks is still not.)
+func lockPath(path string) (unlock func(), err error) {
 	f, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
-		return func() {}, nil
+		return nil, err
 	}
 	for deadline := time.Now().Add(lockWait); ; time.Sleep(lockPoll) {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)

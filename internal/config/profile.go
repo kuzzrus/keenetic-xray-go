@@ -1643,7 +1643,11 @@ var ErrChangedMeanwhile = errors.New("config.json was changed by another command
 // of the same command do not take turns at them: the lock Save itself takes,
 // on a name of its own (path + ".lock"). Not for path == the config's: Save
 // takes that one, and would wait for the caller.
-func LockPath(path string) (unlock func(), err error) { return lockFile(path) }
+//
+// Unlike Save, it does not go on without the lock where the lock file cannot
+// be made: Save still has its look at the file to go by, and a caller of this
+// has the lock alone.
+func LockPath(path string) (unlock func(), err error) { return lockPath(path) }
 
 // errLockBusy: somebody has held the lock for all of lockWait.
 var errLockBusy = errors.New("config.json is being written by another command")
@@ -2151,7 +2155,8 @@ func RedactURL(u string) string { return redactURLPath(u) }
 
 // redactURLPath keeps scheme://host of a URL but replaces the path and
 // query with "/<redacted>" -- a DoH URL's path segment is often a
-// per-client token.
+// per-client token. A name and a password before the host go as well:
+// `https://user:pass@host/sub` used to keep both.
 func redactURLPath(u string) string {
 	scheme := ""
 	rest := u
@@ -2160,8 +2165,11 @@ func redactURLPath(u string) string {
 		rest = rest[i+3:]
 	}
 	host := rest
-	if i := strings.IndexAny(rest, "/?"); i >= 0 {
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
 		host = rest[:i]
+	}
+	if i := strings.LastIndex(host, "@"); i >= 0 {
+		host = host[i+1:]
 	}
 	if host == "" {
 		return u

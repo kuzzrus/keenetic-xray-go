@@ -101,4 +101,11 @@ func TestRedactURL(t *testing.T) {
 	if got := RedactURL("https://panel.example.com/sub/TOKEN?a=b"); got != "https://panel.example.com/<redacted>" {
 		t.Errorf("got %q", got)
 	}
+	// Who signs in is as much a secret as the path: as it was typed, and as
+	// net/http writes it into the error of a request.
+	for _, u := range []string{"https://user:pa55@panel.example.com/sub/TOKEN", "https://user:***@panel.example.com/sub/TOKEN", "https://user:pa55@panel.example.com#TOKEN"} {
+		if got := RedactURL(u); got != "https://panel.example.com/<redacted>" {
+			t.Errorf("RedactURL(%q) = %q", u, got)
+		}
+	}
 }

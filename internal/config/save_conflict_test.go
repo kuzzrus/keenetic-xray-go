@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"sync"
 	"testing"
@@ -197,6 +198,12 @@ func TestLoad_EqualConfigsStayEqual(t *testing.T) {
 // when it is refused: every change is in the file at the end. Without the lock
 // two saves could both find the file as they had left it.
 func TestSave_NothingIsLostBetweenManyWriters(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// A file that is being read cannot be replaced there, nor one that is
+		// being replaced opened: a dozen writers at once fail of that, which
+		// is not what this is about. The router is Linux.
+		t.Skip("Windows does not let a file be replaced while it is read")
+	}
 	path := configFile(t)
 	const writers = 12
 	var wg sync.WaitGroup
@@ -255,5 +262,33 @@ func TestSave_AFileThatWasRemoved(t *testing.T) {
 	}
 	if err := mine.Save(path); err != nil {
 		t.Errorf("and the save after it: %v", err)
+	}
+}
+
+// LockPath is all that keeps two of a command apart, so it says so where the
+// lock file cannot be made. Save does not: it still has its look at the file.
+func TestLockPath_SaysSoWhenThereIsNoLockToHave(t *testing.T) {
+	path := configFile(t)
+	unlock, err := LockPath(path + ".agent")
+	if err != nil {
+		t.Fatalf("LockPath: %v", err)
+	}
+	unlock()
+	if runtime.GOOS != "linux" {
+		return // the lock is a file on Linux alone
+	}
+	for _, name := range []string{path + ".agent.lock", path + ".lock"} {
+		if err := os.RemoveAll(name); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(name, 0o755); err != nil { // no file can be made of this name
+			t.Fatal(err)
+		}
+	}
+	if _, err := LockPath(path + ".agent"); err == nil {
+		t.Error("LockPath with a directory where its file goes: no error")
+	}
+	if err := mustLoad(t, path).Save(path); err != nil {
+		t.Errorf("a save with a directory where its lock file goes: %v", err)
 	}
 }

@@ -342,14 +342,22 @@ func (h *l7sniHandler) handleQUIC(ctx context.Context, src, dst [4]byte, sport, 
 	}
 	h.stats.inc(statQUICName)
 	h.stats.seenName("quic", info.Host, info.ECH)
-	h.names.saw(flowOf("udp", src, dst, sport, dport), info.Host, now)
+	act := snap.quic == config.L7SNIQUICAct && snap.enabled
+	if act {
+		h.names.saw(flowOf("udp", src, dst, sport, dport), info.Host, now)
+	} else {
+		// Observe is the promise that nothing gets redirected. Passed on, the
+		// name of a site that is remembered as blocked would put this address
+		// into the redirect set all the same.
+		h.names.noted(flowOf("udp", src, dst, sport, dport), info.Host, now)
+	}
 
 	previousHost, shared := h.sharedIPs.note(dst, info.Host, now)
 	if !snap.matchesName(info.Host) {
 		return
 	}
 	h.stats.inc(statQUICMatch)
-	if snap.quic != config.L7SNIQUICAct || !snap.enabled {
+	if !act {
 		// Observe: the name would have matched, nothing is done about it.
 		dstIP := net.IP(dst[:]).String()
 		if l7sniShouldLogExcluded("observe "+info.Host+" "+dstIP, now) {

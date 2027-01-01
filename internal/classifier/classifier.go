@@ -295,7 +295,17 @@ func lateStall(cfg *Config, state *State, c directConn, now time.Time) []Action 
 	if c.due(cfg, now).Before(ends.Add(-cfg.WatchRetryBelow)) || c.abandoned(cfg, now) || excludedSite(cfg, c) {
 		return nil
 	}
-	return promoteTest(cfg, state, c, now, ReasonLateStall, state.witnessed(cfg, c))
+	// A QUIC connection that falls silent is the weakest of all this: servers
+	// drop such a connection whenever they like, and the one check that could
+	// clear the address cannot, because a TCP connection of ours that works
+	// says nothing about QUIC (check.disproved). A site that nothing was wrong
+	// with, whose QUIC kept quiet for five seconds once, stayed in the tunnel
+	// for the six hours of a confirmation. So it is never sure, witness or
+	// none: the tunnel has to help on two probations in a row (State.doubted),
+	// as after an outage. A filter that really drops the QUIC of a site does
+	// it again the next time the browser tries.
+	sure := state.witnessed(cfg, c) && c.L4Proto == 6
+	return promoteTest(cfg, state, c, now, ReasonLateStall, sure)
 }
 
 // ClrJudge decides what became of the addresses in the redirect set: whether

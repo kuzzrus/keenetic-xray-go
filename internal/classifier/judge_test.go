@@ -1001,3 +1001,47 @@ func TestClrJudge_ForgetsConnectionsThatAreGone(t *testing.T) {
 		t.Errorf("flows = %v, waits = %v, want nothing left", s.state.tunnel.flows, s.state.tunnel.waits)
 	}
 }
+
+// A server may let a QUIC connection fall silent for reasons of its own, and no
+// check of ours can say that it was not a filter. Once is not enough for six
+// hours in the tunnel; a filter does it again the next time.
+func TestClrJudge_AQUICStallTakesTwoToConfirm(t *testing.T) {
+	s := newJudgeSim(t)
+	quic := func(op uint64) Flow { return udpFlow(443, op, 100*op, 20, 20000) }
+	stall := func() {
+		t.Helper()
+		op := uint64(20)
+		for i := 0; i < 40; i++ {
+			op++ // the client goes on asking, and the others are being answered
+			if got := s.tick(quic(op), download(s.n)); len(got) > 0 {
+				if got[0].Reason != ReasonLateStall || got[0].Tier != TierProbation {
+					t.Fatalf("setup: actions = %+v, want a probation for a late stall", got)
+				}
+				return
+			}
+		}
+		t.Fatal("setup: the stall was never noticed")
+	}
+	viaTunnel := func(n uint64) Flow { return toward(answeredFlow(n), blockedDst, 41000) }
+
+	stall()
+	s.wantNothing(s.tick(viaTunnel(3), download(s.n)), "the first time its TCP answers through the tunnel")
+	s.wantTier(blockedDst, TierProbation)
+	for end := s.now.Add(s.cfg.TestTTL); s.now.Before(end); {
+		s.tick(download(s.n))
+	}
+	s.wantTier(blockedDst, "")
+
+	// Within the time that the answer is remembered for, the same again.
+	stall()
+	if got := s.tick(viaTunnel(6), download(s.n)); len(got) != 1 || got[0].Tier != TierConfirmed {
+		t.Fatalf("the second time: actions = %+v, want the address confirmed", got)
+	}
+
+	// TCP that stalls the same way, with the same witnesses, needs no second time.
+	s = newJudgeSim(t)
+	s.accuse(ReasonLateStall, func(i int) []Flow { return []Flow{download(i)} })
+	if got := s.tick(viaTunnel(3), download(s.n)); len(got) != 1 || got[0].Tier != TierConfirmed {
+		t.Errorf("a TCP stall: actions = %+v, want the address confirmed at once", got)
+	}
+}

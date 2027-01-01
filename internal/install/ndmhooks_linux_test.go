@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -21,12 +22,15 @@ import (
 // `sleep` of its own, the shell ran the trap when that was over, up to a
 // second later: longer than a test waits to say that no signal came, so such
 // a test passed whatever the hook did.
+//
+// It writes down SIGUSR2 as well, in a file of its own: that is how a test
+// knows that the stand-in has got round to its signals, see signalled.
 func standInDaemon(t *testing.T, dir, name string, args ...string) (got, pidFile string) {
 	t.Helper()
 	got = filepath.Join(dir, "usr1")
 	ready := filepath.Join(dir, "ready")
 	prog := filepath.Join(dir, name)
-	putFile(t, prog, "#!/bin/sh\ntrap 'echo usr1 >> \""+got+"\"' USR1\n: > \""+ready+"\"\nwhile :; do sleep 1 & wait $!; done\n")
+	putFile(t, prog, "#!/bin/sh\ntrap 'echo usr1 >> \""+got+"\"' USR1\ntrap 'echo usr2 >> \""+got+asked+"\"' USR2\n: > \""+ready+"\"\nwhile :; do sleep 1 & wait $!; done\n")
 	daemon := exec.Command(prog, args...)
 	if err := daemon.Start(); err != nil {
 		t.Fatal(err)
@@ -63,20 +67,49 @@ func startedAt(t *testing.T, pid int) string {
 	return fields[19]
 }
 
-// signalled waits for the stand-in to have noted a signal, or for long enough
-// to say that none came.
-func signalled(got string, want bool) bool {
-	deadline := time.Now().Add(10 * time.Second)
-	if !want {
-		deadline = time.Now().Add(700 * time.Millisecond)
+// asked is what the stand-in's note of a SIGUSR2 is called, after the file for
+// SIGUSR1.
+const asked = ".asked"
+
+// signalled reports whether the stand-in that pidFile points at has got a
+// SIGUSR1, noted in got, by the time the hook is through.
+//
+// That one came is waited for. That none came cannot be, and used to be taken
+// from 700 ms of nothing: a stand-in that the machine had not let run in that
+// time passed for one that was not signalled. So the stand-in is sent a
+// SIGUSR2 and its note of that is waited for instead. The hook had sent what
+// it sends before it returned, a shell runs its traps lowest number first,
+// and SIGUSR1 is the lower one: its note is there by then, if there is to be
+// one.
+func signalled(t *testing.T, got, pidFile string, want bool) bool {
+	t.Helper()
+	there := func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
 	}
-	for {
-		_, err := os.Stat(got)
-		if err == nil || time.Now().After(deadline) {
-			return err == nil
+	await := func(path string) bool {
+		for deadline := time.Now().Add(10 * time.Second); !there(path); time.Sleep(5 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				return false
+			}
 		}
-		time.Sleep(20 * time.Millisecond)
+		return true
 	}
+	if want {
+		return await(got)
+	}
+	number, _, _ := strings.Cut(string(mustRead(t, pidFile)), "\n")
+	pid, err := strconv.Atoi(strings.TrimSpace(number))
+	if err != nil {
+		t.Fatalf("the stand-in's pidfile: %v", err)
+	}
+	if err := syscall.Kill(pid, syscall.SIGUSR2); err != nil {
+		t.Fatalf("signalling the stand-in: %v", err)
+	}
+	if !await(got + asked) {
+		t.Fatal("the stand-in never noted the SIGUSR2 that the test sent it")
+	}
+	return there(got)
 }
 
 // The pidfile outlives a daemon that was killed, and its number goes to
@@ -124,7 +157,7 @@ func TestNdmHooks_SignalNobodyButTheDaemon(t *testing.T) {
 				if out, err := cmd.CombinedOutput(); err != nil {
 					t.Fatalf("hook: %v\n%s", err, out)
 				}
-				if s := signalled(got, tc.want); s != tc.want {
+				if s := signalled(t, got, pidFile, tc.want); s != tc.want {
 					t.Errorf("signalled = %v, want %v", s, tc.want)
 				}
 			})
@@ -186,17 +219,8 @@ func TestNetfilterHook_SignalsOnOurTables(t *testing.T) {
 				t.Fatalf("hook: %v\n%s", err, out)
 			}
 
-			deadline := time.Now().Add(3 * time.Second)
-			for {
-				_, statErr := os.Stat(got)
-				signalled := statErr == nil
-				if signalled == tc.signalled && (signalled || time.Now().After(deadline)) {
-					return
-				}
-				if time.Now().After(deadline) {
-					t.Fatalf("daemon signalled = %v, want %v", signalled, tc.signalled)
-				}
-				time.Sleep(50 * time.Millisecond)
+			if s := signalled(t, got, pidFile, tc.signalled); s != tc.signalled {
+				t.Fatalf("daemon signalled = %v, want %v", s, tc.signalled)
 			}
 		})
 	}

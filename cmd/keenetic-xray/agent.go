@@ -42,6 +42,10 @@ func agentConfigure(args []string) error {
 		return fmt.Errorf("usage: keenetic-xray agent configure <control-server-url> <router-id> [fingerprint-sha256] <token>")
 	}
 
+	if err := botcontrol.CheckControlServerURL(serverURL); err != nil {
+		return err
+	}
+
 	cfg, err := config.Load(configPath())
 	if err != nil {
 		return err
@@ -81,6 +85,10 @@ func agentSetEnabled(enabled bool) error {
 		if cfg.Agent.ControlServerURL == "" || cfg.Agent.RouterID == "" || cfg.Agent.TokenFile == "" {
 			return fmt.Errorf("agent is not configured -- run `keenetic-xray agent configure` first")
 		}
+		// A config.json written before the address was checked, or by hand.
+		if err := botcontrol.CheckControlServerURL(cfg.Agent.ControlServerURL); err != nil {
+			return err
+		}
 	}
 	cfg.Agent.Enabled = enabled
 	if err := cfg.Save(configPath()); err != nil {
@@ -119,6 +127,9 @@ func orNotSet(s string) string {
 // loadAgentOptions builds botcontrol.AgentOptions from cfg, reading the
 // token from its own file rather than config.json.
 func loadAgentOptions(cfg *config.Config) (botcontrol.AgentOptions, error) {
+	if err := botcontrol.CheckControlServerURL(cfg.Agent.ControlServerURL); err != nil {
+		return botcontrol.AgentOptions{}, err
+	}
 	tokenBytes, err := os.ReadFile(cfg.Agent.TokenFile)
 	if err != nil {
 		return botcontrol.AgentOptions{}, fmt.Errorf("reading agent token file %s: %w", cfg.Agent.TokenFile, err)

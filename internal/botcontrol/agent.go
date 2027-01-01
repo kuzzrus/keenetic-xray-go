@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"runtime/debug"
 	"strings"
 	"time"
@@ -78,6 +79,36 @@ type AgentOptions struct {
 	// /agent/event (best-effort). Optional -- a nil channel is simply
 	// never selected.
 	Events <-chan Event
+}
+
+// CheckControlServerURL reports what is wrong with raw as the address of a
+// control server. Nothing but https will do: the agent sends its token with
+// every request, and whoever reads it on the way has the router. The bot's own
+// instruction gives an https address; this is for the one typed in by hand.
+func CheckControlServerURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("control server URL %q: %w", raw, err)
+	}
+	if u.Scheme != "https" || u.Hostname() == "" {
+		return fmt.Errorf("control server URL %q must be https://host[:port]: the agent's token goes with every request", raw)
+	}
+	return nil
+}
+
+// httpsStaysHTTPS is the agent's redirect policy. Go follows a redirect from
+// https to http, and to the same host it takes the Authorization header along:
+// a control server behind a careless proxy, or anybody able to answer in its
+// place once, would have the token sent in the clear. The limit of ten is the
+// one http.Client has by default.
+func httpsStaysHTTPS(req *http.Request, via []*http.Request) error {
+	if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+		return fmt.Errorf("the control server redirects to %s://%s, which is not https: not followed", req.URL.Scheme, req.URL.Host)
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	return nil
 }
 
 func (o AgentOptions) validate() error {
@@ -396,7 +427,7 @@ func doJSON(ctx context.Context, client *http.Client, opts AgentOptions, path st
 // reject.
 func newAgentClient(fingerprintHex string) (*http.Client, error) {
 	if fingerprintHex == "" {
-		return &http.Client{Timeout: 30 * time.Second}, nil
+		return &http.Client{Timeout: 30 * time.Second, CheckRedirect: httpsStaysHTTPS}, nil
 	}
 	return newPinnedClient(fingerprintHex)
 }
@@ -422,5 +453,5 @@ func newPinnedClient(fingerprintHex string) (*http.Client, error) {
 			},
 		},
 	}
-	return &http.Client{Transport: transport, Timeout: 30 * time.Second}, nil
+	return &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: httpsStaysHTTPS}, nil
 }

@@ -41,6 +41,73 @@ func TestNewPinnedClient_AcceptsMatchingFingerprint(t *testing.T) {
 	}
 }
 
+// A redirect out of https is not followed, by either client: Go takes the
+// Authorization header along to the same host, whatever the scheme.
+func TestAgentClients_DoNotFollowARedirectOutOfHTTPS(t *testing.T) {
+	var reached atomic.Bool
+	plain := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { reached.Store(true) }))
+	defer plain.Close()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL+"/poll", http.StatusTemporaryRedirect)
+	}))
+	defer srv.Close()
+
+	pinned, err := newPinnedClient(fingerprintOf(t, srv))
+	if err != nil {
+		t.Fatal(err)
+	}
+	byCA, err := newAgentClient("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byCA.Transport = srv.Client().Transport // the test server's own CA, in place of the system's
+
+	for name, client := range map[string]*http.Client{"pinned": pinned, "by CA": byCA} {
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/poll", nil)
+		req.Header.Set("Authorization", "Bearer the-token")
+		resp, err := client.Do(req)
+		if err == nil {
+			resp.Body.Close()
+			t.Errorf("%s: followed a redirect from https to http", name)
+		} else if !strings.Contains(err.Error(), "not https") {
+			t.Errorf("%s: refused for another reason: %v", name, err)
+		}
+	}
+	if reached.Load() {
+		t.Error("the plain-http address was asked, token and all")
+	}
+
+	// From https to https it is followed as ever.
+	moved := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, srv.URL+"/there", http.StatusTemporaryRedirect)
+	}))
+	defer moved.Close()
+	if err := httpsStaysHTTPS(
+		httptest.NewRequest(http.MethodGet, srv.URL+"/there", nil),
+		[]*http.Request{httptest.NewRequest(http.MethodGet, moved.URL+"/poll", nil)},
+	); err != nil {
+		t.Errorf("a redirect from https to https: %v", err)
+	}
+}
+
+func TestCheckControlServerURL_WantsHTTPSAndAHost(t *testing.T) {
+	for raw, ok := range map[string]bool{
+		"https://vps.example.com:8443": true,
+		"https://203.0.113.7:8443":     true,
+		"https://[2001:db8::7]:8443":   true,
+		"https://vps.example.com/base": true,
+		"http://vps.example.com:8443":  false,
+		"vps.example.com:8443":         false,
+		"https://:8443":                false,
+		"https://":                     false,
+		"":                             false,
+	} {
+		if err := CheckControlServerURL(raw); (err == nil) != ok {
+			t.Errorf("CheckControlServerURL(%q) = %v, want ok = %v", raw, err, ok)
+		}
+	}
+}
+
 func TestNewPinnedClient_RejectsWrongFingerprint(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

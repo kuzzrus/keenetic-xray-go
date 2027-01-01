@@ -167,3 +167,49 @@ func TestLoadAgentOptions_MissingTokenFile(t *testing.T) {
 		t.Error("expected error for a missing token file")
 	}
 }
+
+// The token goes with every request, so an address that is not https gives the
+// router away to whoever is on the path. Refused when it is set, when the agent
+// is switched on, and when the daemon starts it.
+func TestCmdAgent_ControlServerMustBeHTTPS(t *testing.T) {
+	configFile := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("KEENETIC_XRAY_CONFIG", configFile)
+	t.Setenv("KEENETIC_XRAY_AGENT_TOKEN_FILE", filepath.Join(t.TempDir(), "agent.token"))
+	if err := config.Default().Save(configFile); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, addr := range []string{"http://vps.example.com:8443", "vps.example.com:8443", "ftp://vps.example.com", "https://", ""} {
+		if err := run([]string{"agent", "configure", addr, "router-1", "deadbeef", "s3cr3t"}); err == nil {
+			t.Errorf("configure %q: accepted", addr)
+		}
+	}
+	cfg, err := config.Load(configFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Agent.ControlServerURL != "" || cfg.Agent.TokenFile != "" {
+		t.Errorf("a refused address left its traces in the config: %+v", cfg.Agent)
+	}
+
+	// One that got into config.json some other way.
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenFile, []byte("s3cr3t\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Agent.ControlServerURL, cfg.Agent.RouterID, cfg.Agent.TokenFile = "http://vps.example.com:8443", "router-1", tokenFile
+	if err := cfg.Save(configFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"agent", "enable"}); err == nil {
+		t.Error("enable: accepted with an http address in the config")
+	}
+	if _, err := loadAgentOptions(cfg); err == nil {
+		t.Error("the daemon would have started the agent against an http address")
+	}
+
+	cfg.Agent.ControlServerURL = "HTTPS://vps.example.com:8443"
+	if _, err := loadAgentOptions(cfg); err != nil {
+		t.Errorf("an https address was refused: %v", err)
+	}
+}

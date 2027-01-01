@@ -160,6 +160,15 @@ func TestClrFast_TCPClose(t *testing.T) {
 		{"connected and dropped without asking", tcpFlow("CLOSE", 3, 60+ack+rst, 1, synAck), false},
 		{"dropped with the request still on its way", tcpFlow("CLOSE", 4, 60+ack+hello+rst, 1, synAck), false},
 
+		// A server that works and will not have this client: its answer is a TLS
+		// alert, seven bytes, and then it hangs up. That is no filter's reset.
+		{"refused with a TLS alert, then reset", tcpFlow("CLOSE", 4, 60+2*ack+hello, 4, synAck+ack+ack+7+rst), false},
+		{"the same from Windows", tcpFlow("CLOSE", 4, 52+2*w10Ack+w10Hello, 4, w10SynAck+w10Ack+w10Ack+7+rst), false},
+		{"the same, the alert with the ACK", tcpFlow("CLOSE", 4, 52+2*w10Ack+w10Hello, 3, w10SynAck+w10Ack+7+rst), false},
+		// ... and these are: nothing but headers came back, however many resets.
+		{"reset three times over", tcpFlow("CLOSE", 3, 60+ack+hello, 5, synAck+ack+3*rst), true},
+		{"the same from Windows", tcpFlow("CLOSE", 3, 52+w10Ack+w10Hello, 5, w10SynAck+w10Ack+3*rst), true},
+
 		{"answered, then reset", tcpFlow("CLOSE", 5, 60+3*ack+hello, 4, synAck+ack+1492+rst), false},
 		{"reset after a long upload", tcpFlow("CLOSE", 400, 400*1492, 201, synAck+199*ack+rst), false},
 		{"closed the normal way", tcpFlow("TIME_WAIT", 5, 60+3*ack+hello, 3, synAck+2*ack), false},

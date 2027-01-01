@@ -121,11 +121,19 @@ fi
 # and /tmp is for everybody to write to: whatever was put there under that name
 # first -- a link to some other file, say -- is what root then downloaded into
 # and handed to opkg. mkdir does not follow a link and fails on a name that is
-# taken, and what is taken before it is removed by name, not by where it leads.
-TMP_OWN="$TMP_DIR/keenetic-xray-install.$$"
-rm -rf "$TMP_OWN"
-if ! (umask 077 && mkdir "$TMP_OWN"); then
-    echo "keenetic-xray: cannot make $TMP_OWN to download the package into" >&2
+# taken. A name that is taken is left alone -- whatever it is, it is not this
+# run's to remove -- and the next one is tried.
+TMP_OWN=
+_n=0
+while [ "$_n" -lt 8 ]; do
+    if (umask 077 && mkdir "$TMP_DIR/keenetic-xray-install.$$.$_n") 2>/dev/null; then
+        TMP_OWN="$TMP_DIR/keenetic-xray-install.$$.$_n"
+        break
+    fi
+    _n=$((_n + 1))
+done
+if [ -z "$TMP_OWN" ]; then
+    echo "keenetic-xray: cannot make a directory in $TMP_DIR to download the package into" >&2
     exit 1
 fi
 TMP_IPK="$TMP_OWN/keenetic-xray.ipk"

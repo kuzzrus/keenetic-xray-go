@@ -214,3 +214,33 @@ func TestInstaller_TheReleaseItIsTold(t *testing.T) {
 		}
 	}
 }
+
+// The package is downloaded into a directory whose name can be worked out ahead
+// of time, in a place that others may write to. A name that is taken is not
+// this run's to empty: it is left with what is in it, and the next name is
+// tried.
+func TestInstaller_ADownloadDirectoryThatIsTakenIsLeftAlone(t *testing.T) {
+	dir, script := verifyBench(t, sumOf(ipkBody)+"  "+ipkName+"\n")
+	mkdir, err := exec.LookPath("mkdir")
+	if err != nil {
+		t.Skip("no mkdir on PATH")
+	}
+	// The first name turns out to be taken, by a directory with a file in it.
+	putFile(t, filepath.Join(dir, "bin", "mkdir"), `#!/bin/sh
+case $1 in
+*/keenetic-xray-install.*.0) `+mkdir+` "$1" && echo theirs > "$1/file"; exit 1 ;;
+esac
+exec `+mkdir+` "$@"
+`)
+	out, code := runScript(t, dir, script, nil)
+	if code != 0 || !installed(dir) {
+		t.Fatalf("exit %d, installed %v: want the package installed from another directory\n%s", code, installed(dir), out)
+	}
+	left, _ := filepath.Glob(filepath.Join(dir, "keenetic-xray-install.*"))
+	if len(left) != 1 || !strings.HasSuffix(left[0], ".0") {
+		t.Fatalf("directories left: %q, want the one that was taken and no other\n%s", left, out)
+	}
+	if data, err := os.ReadFile(filepath.Join(left[0], "file")); err != nil || string(data) != "theirs\n" {
+		t.Errorf("what was in the taken directory: %q, %v; want it as it was", data, err)
+	}
+}

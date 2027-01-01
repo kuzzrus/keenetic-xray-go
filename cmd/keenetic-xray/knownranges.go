@@ -65,6 +65,7 @@ func runKnownRangesRefresh(ctx context.Context, logf func(string, ...any)) {
 	}
 	table := knownranges.Parse(raw)
 	if table.Len() == 0 {
+		knownRangesShrink.reset()
 		logf("known-ranges: refresh returned no usable ranges -- keeping the previous copy")
 		return
 	}

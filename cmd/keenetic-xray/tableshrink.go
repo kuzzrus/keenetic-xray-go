@@ -12,7 +12,11 @@ import "sync/atomic"
 // A list under half the size of the one in use is refused until
 // shrinkSightings refreshes in a row have brought one that small -- three days,
 // at a refresh a day. Then that is what the list is now, whatever was meant by
-// it upstream. The count is the daemon's own and starts over with it.
+// it upstream. The count is the daemon's own and starts over with it -- and
+// with an answer that has no ranges in it at all, which is upstream being
+// broken and not a list that has become shorter, and with another table loaded
+// from the cache, which is not the one the count was against. A fetch that
+// failed has brought nothing and changes nothing.
 //
 // (The rule was "taken when the same size comes twice". Two different parts of
 // the list that happened to be of one size passed for the list, and a list
@@ -33,14 +37,17 @@ func shrunk(prev, now int) bool { return prev > 0 && 2*now < prev }
 // one of prev.
 func (g *shrinkGuard) refuses(prev, now int) bool {
 	if !shrunk(prev, now) {
-		g.sightings.Store(0)
+		g.reset()
 		return false
 	}
 	if g.sightings.Add(1) >= shrinkSightings {
-		g.sightings.Store(0)
+		g.reset()
 		return false
 	}
 	return true
 }
+
+// reset starts the count over.
+func (g *shrinkGuard) reset() { g.sightings.Store(0) }
 
 var knownRangesShrink, georangesShrink shrinkGuard

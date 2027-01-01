@@ -331,6 +331,7 @@ func reloadGeorangesIfCacheChanged(logf func(string, ...any)) bool {
 	}
 	georanges.SetCurrent(table)
 	georangesCacheSeen.Store(mtime.UnixNano())
+	georangesShrink.reset() // what was counted was against the table before this one
 	logf("georanges: cache on disk changed -- reloaded %d Russian ranges (fetched %s)", table.Len(), fmtUTC(mtime))
 	return true
 }
@@ -358,6 +359,7 @@ func runGeorangesRefresh(ctx context.Context, logf func(string, ...any)) bool {
 	defer cancel()
 	table, raw, err := fetchGeoranges(rctx, georangesFetchURL)
 	if errors.Is(err, errNoUsableRanges) {
+		georangesShrink.reset()
 		logf("georanges: refresh returned no usable ranges -- keeping the previous copy")
 		return false
 	}
@@ -437,6 +439,17 @@ func georangesShow(w io.Writer, now time.Time) {
 	fmt.Fprintln(w, "сколько загружено в работающем демоне: keenetic-xray logs 300 | grep georanges")
 }
 
+// georangesAtStart is how many ranges a daemon started now would load, and
+// where from: the choice georangesLoadLocal makes, without making it.
+func georangesAtStart() (n int, where string) {
+	cache, mtime, err := readGeorangesCache()
+	asOf, asOfKnown := georangesEmbeddedAsOf()
+	if pickGeorangesSource(err == nil, mtime, asOf, asOfKnown) == georangesFromCache {
+		return cache.Len(), "кэш"
+	}
+	return georanges.Embedded().Len(), "встроенная таблица"
+}
+
 // georangesRefreshCLI fetches the list now and writes the cache. The
 // running daemon picks it up by itself within georangesCacheWatchInterval
 // -- see that constant for why this is not a signal.
@@ -449,10 +462,13 @@ func georangesRefreshCLI(ctx context.Context, w io.Writer, force bool) error {
 	}
 	// The daemon takes what this saves as it is, so the part of a list that
 	// the daemon's own refresh would have refused (shrinkGuard) must not get
-	// in this way without somebody having said so.
-	if old, _, oerr := readGeorangesCache(); oerr == nil && !force && shrunk(old.Len(), table.Len()) {
-		return fmt.Errorf("получен список из %d диапазонов, а в кэше их %d: похоже на обрезанный файл, кэш не тронут. Если список и правда стал таким — keenetic-xray georanges refresh --force",
-			table.Len(), old.Len())
+	// in this way without somebody having said so. What it is a part of is the
+	// table a daemon has: the cache, or with none (a first install) or one
+	// older than this build, the thousands of ranges built in -- which two
+	// ranges saved here used to replace without a word.
+	if have, where := georangesAtStart(); !force && shrunk(have, table.Len()) {
+		return fmt.Errorf("получен список из %d диапазонов, а сейчас их %d (%s): похоже на обрезанный файл, кэш не тронут. Если список и правда стал таким — keenetic-xray georanges refresh --force",
+			table.Len(), have, where)
 	}
 	if err := knownranges.SaveCacheRaw(georangesCachePath(), raw); err != nil {
 		return fmt.Errorf("список получен (%d диапазонов), но не сохранился в %s: %w", table.Len(), georangesCachePath(), err)

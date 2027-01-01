@@ -16,6 +16,22 @@ import (
 // rather than aborting the whole refresh -- one malformed or unsupported
 // entry in an otherwise-valid list shouldn't lose the rest.
 func Parse(decoded []byte) (profiles []config.Profile, warnings []string) {
+	profiles, _, warnings = parseEntries(decoded)
+	return profiles, warnings
+}
+
+// Unusable is a server the list does have, and that cannot be used: the link
+// read, the profile did not pass. A slot pinned to it must not be moved to
+// another server as if the provider had taken this one away.
+type Unusable struct {
+	Key    string // config.Profile.ImportKey
+	Remark string
+	Why    error
+}
+
+// parseEntries is Parse, with the servers that were turned down told apart
+// from the lines that could not be read at all.
+func parseEntries(decoded []byte) (profiles []config.Profile, unusable []Unusable, warnings []string) {
 	scanner := bufio.NewScanner(bytes.NewReader(decoded))
 	// SUB-01: bufio.Scanner's default 64KB max token size fails closed,
 	// not open -- once a line exceeds it, Scan() just returns false as
@@ -46,6 +62,7 @@ func Parse(decoded []byte) (profiles []config.Profile, warnings []string) {
 		// on every refresh. By its name, not by the link: the link has the key.
 		if err := p.Validate(); err != nil {
 			warnings = append(warnings, fmt.Sprintf("skipped entry %q: %v", p.Remark, err))
+			unusable = append(unusable, Unusable{Key: p.ImportKey(), Remark: p.Remark, Why: err})
 			continue
 		}
 		profiles = append(profiles, p)
@@ -53,5 +70,5 @@ func Parse(decoded []byte) (profiles []config.Profile, warnings []string) {
 	if err := scanner.Err(); err != nil {
 		warnings = append(warnings, fmt.Sprintf("subscription content truncated: %v (remaining entries may be missing)", err))
 	}
-	return profiles, warnings
+	return profiles, unusable, warnings
 }

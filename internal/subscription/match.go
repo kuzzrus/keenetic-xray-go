@@ -53,6 +53,7 @@ func MatchByRemark(profiles []config.Profile, remark string) (index int, result 
 // re-matched by remark) or -1 with a MatchResult explaining why not.
 type RefreshResult struct {
 	Profiles      []config.Profile
+	Unusable      []Unusable // servers of the list that were turned down (see Warnings for why)
 	Warnings      []string
 	PrimaryIndex  int
 	PrimaryStatus MatchResult
@@ -78,7 +79,7 @@ func Refresh(ctx context.Context, url, previousPrimaryKey, previousBackupKey str
 	}
 
 	decoded := Decode(body)
-	profiles, warnings := Parse(decoded)
+	profiles, unusable, warnings := parseEntries(decoded)
 	if len(profiles) == 0 {
 		return RefreshResult{}, fmt.Errorf("subscription contained no usable vless:// entries")
 	}
@@ -88,6 +89,7 @@ func Refresh(ctx context.Context, url, previousPrimaryKey, previousBackupKey str
 
 	return RefreshResult{
 		Profiles:      profiles,
+		Unusable:      unusable,
 		Warnings:      warnings,
 		PrimaryIndex:  primaryIndex,
 		PrimaryStatus: primaryStatus,

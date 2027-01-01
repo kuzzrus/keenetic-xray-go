@@ -5,6 +5,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/atomicfile"
 	"github.com/kuzzrus/keenetic-xray-go/internal/botcontrol"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 )
@@ -57,7 +58,7 @@ func agentConfigure(args []string) error {
 	}
 	// Token lives in its own 0600 file, never in config.json -- doctor
 	// and any future config dumps must never be able to leak it.
-	if err := os.WriteFile(tokenFile, []byte(strings.TrimSpace(token)+"\n"), 0o600); err != nil {
+	if err := atomicfile.Write(tokenFile, []byte(strings.TrimSpace(token)+"\n"), 0o600); err != nil {
 		return fmt.Errorf("writing token file %s: %w", tokenFile, err)
 	}
 

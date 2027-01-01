@@ -136,8 +136,10 @@ const classifyInterval = 500 * time.Millisecond
 const (
 	healthCheckInterval = 15 * time.Second
 	healthFailThreshold = 2
-	// Under healthCheckInterval, so that one failover result is never counted
-	// twice; over the failover daemon's default 10s, so that there is one.
+	// Under healthCheckInterval, so that a failover result is not older than
+	// our own would be; over the failover daemon's default 10s, so that there
+	// is one. (That one result is not counted twice is xrayctl.TakeLiveProbe's
+	// doing: the age alone did not see to it.)
 	sharedProbeMaxAge = healthCheckInterval - time.Second
 )
 
@@ -769,12 +771,12 @@ func loadAdaptiveState(statePath, markerPath string, flushSet func() error, logf
 }
 
 // probeEgress finds out whether the tunnel works right now: the failover
-// daemon's last result while it is fresh, a probe of our own otherwise. That
-// one may take ten seconds, see liveEgress for who waits for it. The answer
-// comes with the time it was found out at, which for the failover daemon's is
-// up to sharedProbeMaxAge ago.
+// daemon's last result while it is fresh and has not been gone by already, a
+// probe of our own otherwise. That one may take ten seconds, see liveEgress
+// for who waits for it. The answer comes with the time it was found out at,
+// which for the failover daemon's is up to sharedProbeMaxAge ago.
 func probeEgress(ctx context.Context, cfg *config.Config) egressAnswer {
-	if at, err, ok := xrayctl.RecentLiveProbeAt(sharedProbeMaxAge); ok {
+	if at, err, ok := xrayctl.TakeLiveProbe(sharedProbeMaxAge); ok {
 		return egressAnswer{err: err, at: at}
 	}
 	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)

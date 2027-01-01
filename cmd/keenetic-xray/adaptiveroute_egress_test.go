@@ -105,7 +105,10 @@ func TestEgressWatch_TheLoopDoesNotWaitForTheProbe(t *testing.T) {
 func TestEgressWatch_NothingToLookAfter(t *testing.T) {
 	asked := make(chan struct{}, 64)
 	w := startEgressWatch(context.Background(), time.Millisecond, func(context.Context) (egressAnswer, bool) {
-		asked <- struct{}{}
+		select {
+		case asked <- struct{}{}:
+		default: // a test that was held up has enough of them; Stop waits for this to return
+		}
 		return egressAnswer{}, false
 	})
 	defer w.Stop()
@@ -197,5 +200,21 @@ func TestEgressWatch_Stop(t *testing.T) {
 	}
 	if err := liveEgress(context.Background(), cfg); err == nil || dials.Load() == 0 {
 		t.Errorf("after the stop: %v, %d dial(s); want a probe of its own", err, dials.Load())
+	}
+}
+
+// Two failures in a row are what the rules are taken out on, and they have to
+// be two checks. The failover loop's result is borrowed for one of them; held
+// up by a few seconds, the watch found that same result still fresh at its
+// next turn, and one failed check of the tunnel was two.
+func TestProbeEgress_OneFailoverResultIsNotTwoFailures(t *testing.T) {
+	cfg, dials := dialCounter(t)
+	xrayctl.NoteLiveProbe(errors.New("dead"))
+	if a := probeEgress(context.Background(), cfg); a.err == nil || dials.Load() != 0 {
+		t.Fatalf("the first time: err %v, %d connection(s); want the failover result and no probe", a.err, dials.Load())
+	}
+	probeEgress(context.Background(), cfg)
+	if dials.Load() == 0 {
+		t.Error("the same failover result was gone by twice: nothing was checked the second time")
 	}
 }

@@ -1002,6 +1002,56 @@ func TestClrJudge_ForgetsConnectionsThatAreGone(t *testing.T) {
 	}
 }
 
+// The second time has to be the client trying again. A connection whose
+// conntrack entry could not be deleted goes on asking into the same silence
+// when the probation is over, and that is the first stall still, not another.
+func TestClrJudge_OneQUICConnectionIsNotTwoStalls(t *testing.T) {
+	s := newJudgeSim(t)
+	op := uint64(20)
+	quic := func(sport uint) Flow {
+		op++ // the client goes on asking
+		f := udpFlow(443, op, 100*op, 20, 20000)
+		f.SPort = sport
+		return f
+	}
+	stall := func(sport uint) {
+		t.Helper()
+		for i := 0; i < 400; i++ {
+			if got := s.tick(quic(sport), download(s.n)); len(got) > 0 {
+				if got[0].Reason != ReasonLateStall || got[0].Tier != TierProbation {
+					t.Fatalf("setup: actions = %+v, want a probation for a late stall", got)
+				}
+				return
+			}
+		}
+		t.Fatal("setup: the stall was never noticed")
+	}
+	viaTunnel := func(n uint64) Flow { return toward(answeredFlow(n), blockedDst, 41000) }
+	lapse := func(sport uint) {
+		t.Helper()
+		for end := s.now.Add(s.cfg.TestTTL); s.now.Before(end); {
+			s.tick(quic(sport), download(s.n))
+		}
+		s.wantTier(blockedDst, "")
+	}
+
+	stall(40000)
+	s.wantNothing(s.tick(quic(40000), viaTunnel(3), download(s.n)), "the first time its TCP answers through the tunnel")
+	lapse(40000)
+
+	// The same connection, still there, still unanswered.
+	stall(40000)
+	s.wantNothing(s.tick(quic(40000), viaTunnel(6), download(s.n)), "the same connection stalling on")
+	s.wantTier(blockedDst, TierProbation)
+	lapse(40000)
+
+	// A new one that stalls is the client having tried again.
+	stall(40001)
+	if got := s.tick(quic(40001), viaTunnel(9), download(s.n)); len(got) != 1 || got[0].Tier != TierConfirmed {
+		t.Fatalf("a new connection stalling: actions = %+v, want the address confirmed", got)
+	}
+}
+
 // A server may let a QUIC connection fall silent for reasons of its own, and no
 // check of ours can say that it was not a filter. Once is not enough for six
 // hours in the tunnel; a filter does it again the next time.

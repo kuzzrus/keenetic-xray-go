@@ -112,8 +112,12 @@ func promoteTest(cfg *Config, state *State, f directConn, now time.Time, reason 
 	state.Test[i].add(f.Dst, now, cfg.TestTTL)
 	state.Watch[i].remove(f.Dst)
 	helped := state.doubts[f.Dst].helped
-	// Two lost SYNs are no better than one, see ClrFast.
-	again := !helped.IsZero() && reason != ReasonFirstSYN
+	// Two lost SYNs are no better than one, see ClrFast. And a connection that
+	// was there before the tunnel answered is not the client trying again: its
+	// conntrack entry could not be deleted (State.tear), or it is another one
+	// caught in the same stall, and it goes on asking into the same silence
+	// when the probation is over. That is the first time still.
+	again := !helped.IsZero() && reason != ReasonFirstSYN && f.first.After(helped)
 	d := doubt{begun: now, unsure: !sure, helped: helped, again: again}
 	if cfg.WANAddr != "" && f.RDst == cfg.WANAddr { // or it says nothing about the direct path
 		d.name = sureName(cfg, f)

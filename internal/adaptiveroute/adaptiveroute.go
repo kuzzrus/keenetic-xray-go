@@ -37,6 +37,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/iptables"
@@ -141,10 +142,8 @@ func EnsureIPSetTool(ctx context.Context) error {
 // upgrade until something clears it -- confirmed live. On that failure,
 // clear our own REDIRECT and QUIC-REJECT rules (an existing rule
 // referencing the set is exactly what stops "ipset destroy" from working
-// -- "in use by a kernel component") and destroy+recreate: membership is
-// disposable, freshly re-added by the classifier on its own TTLs, so
-// losing it here costs nothing. Whatever EnsureRedirect the caller runs
-// right after this re-adds the rules against the now-recreated set.
+// -- "in use by a kernel component") and destroy+recreate. The classifier
+// must reconcile its own timers against the new membership afterwards.
 //
 // Membership itself is managed by AddIP/RemoveIP (the classifier's
 // job), not here.
@@ -157,19 +156,34 @@ func EnsureIPSet(ctx context.Context, name string) error {
 	return ensureIPSet(ctx, name)
 }
 
+// SetRevision changes when this process has possibly replaced or flushed
+// the set. External changes are covered by the classifier's periodic check.
+func SetRevision() uint64 { return setRevision.Load() }
+
+var setRevision atomic.Uint64
+
 func ensureIPSet(ctx context.Context, name string) error {
 	create := func() error {
 		return ipsetRun(ctx, "create", name, "hash:net", "timeout", "0", "-exist")
 	}
 	if err := create(); err != nil {
+		// A temporary failure is not evidence that the live set has the
+		// wrong type. Only migrate the old hash:ip layout.
+		header, readErr := ipsetOutput(ctx, "list", name, "-terse")
+		if readErr != nil || !strings.Contains("\n"+header+"\n", "\nType: hash:ip\n") {
+			return fmt.Errorf("creating %s: %w", name, err)
+		}
 		if err := clearRedirect(ctx, name); err != nil {
 			return err
 		}
-		_ = ipsetRun(ctx, "destroy", name)
+		if err := ipsetRun(ctx, "destroy", name); err != nil {
+			return fmt.Errorf("removing stale %s: %w", name, err)
+		}
 		if err := create(); err != nil {
 			return fmt.Errorf("recreating %s as hash:net (a stale hash:ip set from an older version?): %w", name, err)
 		}
 	}
+	setRevision.Add(1)
 	return nil
 }
 
@@ -203,7 +217,11 @@ func RemoveIP(ctx context.Context, setName, ip string) error {
 
 // Flush empties setName without deleting the set itself.
 func Flush(ctx context.Context, setName string) error {
-	return ipsetRun(ctx, "flush", setName)
+	if err := ipsetRun(ctx, "flush", setName); err != nil {
+		return err
+	}
+	setRevision.Add(1)
+	return nil
 }
 
 // Member is one entry of the redirect set.

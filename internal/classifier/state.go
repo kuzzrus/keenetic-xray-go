@@ -157,20 +157,32 @@ func (s *State) drop(dst string) {
 // DropMissing forgets the addresses that are supposed to be in the redirect set
 // and are not among members, what it really holds. Somebody else has taken them
 // out, and as long as they counted as redirected nothing would put them back.
-func (s *State) DropMissing(members []string) {
+func (s *State) DropMissing(members []string) (gone []string) {
 	in := make(map[string]bool, len(members))
 	for _, m := range members {
 		in[m] = true
 	}
 	for i := range s.Test {
-		for _, set := range []ttlSet{s.Test[i], s.OK[i]} {
+		for _, set := range []ttlSet{s.Test[i], s.OK[i], s.Blocks[i]} {
 			for addr := range set {
 				if !in[addr] {
-					s.drop(addr)
+					s.ForgetRedirect(addr)
+					gone = append(gone, addr)
 				}
 			}
 		}
 	}
+	return gone
+}
+
+// ForgetRedirect allows classification to retry a missing or failed ipset
+// entry. A promoted network has its own suppression timer in Blocks.
+func (s *State) ForgetRedirect(addr string) {
+	s.drop(addr)
+	delete(s.Blocks[0], addr)
+	delete(s.Blocks[1], addr)
+	delete(s.checks, addr)
+	delete(s.checking, addr)
 }
 
 // Lapsed is one entry State.Expire dropped because its TTL ran out with

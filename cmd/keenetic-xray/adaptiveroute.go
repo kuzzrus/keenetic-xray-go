@@ -286,14 +286,8 @@ func switchAdaptiveOn(cfg *config.Config, lan string, in *bufio.Reader) error {
 // addresses that were false positives. A bare off/on toggle silently
 // undid nothing.
 //
-// Deliberately does NOT also clear the classifier's own persisted state
-// the way adaptiveRouteFlush does: while AdaptiveRoute.Enabled is false,
-// adaptiveRouteClassifyLoop's own ticker branch is a no-op (see its
-// `!cfg.AdaptiveRoute.Enabled` check), so a stale in-memory belief just
-// sits frozen and harmless until re-enabled -- no redirecting actually
-// happens either way while off, which is exactly what "off" promises.
-// It only matters again once switched back on, which is what
-// adaptiveRouteFlush is for.
+// The classifier reconciles saved timers with the kernel before classifying
+// again, so stale entries cannot suppress detection after a fresh enable.
 //
 // The site names go off with it, as they came on with it: with nothing left to
 // redirect, they would only cost the router work. The config is saved first: the
@@ -479,6 +473,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 	var clsCfg *classifier.Config
 	lanIface := ""
 	var healthState adaptiveHealth
+	var membership adaptiveMembership
 	var inertWarnedAt time.Time
 
 	// The operator's never-route list (adaptive-exclude.txt next to
@@ -491,6 +486,13 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 	snapshotPath := adaptiveRouteSnapshotPath()
 	seedAdaptiveNotes(state, time.Now())
 	checks, sites := newDirectChecks(), newSiteMemory(clientNames)
+	acceptResults := func() bool {
+		if clsCfg == nil || !membership.ready || membership.revision != adaptiveroute.SetRevision() || adaptiveRouteFailedOpen.Load() {
+			return false
+		}
+		cfg, err := cfgWatch.Get()
+		return err == nil && cfg.AdaptiveRoute.Enabled
+	}
 
 	t := time.NewTicker(classifyInterval)
 	defer t.Stop()
@@ -518,20 +520,20 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 			}
 			continue
 		case r := <-checks.results:
-			if cfg, err := cfgWatch.Get(); err != nil || !cfg.AdaptiveRoute.Enabled || adaptiveRouteFailedOpen.Load() {
+			if !acceptResults() {
 				continue // switched off, or failed open, while it was under way
 			}
 			now := time.Now()
 			if line := noteDirectCheck(r, now); line != "" {
 				logf("%s", line)
 			}
-			applyAdaptiveRouteActions(ctx, classifier.ClrChecked(clsCfg, state, r, now), logf)
+			applyAdaptiveRouteActions(ctx, state, classifier.ClrChecked(clsCfg, state, r, now), logf)
 			continue
 		case h := <-sites.names.heard:
-			if cfg, err := cfgWatch.Get(); err != nil || !cfg.AdaptiveRoute.Enabled || adaptiveRouteFailedOpen.Load() {
+			if !acceptResults() {
 				continue
 			}
-			applyAdaptiveRouteActions(ctx, classifier.ClrNamed(clsCfg, state, h, time.Now()), logf)
+			applyAdaptiveRouteActions(ctx, state, classifier.ClrNamed(clsCfg, state, h, time.Now()), logf)
 			continue
 		case <-t.C:
 		}
@@ -539,12 +541,17 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 		cfg, err := cfgWatch.Get()
 		if err != nil || !cfg.AdaptiveRoute.Enabled || !keenetic.Available() {
 			sites.off()
+			clsCfg = nil
+			membership = adaptiveMembership{}
 			continue
 		}
 		if adaptiveRouteFailedOpen.Load() {
 			continue
 		}
 
+		if !membership.sync(ctx, state, time.Now(), adaptiveroute.SetRevision(), adaptiveroute.Members, logf) {
+			continue
+		}
 		if clsCfg == nil {
 			rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			iface, subnet, rerr := adaptiveRouteLAN(rctx, cfg)
@@ -623,7 +630,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 		actions = append(actions, classifier.ClrBlockPromote(clsCfg, state, now)...)
 		recordLapsed(state, state.Expire(now), now, logf)
 
-		applyAdaptiveRouteActions(ctx, actions, logf)
+		applyAdaptiveRouteActions(ctx, state, actions, logf)
 		for _, a := range classifier.ClrCheck(clsCfg, state, flows, now) {
 			checks.start(ctx, a)
 		}
@@ -772,22 +779,16 @@ func adaptiveDaemonRules(iface string, cfg *config.Config, recovering bool) adap
 	}
 }
 
-// applyAdaptiveRouteActions carries out one classification pass's
-// Actions. Best-effort throughout, same spirit as
-// keenetic.FlushConntrackForGroups' per-IP deletes: a single failed
-// ipset/conntrack call isn't worth aborting the rest of the batch over,
-// and every one of these is naturally retried on the next tick anyway.
-// Logs AddIP/RemoveIP (the two user-meaningful events -- a destination
-// started or stopped being redirected) so `keenetic-xray logs`/📜 Логи
-// has something real to grep during hardware verification; the matching
-// conntrack -D is just plumbing underneath an Add/Remove, not its own
-// event. noteAdaptiveAction builds the line and keeps the counters and the
-// per-address notes the bot's status and list read.
-//
-// An AddIP that fails is logged as such and not counted: the address never
-// entered the redirect set, so calling it "redirecting" would put a false
-// line in the very log the operator reads to find out what is redirected.
-func applyAdaptiveRouteActions(ctx context.Context, actions []classifier.Action, logf func(string, ...any)) {
+// A failed ipset write must not trigger the associated connection reset.
+// Keep processing independent destinations in the same classification pass.
+func applyAdaptiveRouteActions(ctx context.Context, state *classifier.State, actions []classifier.Action, logf func(string, ...any)) {
+	applyRouteBatch(ctx, state, actions, logf, adaptiveroute.AddIP, keenetic.DeleteConntrackFlow)
+}
+
+func applyRouteBatch(ctx context.Context, state *classifier.State, actions []classifier.Action, logf func(string, ...any),
+	add func(context.Context, string, string, time.Duration) error,
+	dropFlow func(context.Context, string, string, string, uint, uint)) {
+	failed := make(map[string]bool)
 	now := time.Now()
 	note := func(a classifier.Action) {
 		if line := noteAdaptiveAction(a, now); line != "" {
@@ -798,20 +799,30 @@ func applyAdaptiveRouteActions(ctx context.Context, actions []classifier.Action,
 		actx, cancel := context.WithTimeout(ctx, adaptiveRouteOpTimeout)
 		switch a.Kind {
 		case classifier.ActionAddIP:
-			if err := adaptiveroute.AddIP(actx, adaptiveRouteIPSet, a.IP, a.TTL); err != nil {
+			if err := add(actx, adaptiveRouteIPSet, a.IP, a.TTL); err != nil {
+				failed[a.IP] = true
+				state.ForgetRedirect(a.IP)
 				logf("adaptive-route: adding %s to the redirect set failed: %v", a.IP, err)
 				break
 			}
 			note(a)
 		case classifier.ActionRemoveIP:
-			_ = adaptiveroute.RemoveIP(actx, adaptiveRouteIPSet, a.IP)
+			if err := adaptiveroute.RemoveIP(actx, adaptiveRouteIPSet, a.IP); err != nil {
+				failed[a.IP] = true
+				logf("adaptive-route: removing %s from the redirect set failed: %v", a.IP, err)
+				break
+			}
 			note(a)
 		case classifier.ActionRemember, classifier.ActionForget:
 			note(a)
 		case classifier.ActionDeleteConntrack:
-			keenetic.DeleteConntrackFlow(actx, a.Flow.Proto, a.Flow.Src, a.Flow.Dst, a.Flow.SPort, a.Flow.DPort)
+			if !failed[a.Flow.Dst] {
+				dropFlow(actx, a.Flow.Proto, a.Flow.Src, a.Flow.Dst, a.Flow.SPort, a.Flow.DPort)
+			}
 		case classifier.ActionDeleteConntrackDst:
-			keenetic.DeleteConntrackToward(actx, a.IP)
+			if !failed[a.IP] {
+				keenetic.DeleteConntrackToward(actx, a.IP)
+			}
 		}
 		cancel()
 	}

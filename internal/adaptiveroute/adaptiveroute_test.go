@@ -95,6 +95,9 @@ func TestEnsureIPSet_RecoversFromStaleWrongTypeSet(t *testing.T) {
 		"-m comment --comment " + redirectComment + " -j REDIRECT --to-ports 12080\n"
 	fwd := forwardRejectLine(RedirectSetName, "br0")
 	calls, _ := fakeSystemWithForward(t, nat, fwd, true, nil)
+	ipsetOutput = func(context.Context, ...string) (string, error) {
+		return "Name: keenetic_xray_adaptive\nType: hash:ip\n", nil
+	}
 	var ipsetCalls []string
 	firstCreateFailed := false
 	ipsetRun = func(_ context.Context, args ...string) error {
@@ -132,22 +135,22 @@ func TestEnsureIPSet_RecoversFromStaleWrongTypeSet(t *testing.T) {
 	}
 }
 
-func TestEnsureIPSet_GenuineFailureSurfacesAfterRetry(t *testing.T) {
-	origIpset, origList, origFwd := ipsetRun, iptablesListNAT, iptablesListFORWARD
-	t.Cleanup(func() { ipsetRun, iptablesListNAT, iptablesListFORWARD = origIpset, origList, origFwd })
-
-	iptablesListNAT = func(context.Context) (string, error) { return "", nil }
-	iptablesListFORWARD = func(context.Context) (string, error) { return "", nil }
+func TestEnsureIPSet_FailurePreservesLiveSet(t *testing.T) {
+	fakeSystem(t, "", true, nil)
+	ipsetOutput = func(context.Context, ...string) (string, error) {
+		return "Type: hash:net\n", nil
+	}
 	ipsetRun = func(_ context.Context, args ...string) error {
 		if args[0] == "create" {
 			return fmt.Errorf("Kernel error received: Unknown error -524")
 		}
+		t.Errorf("unexpected ipset command: %v", args)
 		return nil
 	}
 
 	err := EnsureIPSet(context.Background(), "keenetic_xray_adaptive")
 	if err == nil {
-		t.Fatal("want an error when create keeps failing even after the recovery attempt")
+		t.Fatal("want an error when create fails on a compatible set")
 	}
 	if !strings.Contains(err.Error(), "Unknown error -524") {
 		t.Errorf("error = %v, want the underlying ipset message preserved", err)

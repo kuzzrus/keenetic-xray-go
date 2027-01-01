@@ -28,7 +28,7 @@ jobs:
     # published builds and the sizes in docs/ were produced on (UPX 4.2.2).
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -38,7 +38,7 @@ jobs:
       # the net/http, crypto/tls and html/template findings govulncheck
       # reported) had been out for days. Security fixes are only in the
       # newest patch, so ask for it every time.
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26.x'
           check-latest: true
@@ -50,10 +50,13 @@ jobs:
           overlay="$(sh packaging/go-overlay.sh make "$RUNNER_TEMP/go-overlay")"
           echo "GOFLAGS=-overlay=$overlay" >> "$GITHUB_ENV"
 
-      - uses: goreleaser/goreleaser-action@v7
+      - uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser
-          version: latest
+          # A version, not `latest`: a release is built by what built the last
+          # one until somebody decides otherwise. Dependabot does not see this
+          # line (it is an input, not an action) -- raise it by hand.
+          version: v2.20.7
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

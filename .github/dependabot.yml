@@ -1,0 +1,24 @@
+# The actions in .github/workflows are pinned to commits, with the version in a
+# comment next to each: a tag can be moved to other code, a commit cannot. This
+# is what keeps those pins from going stale -- it raises the commit and the
+# comment together, in one pull request a week.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # Security fixes of the Go modules come as they are published, whatever the
+  # schedule says; this is the routine part.
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      go-modules:
+        patterns: ["*"]
+        update-types: [minor, patch]

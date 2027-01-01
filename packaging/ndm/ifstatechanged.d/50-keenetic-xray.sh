@@ -25,13 +25,20 @@ case $PID in '' | *[!0-9]*) exit 0 ;; esac
 # SIGUSR1 is ended by it. Same test as the init script's daemon_pid: the name,
 # the command, and -- where the file has it -- when the process started
 # (/proc/<pid>/stat field 22, the 20th after the name), which a later process
-# with the same number does not share.
+# with the same number does not share. In the shell alone, as there: ndm runs
+# this with the firmware's own tools, and a tool that is not among them would
+# make the hook say "not the daemon" every time.
 read -r COMM 2>/dev/null < "/proc/$PID/comm" || exit 0
 [ "$COMM" = keenetic-xray ] || exit 0
 tr '\0' '\n' 2>/dev/null < "/proc/$PID/cmdline" | grep -qx daemon || exit 0
 if [ -n "$TOK" ]; then
     read -r STAT 2>/dev/null < "/proc/$PID/stat" || exit 0
-    [ "$(echo "${STAT##*) }" | awk '{print $20}')" = "$TOK" ] || exit 0
+    # The name may itself hold spaces or ')', hence cutting at the last ") ".
+    # shellcheck disable=SC2086 # word-splitting the fields is the point
+    set -- ${STAT##*) }
+    [ $# -ge 20 ] || exit 0
+    shift 19
+    [ "$1" = "$TOK" ] || exit 0
 fi
 kill -USR1 "$PID" 2>/dev/null
 

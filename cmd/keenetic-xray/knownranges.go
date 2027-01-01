@@ -69,7 +69,7 @@ func runKnownRangesRefresh(ctx context.Context, logf func(string, ...any)) {
 		return
 	}
 	if prev := knownranges.CurrentLen(); knownRangesShrink.refuses(prev, table.Len()) {
-		logf("known-ranges: refresh returned %d ranges where there are %d -- keeping the previous copy unless the next one says the same", table.Len(), prev)
+		logf("known-ranges: refresh returned %d ranges where there are %d -- keeping the previous copy; taken once %d refreshes in a row bring a list that small", table.Len(), prev, shrinkSightings)
 		return
 	}
 	if err := knownranges.SaveCacheRaw(knownRangesCachePath(), raw); err != nil {

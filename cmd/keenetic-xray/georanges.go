@@ -366,7 +366,7 @@ func runGeorangesRefresh(ctx context.Context, logf func(string, ...any)) bool {
 		return false
 	}
 	if prev := georanges.CurrentLen(); georangesShrink.refuses(prev, table.Len()) {
-		logf("georanges: refresh returned %d Russian ranges where there are %d -- keeping the previous copy unless the next one says the same", table.Len(), prev)
+		logf("georanges: refresh returned %d Russian ranges where there are %d -- keeping the previous copy; taken once %d refreshes in a row bring a list that small", table.Len(), prev, shrinkSightings)
 		return false
 	}
 	if err := knownranges.SaveCacheRaw(georangesCachePath(), raw); err != nil {
@@ -385,20 +385,22 @@ func runGeorangesRefresh(ctx context.Context, logf func(string, ...any)) bool {
 	return true
 }
 
-// cmdGeoranges is `keenetic-xray georanges {show|refresh}`.
+// cmdGeoranges is `keenetic-xray georanges {show|refresh [--force]}`.
 func cmdGeoranges(args []string) error {
 	action := "show"
 	if len(args) > 0 {
 		action = args[0]
 	}
-	switch action {
-	case "show":
+	switch {
+	case action == "show":
 		georangesShow(os.Stdout, time.Now())
 		return nil
-	case "refresh":
-		return georangesRefreshCLI(context.Background(), os.Stdout)
+	case action == "refresh" && len(args) == 1:
+		return georangesRefreshCLI(context.Background(), os.Stdout, false)
+	case action == "refresh" && len(args) == 2 && args[1] == "--force":
+		return georangesRefreshCLI(context.Background(), os.Stdout, true)
 	default:
-		return fmt.Errorf("usage: keenetic-xray georanges {show|refresh}")
+		return fmt.Errorf("usage: keenetic-xray georanges {show|refresh [--force]}")
 	}
 }
 
@@ -438,12 +440,19 @@ func georangesShow(w io.Writer, now time.Time) {
 // georangesRefreshCLI fetches the list now and writes the cache. The
 // running daemon picks it up by itself within georangesCacheWatchInterval
 // -- see that constant for why this is not a signal.
-func georangesRefreshCLI(ctx context.Context, w io.Writer) error {
+func georangesRefreshCLI(ctx context.Context, w io.Writer, force bool) error {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	table, raw, err := fetchGeoranges(ctx, georangesFetchURL)
 	if err != nil {
 		return fmt.Errorf("не удалось получить список: %w", err)
+	}
+	// The daemon takes what this saves as it is, so the part of a list that
+	// the daemon's own refresh would have refused (shrinkGuard) must not get
+	// in this way without somebody having said so.
+	if old, _, oerr := readGeorangesCache(); oerr == nil && !force && shrunk(old.Len(), table.Len()) {
+		return fmt.Errorf("получен список из %d диапазонов, а в кэше их %d: похоже на обрезанный файл, кэш не тронут. Если список и правда стал таким — keenetic-xray georanges refresh --force",
+			table.Len(), old.Len())
 	}
 	if err := knownranges.SaveCacheRaw(georangesCachePath(), raw); err != nil {
 		return fmt.Errorf("список получен (%d диапазонов), но не сохранился в %s: %w", table.Len(), georangesCachePath(), err)

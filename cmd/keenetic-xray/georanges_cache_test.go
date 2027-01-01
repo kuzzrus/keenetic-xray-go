@@ -314,7 +314,7 @@ func TestGeorangesRefreshCLI(t *testing.T) {
 	serveGeoranges(t, http.StatusOK, testCacheBody)
 
 	var out bytes.Buffer
-	if err := georangesRefreshCLI(context.Background(), &out); err != nil {
+	if err := georangesRefreshCLI(context.Background(), &out, false); err != nil {
 		t.Fatal(err)
 	}
 	if b, err := os.ReadFile(path); err != nil || string(b) != testCacheBody {
@@ -326,6 +326,59 @@ func TestGeorangesRefreshCLI(t *testing.T) {
 	// And the running daemon's watch sees it as news.
 	if !reloadGeorangesIfCacheChanged(func(string, ...any) {}) {
 		t.Error("a CLI refresh was not picked up by the cache watch")
+	}
+}
+
+// testLongBody is a list that testCacheBody is under half of.
+const testLongBody = "10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\n100.64.0.0/10\n198.18.0.0/15\n"
+
+// A refresh that brings a part of the list does not replace the list: every
+// Russian site would be open to being sent abroad. Three in a row, and that is
+// what the list is now.
+func TestGeorangesRefresh_APartOfTheListIsNotTheList(t *testing.T) {
+	path := withGeorangesCache(t)
+	georangesShrink.sightings.Store(0)
+	t.Cleanup(func() { georangesShrink.sightings.Store(0) })
+	serveGeoranges(t, http.StatusOK, testCacheBody)
+	long := georanges.Parse(testLongBody)
+	georanges.SetCurrent(long)
+
+	var log logLines
+	for i := 1; i < shrinkSightings; i++ {
+		if runGeorangesRefresh(context.Background(), log.logf) {
+			t.Fatalf("refresh %d: a list of %d was taken in place of one of %d", i, testCacheLen, long.Len())
+		}
+		if got := georanges.CurrentLen(); got != long.Len() {
+			t.Fatalf("refresh %d: the table has %d ranges, want the %d kept", i, got, long.Len())
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("refresh %d: the refused list reached the cache", i)
+		}
+	}
+	if !runGeorangesRefresh(context.Background(), log.logf) || georanges.CurrentLen() != testCacheLen {
+		t.Errorf("refresh %d: the table has %d ranges, want the list that keeps coming taken", shrinkSightings, georanges.CurrentLen())
+	}
+}
+
+// `georanges refresh` hands what it saves to the daemon as it is, so it does
+// not save what the daemon's own refresh would refuse, unless told to.
+func TestGeorangesRefreshCLI_APartOfTheListNeedsForce(t *testing.T) {
+	path := withGeorangesCache(t)
+	writeCacheAt(t, path, testLongBody, time.Now().Add(-time.Hour))
+	serveGeoranges(t, http.StatusOK, testCacheBody)
+
+	err := georangesRefreshCLI(context.Background(), &bytes.Buffer{}, false)
+	if err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("err = %v, want a refusal that names --force", err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != testLongBody {
+		t.Fatalf("cache = %q, want the previous copy untouched", b)
+	}
+	if err := georangesRefreshCLI(context.Background(), &bytes.Buffer{}, true); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != testCacheBody {
+		t.Errorf("cache = %q after --force, want the fetched body", b)
 	}
 }
 
@@ -342,7 +395,7 @@ func TestGeorangesRefreshCLI_FailureLeavesCacheAlone(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			serveGeoranges(t, srv.status, srv.body)
-			if err := georangesRefreshCLI(context.Background(), &bytes.Buffer{}); err == nil {
+			if err := georangesRefreshCLI(context.Background(), &bytes.Buffer{}, false); err == nil {
 				t.Fatal("want an error")
 			}
 			if b, _ := os.ReadFile(path); string(b) != testCacheBody {

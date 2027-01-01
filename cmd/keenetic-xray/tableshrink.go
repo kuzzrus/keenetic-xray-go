@@ -9,21 +9,35 @@ import "sync/atomic"
 // is blocks no longer widened; for the Russian ranges it is every Russian
 // site open to being sent abroad.
 //
-// A list under half the size of the one in use is refused, once. If the next
-// refresh brings the very same list again, that is what the list is now.
+// A list under half the size of the one in use is refused until
+// shrinkSightings refreshes in a row have brought one that small -- three days,
+// at a refresh a day. Then that is what the list is now, whatever was meant by
+// it upstream. The count is the daemon's own and starts over with it.
+//
+// (The rule was "taken when the same size comes twice". Two different parts of
+// the list that happened to be of one size passed for the list, and a list
+// that really had become shorter, and went on changing by an entry a day,
+// never did.)
 type shrinkGuard struct {
-	refused atomic.Int64 // the size that was refused last, 0 for none
+	sightings atomic.Int64 // refreshes in a row that brought a list under half
 }
+
+// shrinkSightings is how many refreshes in a row have to bring a list under
+// half before it is taken.
+const shrinkSightings = 3
+
+// shrunk reports whether a table of now entries is under half of one of prev.
+func shrunk(prev, now int) bool { return prev > 0 && 2*now < prev }
 
 // refuses reports whether a table of now entries should be kept from replacing
 // one of prev.
 func (g *shrinkGuard) refuses(prev, now int) bool {
-	if prev <= 0 || now >= prev/2 {
-		g.refused.Store(0)
+	if !shrunk(prev, now) {
+		g.sightings.Store(0)
 		return false
 	}
-	if g.refused.Swap(int64(now)) == int64(now) {
-		g.refused.Store(0)
+	if g.sightings.Add(1) >= shrinkSightings {
+		g.sightings.Store(0)
 		return false
 	}
 	return true

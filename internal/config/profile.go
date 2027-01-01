@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1984,6 +1985,41 @@ func (c *Config) Redacted() *Config {
 	}
 	return &d
 }
+
+// Secrets lists the values of c that give access to something: a server, the
+// router's own API, the WireGuard link. Whatever carries text off the router
+// -- a command's answer to the chat, an error -- takes them out of it, since a
+// failed command tends to echo its arguments. Longest first, so that one secret
+// that is part of another does not leave the rest of that one behind.
+//
+// Not every field Redacted masks is here: a public key, a short id and a user
+// name are hidden there to keep a bundle anonymous, but open no door, and a
+// short one of them cut out of every answer would only garble it. For the same
+// reason a secret under minSecretLen characters is left alone.
+func (c *Config) Secrets() []string {
+	var out []string
+	add := func(vals ...string) {
+		for _, v := range vals {
+			if len(v) >= minSecretLen && !slices.Contains(out, v) {
+				out = append(out, v)
+			}
+		}
+	}
+	for i := range c.Profiles {
+		p := &c.Profiles[i]
+		add(p.UUID, p.Password)
+		if p.AWG != nil {
+			add(p.AWG.PrivateKey, p.AWG.PresharedKey, p.AWG.HeaderProtectionKey)
+		}
+	}
+	add(c.WGTransport.XraySecretKey, c.WGTransport.PSK, c.RCI.Token)
+	slices.SortStableFunc(out, func(a, b string) int { return len(b) - len(a) })
+	return out
+}
+
+// minSecretLen is the shortest value Secrets reports: anything shorter is
+// found in ordinary words, and to cut it out of a text is to cut the text up.
+const minSecretLen = 4
 
 // RedactURL is redactURLPath for callers outside this package: it keeps
 // scheme://host and hides the path and query, where a subscription or DoH

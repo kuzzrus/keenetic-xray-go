@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -520,6 +521,55 @@ func TestRealActions_SwitchLiveTo_NaiveProfile_StartsSidecarAndPointsXrayAtIt(t 
 	}
 	if strings.Contains(string(data), "naive.invalid") || strings.Contains(string(data), "s3cret") {
 		t.Errorf("naive server address/credentials leaked into the xray config: %s", data)
+	}
+
+	// The password is not an argument of the sidecar, where /proc/<pid>/cmdline
+	// shows it to every local process: it is in a file that is the owner's alone.
+	settings := naiveSettingsPath(paths, naiveProdName)
+	if got := a.prodNaive.Args; len(got) != 1 || got[0] != settings {
+		t.Errorf("the sidecar's arguments = %q, want its settings file alone", got)
+	}
+	info, err := os.Stat(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Errorf("the settings are %v, want them readable by the owner alone", info.Mode().Perm())
+	}
+	var written struct{ Listen, Proxy, Log string }
+	raw, _ := os.ReadFile(settings)
+	if err := json.Unmarshal(raw, &written); err != nil {
+		t.Fatalf("the settings are not JSON: %v\n%s", err, raw)
+	}
+	wantListen := "socks://127.0.0.1:" + strconv.Itoa(a.naiveProdPort())
+	p := cfg.Profiles[0]
+	wantProxy := "https://" + p.User + ":" + p.Password + "@" + p.Address + ":" + strconv.Itoa(p.Port)
+	if written.Listen != wantListen || written.Proxy != wantProxy {
+		t.Errorf("the settings = %+v, want listen %s and proxy %s", written, wantListen, wantProxy)
+	}
+
+	a.stopProdNaive()
+	if _, err := os.Stat(settings); !os.IsNotExist(err) {
+		t.Errorf("the settings of a sidecar that was stopped are still there (%v)", err)
+	}
+}
+
+// A file that was there with a looser mode -- os.WriteFile keeps it -- is the
+// owner's alone once the settings are in it.
+func TestWriteNaiveSettings_TightensAFileThatWasThere(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no such modes there")
+	}
+	path := filepath.Join(t.TempDir(), "naive-production.json")
+	if err := os.WriteFile(path, []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p := naiveProfile("primary")
+	if err := writeNaiveSettings(path, 1090, &p); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %v (%v), want 0600", info.Mode().Perm(), err)
 	}
 }
 

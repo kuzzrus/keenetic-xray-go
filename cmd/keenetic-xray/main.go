@@ -428,6 +428,7 @@ func startAgent(ctx context.Context, cfg *config.Config, d *failover.Daemon, log
 	)
 	handler := &botcontrol.RouterHandler{
 		Daemon: d, Config: botCfg, ConfigPath: configPath(),
+		AgentToken: opts.Token,
 		XrayBinary: xrayBinaryPath(), OptPath: optPath(),
 		InitScript:             initScript,
 		CronFile:               cronFilePath(),

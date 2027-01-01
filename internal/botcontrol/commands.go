@@ -58,6 +58,10 @@ type RouterHandler struct {
 	Config     *config.Config
 	ConfigPath string
 
+	// AgentToken is what this agent signs in to the control server with. It
+	// is here only to be kept out of what Handle returns (scrubSecrets).
+	AgentToken string
+
 	// ConfigReload delivers an independently-loaded *config.Config
 	// whenever cmd/keenetic-xray's SIGHUP handler applies a config change
 	// this handler didn't originate itself (a setup/subscription/proxy0/
@@ -299,13 +303,25 @@ func sameFile(seen, now os.FileInfo) bool {
 	return seen != nil && os.SameFile(seen, now) && seen.Size() == now.Size() && seen.ModTime().Equal(now.ModTime())
 }
 
-// scrubSecrets removes values that must never reach the chat: right now
-// the subscription URL, since many providers carry an access token in
-// its path or query and a failed refresh surfaces the URL verbatim in a
-// *url.Error. The router is the only place the raw value is known, so
-// this happens here at the boundary, not in the bot.
+// scrubSecrets removes values that must never reach the chat. A
+// subscription URL, since many providers carry an access token in its path
+// or query and a failed refresh surfaces the URL verbatim in a *url.Error;
+// and every secret the config and the agent hold -- a profile's UUID or
+// password, a WireGuard key, the RCI token, the agent's own token -- since a
+// command that fails tends to echo what it was run with: an xray that
+// rejects its config, an ndmc line, a request that was refused. The router
+// is the only place the raw values are known, so this happens here at the
+// boundary, not in the bot.
 func (h *RouterHandler) scrubSecrets(s string) string {
-	if s == "" || h.Config == nil {
+	if s == "" {
+		return s
+	}
+	// The token this agent signs in to the control server with: whoever has it
+	// is this router, as far as the server can tell.
+	if t := h.AgentToken; t != "" {
+		s = strings.ReplaceAll(s, t, "<токен-агента>")
+	}
+	if h.Config == nil {
 		return s
 	}
 	redact := func(u string) {
@@ -332,6 +348,11 @@ func (h *RouterHandler) scrubSecrets(s string) string {
 	// The RCI token carries administrator rights on the router.
 	if t := h.Config.RCI.Token; t != "" {
 		s = strings.ReplaceAll(s, t, "<rci-токен>")
+	}
+	// What is left of config.Secrets after the two above, which have names of
+	// their own: what a profile connects with.
+	for _, v := range h.Config.Secrets() {
+		s = strings.ReplaceAll(s, v, "<секрет-профиля>")
 	}
 	return s
 }

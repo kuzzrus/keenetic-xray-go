@@ -2,12 +2,15 @@ package failover
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -318,10 +321,57 @@ func (a *realActions) naivePretestPort() int { return naivePretestPort(a.cfg) }
 func naiveProdPort(cfg *config.Config) int    { return cfg.Failover.PretestPort + 2 }
 func naivePretestPort(cfg *config.Config) int { return cfg.Failover.PretestPort + 3 }
 
-// naiveListenArg is the first argument of a sidecar, and the one it is known by
-// (see leftovers): the others change with the profile.
+// naiveListen is where the sidecar of one role listens.
+func naiveListen(port int) string {
+	return "socks://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+}
+
+// naiveListenArg was the first argument of a sidecar while its settings were
+// its arguments, and is what one left behind by such a daemon is known by (see
+// leftovers).
 func naiveListenArg(port int) string {
-	return "--listen=socks://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	return "--listen=" + naiveListen(port)
+}
+
+// The names of the two sidecars: of their supervisors, and of their settings.
+const (
+	naiveProdName    = "naive-production"
+	naivePretestName = "naive-pretest"
+)
+
+// naiveSettingsPath is where the settings of a sidecar are: next to the xray
+// configs, which hold secrets of the same kind and are kept the same way. Of
+// the two it is the pretest one they go by, so that a production config that
+// cannot be written does not take the sidecar down with it.
+func naiveSettingsPath(paths Paths, name string) string {
+	return filepath.Join(filepath.Dir(paths.PretestConfig), name+".json")
+}
+
+// writeNaiveSettings writes what the sidecar is started on. The address of the
+// server carries the user's password, and as an argument -- which is how it
+// was passed -- any local process could read it from /proc/<pid>/cmdline, and
+// so could every `ps` that ends up in a diagnostic bundle. naive takes the
+// same options from a JSON file (USAGE.txt: `naive [/path/to/config.json]`),
+// and this one is the owner's alone.
+func writeNaiveSettings(path string, port int, p *config.Profile) error {
+	proxyURL := (&url.URL{
+		Scheme: "https",
+		User:   url.UserPassword(p.User, p.Password),
+		Host:   net.JoinHostPort(p.Address, strconv.Itoa(p.Port)),
+	}).String()
+	data, err := json.Marshal(map[string]string{
+		"listen": naiveListen(port),
+		"proxy":  proxyURL,
+		"log":    "", // to stderr, what `--log` without a path was
+	})
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		return err
+	}
+	// WriteFile keeps the mode of a file that was there already.
+	return os.Chmod(path, 0o600)
 }
 
 // ensureNaiveSidecar reconciles a naive sidecar Supervisor against the
@@ -337,7 +387,12 @@ func (a *realActions) ensureNaiveSidecar(existing *xrayctl.Supervisor, p *config
 	if existing != nil {
 		existing.Stop()
 	}
+	settings := naiveSettingsPath(a.paths, name)
 	if p == nil || p.Protocol != "naive" {
+		// The password of a profile that is not in use any more.
+		if err := os.Remove(settings); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("removing the settings of the naive sidecar: %w", err)
+		}
 		return nil, nil
 	}
 	if a.paths.NaiveBinary == "" {
@@ -347,21 +402,15 @@ func (a *realActions) ensureNaiveSidecar(existing *xrayctl.Supervisor, p *config
 		return nil, fmt.Errorf("naive binary not found at %s -- run `keenetic-xray internal ensure-naive-core`: %w", a.paths.NaiveBinary, err)
 	}
 
-	proxyURL := (&url.URL{
-		Scheme: "https",
-		User:   url.UserPassword(p.User, p.Password),
-		Host:   net.JoinHostPort(p.Address, strconv.Itoa(p.Port)),
-	}).String()
+	if err := writeNaiveSettings(settings, port, p); err != nil {
+		return nil, fmt.Errorf("writing the settings of the naive sidecar: %w", err)
+	}
 	sup := &xrayctl.Supervisor{
 		BinaryPath: a.paths.NaiveBinary,
-		Args: []string{
-			naiveListenArg(port),
-			"--proxy=" + proxyURL,
-			"--log",
-		},
-		Name:   name,
-		Env:    a.paths.Env,
-		Stderr: a.paths.XrayStderr,
+		Args:       []string{settings},
+		Name:       name,
+		Env:        a.paths.Env,
+		Stderr:     a.paths.XrayStderr,
 	}
 	if err := sup.Start(); err != nil {
 		return nil, fmt.Errorf("starting naive sidecar: %w", err)
@@ -375,6 +424,14 @@ func (a *realActions) stopProdNaive() {
 		a.prodNaive.Stop()
 		a.prodNaive = nil
 	}
+	a.forgetNaive(naiveProdName)
+}
+
+// forgetNaive removes the settings of a sidecar that is not running: they are
+// a password on disk for as long as they are there, and the next start writes
+// them anew.
+func (a *realActions) forgetNaive(name string) {
+	_ = os.Remove(naiveSettingsPath(a.paths, name))
 }
 
 func (a *realActions) SwitchLiveTo(ctx context.Context, role Role) error {
@@ -393,7 +450,7 @@ func (a *realActions) SwitchLiveTo(ctx context.Context, role Role) error {
 	}
 	xrayctl.ForgetLiveProbe() // it was about the server we are leaving
 
-	naive, err := a.ensureNaiveSidecar(a.prodNaive, profile, a.naiveProdPort(), "naive-production")
+	naive, err := a.ensureNaiveSidecar(a.prodNaive, profile, a.naiveProdPort(), naiveProdName)
 	if err != nil {
 		return fmt.Errorf("naive sidecar: %w", err)
 	}
@@ -463,7 +520,7 @@ func (a *realActions) StartIsolatedPretest(ctx context.Context) error {
 		return fmt.Errorf("no primary profile configured")
 	}
 
-	naive, err := a.ensureNaiveSidecar(a.pretestNaive, primary, a.naivePretestPort(), "naive-pretest")
+	naive, err := a.ensureNaiveSidecar(a.pretestNaive, primary, a.naivePretestPort(), naivePretestName)
 	if err != nil {
 		return fmt.Errorf("naive sidecar: %w", err)
 	}
@@ -509,6 +566,7 @@ func (a *realActions) StopIsolatedPretest(ctx context.Context) error {
 		a.pretestNaive.Stop()
 		a.pretestNaive = nil
 	}
+	a.forgetNaive(naivePretestName)
 	return nil
 }
 

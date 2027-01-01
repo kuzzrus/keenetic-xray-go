@@ -296,17 +296,23 @@ func TestCmdAgent_ConfigureDoesNotGoOnWithoutItsLock(t *testing.T) {
 	tokenFile := filepath.Join(dir, "token.secret")
 	t.Setenv("KEENETIC_XRAY_CONFIG", configFile)
 	t.Setenv("KEENETIC_XRAY_AGENT_TOKEN_FILE", tokenFile)
-	// Something that is no file where the lock file goes.
-	if err := os.Mkdir(configFile+".agent.lock", 0o755); err != nil {
-		t.Fatal(err)
-	}
-	err := run([]string{"agent", "configure", "https://vps.example.com:8443", "router-1", "s3cr3t"})
-	if err == nil || !strings.Contains(err.Error(), "lock") {
-		t.Fatalf("agent configure without its lock: %v, want a refusal that names the lock", err)
-	}
-	for _, p := range []string{tokenFile, configFile} {
-		if _, err := os.Stat(p); !os.IsNotExist(err) {
-			t.Errorf("%s was written all the same (%v)", filepath.Base(p), err)
+	// Something that is no file where a lock file goes: that of the settings,
+	// and that of the token file, which two with a settings file each share.
+	for _, lock := range []string{configFile + ".agent.lock", tokenFile + ".lock"} {
+		if err := os.Mkdir(lock, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		err := run([]string{"agent", "configure", "https://vps.example.com:8443", "router-1", "s3cr3t"})
+		if err == nil || !strings.Contains(err.Error(), filepath.Base(lock)) {
+			t.Fatalf("agent configure without %s: %v, want a refusal that names it", filepath.Base(lock), err)
+		}
+		for _, p := range []string{tokenFile, configFile} {
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Errorf("without %s, %s was written all the same (%v)", filepath.Base(lock), filepath.Base(p), err)
+			}
+		}
+		if err := os.Remove(lock); err != nil {
+			t.Fatal(err)
 		}
 	}
 

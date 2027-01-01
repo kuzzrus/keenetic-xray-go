@@ -77,6 +77,15 @@ func agentConfigure(args []string) error {
 	if tokenFile == "" {
 		tokenFile = defaultAgentTokenPath()
 	}
+	// And by the token file. Two configures with a settings file each
+	// (KEENETIC_XRAY_CONFIG) may share that one, and this is what keeps the
+	// first from putting its old token back over the second's new one. Always
+	// after the lock above, so that no two wait for each other.
+	unlockToken, err := config.LockPath(tokenFile)
+	if err != nil {
+		return fmt.Errorf("the lock of `agent configure` (%s.lock) was not to be had -- another one is at work, or the file cannot be made: %w", tokenFile, err)
+	}
+	defer unlockToken()
 	// Token lives in its own 0600 file, never in config.json -- doctor
 	// and any future config dumps must never be able to leak it.
 	//

@@ -38,8 +38,8 @@ func inboundTestPaths(t *testing.T) Paths {
 }
 
 // productionListen returns the listen address of every inbound in the
-// production config.
-func productionListen(t *testing.T, path string) []string {
+// production config, by its protocol.
+func productionListen(t *testing.T, path string) map[string]string {
 	t.Helper()
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -47,28 +47,42 @@ func productionListen(t *testing.T, path string) []string {
 	}
 	var decoded struct {
 		Inbounds []struct {
-			Listen string `json:"listen"`
+			Listen   string `json:"listen"`
+			Protocol string `json:"protocol"`
 		} `json:"inbounds"`
 	}
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		t.Fatalf("invalid JSON: %v", err)
 	}
-	var out []string
+	out := map[string]string{}
 	for _, in := range decoded.Inbounds {
-		out = append(out, in.Listen)
+		out[in.Protocol] = in.Listen
 	}
 	return out
 }
 
+// wantListen: the inbound that Keenetic's Proxy interface connects to -- the
+// SOCKS one, unless proxy0.protocol says http -- listens on want. The other
+// one stays on loopback whatever want is: neither asks for a password, and
+// nothing outside the router has a use for it.
 func wantListen(t *testing.T, path, want string) {
+	t.Helper()
+	wantListenOf(t, path, "socks", want)
+}
+
+func wantListenOf(t *testing.T, path, proxy0, want string) {
 	t.Helper()
 	got := productionListen(t, path)
 	if len(got) == 0 {
 		t.Fatal("production config has no inbounds")
 	}
-	for _, l := range got {
-		if l != want {
-			t.Fatalf("inbound listen = %v, want all %q", got, want)
+	for protocol, listen := range got {
+		wantThis := "127.0.0.1"
+		if protocol == proxy0 {
+			wantThis = want
+		}
+		if listen != wantThis {
+			t.Fatalf("inbounds listen on %v, want %s on %q and the other on loopback", got, proxy0, want)
 		}
 	}
 }
@@ -129,6 +143,21 @@ func TestRealActions_SwitchLiveTo_InboundBind(t *testing.T) {
 			}
 		})
 	}
+}
+
+// With proxy0.protocol http it is the HTTP inbound that Keenetic connects to,
+// and the SOCKS one that nothing outside the router needs.
+func TestRealActions_SwitchLiveTo_InboundBind_HTTPProxy0(t *testing.T) {
+	cfg := inboundTestConfig()
+	cfg.Proxy0.Enabled = true
+	cfg.Proxy0.Protocol = "http"
+	paths := inboundTestPaths(t)
+	a := newRealActions(paths, cfg)
+	defer a.prod.Stop()
+	if err := a.SwitchLiveTo(context.Background(), RolePrimary); err != nil {
+		t.Fatal(err)
+	}
+	wantListenOf(t, paths.ProductionConfig, "http", "0.0.0.0")
 }
 
 // TestDaemon_RebindInbound: Proxy0 set up on the router after xray

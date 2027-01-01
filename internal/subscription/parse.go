@@ -39,6 +39,15 @@ func Parse(decoded []byte) (profiles []config.Profile, warnings []string) {
 			warnings = append(warnings, fmt.Sprintf("skipped entry: %v", err))
 			continue
 		}
+		// A link that reads is not yet a server that can be used: a transport
+		// Xray has removed, a port that is no port. The list is saved as it is
+		// parsed and a config with one such profile is not saved at all, so
+		// taking the entry lost every other server of the list along with it,
+		// on every refresh. By its name, not by the link: the link has the key.
+		if err := p.Validate(); err != nil {
+			warnings = append(warnings, fmt.Sprintf("skipped entry %q: %v", p.Remark, err))
+			continue
+		}
 		profiles = append(profiles, p)
 	}
 	if err := scanner.Err(); err != nil {

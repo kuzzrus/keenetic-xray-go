@@ -2,6 +2,8 @@ package botcontrol
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -84,6 +86,44 @@ func TestRouterHandler_ScrubSecrets_NestedAndShort(t *testing.T) {
 
 // A request that fails names the address it was made to, and a secret is
 // spelled there the way a URL spells it.
+// A source given with the command is in no config when the command fails, and
+// the failure quotes it: as it was given, and as net/url writes it, with the
+// password starred and the token in the path all there.
+func TestRouterHandler_ScrubsTheSourceOfAFailedCommand(t *testing.T) {
+	refused := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "no", http.StatusForbidden)
+	}))
+	defer refused.Close()
+	src := strings.Replace(refused.URL, "http://", "http://user:pa55word@", 1) + "/sub/TOKEN-IN-THE-PATH?key=TOKEN-IN-THE-QUERY"
+
+	h := &RouterHandler{Config: config.Default()}
+	for _, action := range []string{ActionSetPrimarySource, ActionSetBackupSource} {
+		out, err := h.Handle(context.Background(), Command{Action: action, Args: []string{src}})
+		if err == nil {
+			t.Fatalf("%s: a source that answers 403 was taken (%q)", action, out)
+		}
+		for _, secret := range []string{"TOKEN-IN-THE-PATH", "TOKEN-IN-THE-QUERY", "pa55word"} {
+			if strings.Contains(out+err.Error(), secret) {
+				t.Errorf("%s: %q in the answer: %q / %v", action, secret, out, err)
+			}
+		}
+	}
+	// What net/url makes of a URL is cut as well as what was typed.
+	typed := "https://user:p@ss@h.example/a b?x=1"
+	parsed, err := url.Parse(typed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, form := range []string{typed, parsed.String(), parsed.Redacted()} {
+		if got := cutURL("Get \""+form+"\": refused", typed); strings.Contains(got, "h.example") {
+			t.Errorf("cutURL left %q in %q", form, got)
+		}
+	}
+	if got := cutURL("ports 3080 3081", "3080"); got != "ports 3080 3081" {
+		t.Errorf("cutURL took a word that is no link: %q", got)
+	}
+}
+
 func TestRouterHandler_ScrubsASecretAsAURLSpellsIt(t *testing.T) {
 	const password, key = "CANARY@p:ss/w rd", "CANARY+key/with=pad=="
 	cfg := config.Default()

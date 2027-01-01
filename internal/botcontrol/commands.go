@@ -235,11 +235,72 @@ func installURL(tag string) string {
 func (h *RouterHandler) Handle(ctx context.Context, cmd Command) (string, error) {
 	h.adoptReloadedConfig()
 	out, err := h.handle(ctx, cmd)
-	out = h.scrubSecrets(out)
+	// A source that comes with this very command is in no config yet -- not
+	// when the command fails, which is when the answer quotes it: a fetch that
+	// was refused names the URL it asked, token and all. Only of the commands
+	// that take a source: a DoH server's URL, say, is what its command is to
+	// show.
+	scrub := func(s string) string {
+		s = h.scrubSecrets(s)
+		switch cmd.Action {
+		case ActionSubSetURL, ActionSetPrimarySource, ActionSetBackupSource:
+			for _, a := range cmd.Args {
+				s = cutURL(s, strings.TrimSpace(a))
+			}
+		}
+		return s
+	}
+	out = scrub(out)
 	if err != nil {
-		err = errors.New(h.scrubSecrets(err.Error()))
+		err = errors.New(scrub(err.Error()))
 	}
 	return out, err
+}
+
+// selfUpdateChain is the shell command that downloads install.sh into dir with
+// fetch and runs it with run; after goes last, whatever became of the rest.
+//
+// dir is made for root alone, and mkdir fails on a name that is taken. Then
+// nothing is run and nothing is removed: what is there is not this run's. It
+// used to be removed first, by a name anybody could have worked out, and once
+// more at the end.
+func selfUpdateChain(dir, fetch, run, after string) string {
+	return "if (umask 077; mkdir " + dir + "); then " + fetch + " && " + run +
+		"; rc=$?; rm -rf " + dir + "; else rc=1; fi" + after + "; exit $rc"
+}
+
+// selfUpdateChangedNothing reports whether an update chain that has failed
+// left the program as it was, so that the marker written for it says nothing
+// true: it is not "an update that did not come up" then, and a restart of the
+// daemon for any other reason must not report a reinstall. before and now are
+// the program's stamps (selfupdate.ProgramStamp).
+//
+// cut is the error of the chain's context. Cut short by
+// selfUpdateOverallTimeout, the shell is gone and what it had started is not:
+// an installer that is still at it may replace the program yet, and the daemon
+// after that has to find the marker. One that got as far as replacing it
+// leaves the marker to that daemon as well, which watches what it became.
+func selfUpdateChangedNothing(cut error, before, now string) bool {
+	return cut == nil && before != "" && before == now
+}
+
+// cutURL takes the link or URL u out of s: as it was given, and as net/url
+// writes it out again, which is how a failed request names it -- with the
+// password starred, and with whatever it escapes differently. Anything that is
+// not a link is left: a command's other arguments are words.
+func cutURL(s, u string) string {
+	if !strings.Contains(u, "://") {
+		return s
+	}
+	forms := []string{u}
+	if p, err := url.Parse(u); err == nil {
+		forms = append(forms, p.String(), p.Redacted())
+	}
+	slices.SortStableFunc(forms, func(a, b string) int { return len(b) - len(a) })
+	for _, form := range forms {
+		s = strings.ReplaceAll(s, form, "<источник-URL>")
+	}
+	return s
 }
 
 // adoptReloadedConfig picks up a config change from the CLI/SIGHUP path
@@ -324,7 +385,7 @@ func (h *RouterHandler) scrubSecrets(s string) string {
 	}
 	redact := func(u string) {
 		if u != "" {
-			s = strings.ReplaceAll(s, u, "<источник-URL>")
+			s = strings.ReplaceAll(cutURL(s, u), u, "<источник-URL>")
 		}
 	}
 	if h.Config.Subscription != nil {
@@ -1719,6 +1780,9 @@ func (h *RouterHandler) selfUpdate(ctx context.Context) (string, error) {
 	// unmark takes this attempt's marker back, when the attempt installed
 	// nothing: what was there before it is the operator's rollback point.
 	unmark := func() {
+		if now, ok := selfupdate.ReadMarker(h.SelfUpdateMarker); wroteMarker && ok && !now.StartedAt.Equal(marker.StartedAt) {
+			return // somebody else's by now
+		}
 		switch {
 		case !wroteMarker:
 		case hadMarker:
@@ -1754,7 +1818,8 @@ func (h *RouterHandler) selfUpdate(ctx context.Context) (string, error) {
 	// In a directory of its own, made for root alone: /tmp is for everybody
 	// to write to, and a script with a name that can be worked out ahead of
 	// time could be put there first -- as a link, which the download then
-	// follows. mkdir fails on a name that is taken.
+	// follows. mkdir fails on a name that is taken, and then nothing is run
+	// and nothing removed: what is there is not this run's.
 	const tmpDir = "/tmp/keenetic-xray-selfupdate.$$"
 	const tmpScript = tmpDir + "/install.sh"
 	rmLock := ""
@@ -1776,8 +1841,7 @@ func (h *RouterHandler) selfUpdate(ctx context.Context) (string, error) {
 		// The release this install.sh is of is the one it installs.
 		fetchEnv += "KEENETIC_XRAY_RELEASE_TAG=" + tag + " "
 	}
-	cmd := "sleep 2; rm -rf " + tmpDir + "; (umask 077; mkdir " + tmpDir + ") && " + fetch + " && " + fetchEnv + "sh " + tmpScript +
-		"; rc=$?; rm -rf " + tmpDir + rmLock + "; exit $rc"
+	cmd := "sleep 2; " + selfUpdateChain(tmpDir, fetch, fetchEnv+"sh "+tmpScript, rmLock)
 	// See selfUpdateOverallTimeout's own doc comment for why this needs
 	// its own fresh, independent deadline rather than reusing whatever
 	// ctx Handle was called with (this detached child is meant to
@@ -1826,13 +1890,8 @@ func (h *RouterHandler) selfUpdate(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("запуск обновления: %w", err)
 	}
 	go h.logSelfUpdateOutcome(c, cancel, func() {
-		// An installer that failed before opkg replaced the program has
-		// changed nothing: then it is not "an update that did not come up",
-		// and a restart of the daemon for any other reason must not report
-		// a reinstall. One that got further leaves the marker to the next
-		// daemon, which watches what it became.
 		program, _ := selfExe()
-		if wroteMarker && marker.Program != "" && marker.Program == selfupdate.ProgramStamp(program) {
+		if wroteMarker && selfUpdateChangedNothing(octx.Err(), marker.Program, selfupdate.ProgramStamp(program)) {
 			unmark()
 		}
 	})

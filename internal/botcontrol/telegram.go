@@ -83,7 +83,8 @@ type TelegramBot struct {
 	wizards    map[int64]*wizState // per-chat multi-step dialog state (e.g. /add_router)
 
 	notices notices
-	answers answering // what is answering a chat right now, see finish
+	answers answering       // what is answering a chat right now, see finish
+	work    context.Context // what answers a chat works on, see answerContext; nil before Run
 	laneMu  sync.Mutex
 	lanes   map[int64][]waitingMessage // per chat: messages that wait for the one before, see inTurn
 	screens screenSeq                  // which tap each message is on, so a late answer cannot redraw a screen the operator has left
@@ -220,6 +221,7 @@ func (b *TelegramBot) Run(ctx context.Context) error {
 	var offset int64
 	defer func() { b.confirm(offset) }()
 	work, stopWork := b.answerContext(ctx)
+	b.work = work
 	defer b.finish(stopWork)
 	for {
 		select {

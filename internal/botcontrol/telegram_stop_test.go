@@ -207,3 +207,29 @@ func TestAnswering_Wait(t *testing.T) {
 	}
 	a.end()
 }
+
+// A message that was taken for handling a moment before the grace ran out gets
+// to its command after it. The command is not put into the router's queue
+// then: nobody is left to wait for the answer, or to say that it went.
+func TestTelegramBot_Stop_NothingIsQueuedOnceTheGraceIsOver(t *testing.T) {
+	store := newBotStore(t)
+	mustRegister(t, store, "router-1")
+	work, stop := context.WithCancel(context.Background())
+	bot := &TelegramBot{Store: store, work: work}
+
+	if _, err := bot.enqueue("router-1", ActionDaemonRestart, nil); err != nil {
+		t.Fatalf("while the bot works: %v", err)
+	}
+	if cmd, _ := store.Dequeue("router-1"); cmd == nil || cmd.Action != ActionDaemonRestart {
+		t.Fatalf("while the bot works: the router got %+v, want the restart", cmd)
+	}
+
+	stop()
+	_, err := bot.enqueue("router-1", ActionDaemonRestart, nil)
+	if err == nil || !strings.Contains(notQueued(err), "останавливается") {
+		t.Fatalf("after the grace: %v, want a refusal that says why", err)
+	}
+	if cmd, _ := store.Dequeue("router-1"); cmd != nil {
+		t.Errorf("after the grace the router still got %+v", cmd)
+	}
+}

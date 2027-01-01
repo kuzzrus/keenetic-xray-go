@@ -75,6 +75,9 @@ func (c sentCommand) unanswered() string {
 
 var errRouterOffline = errors.New("🔴 роутер офлайн, спросить его сейчас нельзя")
 
+// errStopped is enqueue's refusal once the bot's grace after a stop is over.
+var errStopped = errors.New("сервер останавливается, команда роутеру не отправлена — повторите её позже")
+
 // notQueued is what a screen says when enqueue has failed.
 func notQueued(err error) string {
 	if errors.Is(err, errRouterOffline) {
@@ -90,6 +93,12 @@ func (b *TelegramBot) enqueue(routerID, action string, args []string) (sentComma
 		view: views[action] || action == ActionAdaptiveRouteNames && len(args) == 0}
 	if cmd.view && b.Store.HasRouter(routerID) && !routerOnline(b.Store.LastPollAt(routerID)) {
 		return cmd, errRouterOffline
+	}
+	// A message taken for handling a moment before the grace ran out gets here
+	// after it: the command would go to the router with nobody left to wait
+	// for the answer, or to say that it went.
+	if b.work != nil && b.work.Err() != nil {
+		return cmd, errStopped
 	}
 	var err error
 	cmd.id, err = b.Store.Enqueue(routerID, action, args)

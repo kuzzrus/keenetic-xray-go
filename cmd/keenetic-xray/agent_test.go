@@ -281,3 +281,29 @@ func TestCmdAgent_ConfigureThatIsNotSavedLeavesTheTokenAlone(t *testing.T) {
 		})
 	}
 }
+
+// A token that is there and cannot be read could not be put back either, if
+// the settings then failed to save. Nothing is written over it.
+func TestCmdAgent_ConfigureStopsAtATokenItCannotRead(t *testing.T) {
+	dir := t.TempDir()
+	configFile := filepath.Join(dir, "config.json")
+	tokenFile := filepath.Join(dir, "token.secret")
+	t.Setenv("KEENETIC_XRAY_CONFIG", configFile)
+	t.Setenv("KEENETIC_XRAY_AGENT_TOKEN_FILE", tokenFile)
+	// A link to itself: it reads as an error that is not "no such file", for
+	// root as well, and a write beside it with a rename would go through.
+	if err := os.Symlink(tokenFile, tokenFile); err != nil {
+		t.Skip("cannot make a link here:", err)
+	}
+
+	err := run([]string{"agent", "configure", "https://new.example.com", "router-new", "the-new-token"})
+	if err == nil || !strings.Contains(err.Error(), tokenFile) {
+		t.Fatalf("err = %v, want a refusal that names the token file", err)
+	}
+	if to, lerr := os.Readlink(tokenFile); lerr != nil || to != tokenFile {
+		t.Errorf("what was at the token's path was replaced (readlink: %q, %v)", to, lerr)
+	}
+	if _, serr := os.Stat(configFile); !os.IsNotExist(serr) {
+		t.Errorf("the settings were saved all the same (stat: %v)", serr)
+	}
+}

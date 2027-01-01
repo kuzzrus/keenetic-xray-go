@@ -49,6 +49,17 @@ func agentConfigure(args []string) error {
 		return err
 	}
 
+	// One `agent configure` at a time, from reading the settings to the last
+	// of the two files: two that took turns at them could leave the address of
+	// one server next to the token of another, each having put back what it
+	// took for the token before. The lock goes by the default token file, the
+	// one name there is before the settings are read.
+	unlock, err := config.LockPath(defaultAgentTokenPath())
+	if err != nil {
+		return fmt.Errorf("another `agent configure` seems to be at work: %w", err)
+	}
+	defer unlock()
+
 	cfg, err := config.Load(configPath())
 	if err != nil {
 		return err
@@ -64,6 +75,11 @@ func agentConfigure(args []string) error {
 	// That makes two files for one change. The token there was is kept until
 	// the settings that go with the new one are saved: see putTokenBack.
 	oldToken, oldTokenErr := os.ReadFile(tokenFile)
+	if oldTokenErr != nil && !errors.Is(oldTokenErr, fs.ErrNotExist) {
+		// There is a token and it cannot be read: then it could not be put
+		// back either. Nothing is written over it.
+		return fmt.Errorf("reading the token file %s that is there now: %w", tokenFile, oldTokenErr)
+	}
 	if err := atomicfile.Write(tokenFile, []byte(strings.TrimSpace(token)+"\n"), 0o600); err != nil {
 		return fmt.Errorf("writing token file %s: %w", tokenFile, err)
 	}

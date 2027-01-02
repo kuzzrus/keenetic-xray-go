@@ -39,6 +39,8 @@ const DefaultResultTimeout = 20 * time.Second
 // answer before replying, so an online router feels synchronous even
 // though the wire protocol underneath is poll-based.
 type TelegramBot struct {
+	MCPOwnerID    int64
+	mcpMu         sync.Mutex
 	Token         string
 	AllowedChats  map[int64]bool
 	Store         *Store        // router registry + command queues
@@ -165,6 +167,7 @@ type tgUpdate struct {
 }
 
 type tgMessage struct {
+	From      tgSender    `json:"from"`
 	MessageID int         `json:"message_id"`
 	Chat      tgChat      `json:"chat"`
 	Text      string      `json:"text"`
@@ -181,10 +184,16 @@ type tgDocument struct {
 }
 
 type tgChat struct {
+	Type string `json:"type"`
+	ID   int64  `json:"id"`
+}
+
+type tgSender struct {
 	ID int64 `json:"id"`
 }
 
 type tgCallbackQuery struct {
+	From    tgSender   `json:"from"`
 	ID      string     `json:"id"`
 	Message *tgMessage `json:"message"`
 	Data    string     `json:"data"`
@@ -913,6 +922,12 @@ func (b *TelegramBot) setMyCommands(ctx context.Context) error {
 func (b *TelegramBot) handleMessage(ctx context.Context, msg tgMessage, st *wizState) {
 	if !b.AllowedChats[msg.Chat.ID] {
 		return // silently ignore -- do not reveal that this bot exists to unlisted chats
+	}
+	if fields := strings.Fields(msg.Text); len(fields) > 0 && normalizeCommand(fields[0]) == "/mcp" {
+		if b.mcpOwner(msg.Chat, msg.From) {
+			b.mcpCommand(ctx, msg.Chat.ID, fields[1:])
+		}
+		return
 	}
 	if !b.wizardOpen(st) {
 		st = nil

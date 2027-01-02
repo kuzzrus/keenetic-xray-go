@@ -18,6 +18,7 @@ import (
 // different. Kept in one file, expected at 0600, since most of its
 // fields are secrets.
 type settings struct {
+	MCPOwnerID     int64             `json:"mcp_owner_id,omitempty"`
 	ListenAddr     string            `json:"listen_addr"`
 	PublicURL      string            `json:"public_url,omitempty"` // e.g. https://vps.example.com:8443 -- what routers dial; used in the bot's `agent configure` hints
 	CertPath       string            `json:"cert_path"`

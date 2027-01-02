@@ -585,7 +585,12 @@ func TestDropMissing(t *testing.T) {
 		s.state.OK[0].add(addr, s.now, time.Hour)
 	}
 	s.told(site1, newAddr)
+	s.state.Blocks[0].add("198.51.100.0/24", s.now, time.Hour)
+	s.state.Blocks[1].add("203.0.113.0/24", s.now, time.Hour)
 	s.state.DropMissing([]string{kept, "203.0.113.0/24"})
+	if len(s.state.Blocks[0]) != 0 || !s.state.Blocks[1].has("203.0.113.0/24", s.now) {
+		t.Fatal("only the missing subnet should be forgotten")
+	}
 	s.wantTier(kept, TierConfirmed)
 	s.wantTier(gone, "")
 	s.wantTier(newAddr, "")

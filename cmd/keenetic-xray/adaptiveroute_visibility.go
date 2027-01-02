@@ -226,7 +226,7 @@ func applyExclusionChange(ctx context.Context, cfg *classifier.Config, state *cl
 	}
 	logf("adaptive-route: exclusion list: %d entries%s", ex.Len(), note)
 
-	applyAdaptiveRouteActions(ctx, classifier.ClrPurgeExcluded(cfg, state, now), logf)
+	applyAdaptiveRouteActions(ctx, state, classifier.ClrPurgeExcluded(cfg, state, now), logf)
 
 	sctx, cancel := context.WithTimeout(ctx, adaptiveExclusionSweepTimeout)
 	defer cancel()
@@ -242,7 +242,7 @@ func applyExclusionChange(ctx context.Context, cfg *classifier.Config, state *cl
 	// the notes. They may have a name for an address that the classifier is not
 	// sure enough of to go by.
 	if members, err := adaptiveroute.Members(sctx, adaptiveRouteIPSet); err == nil {
-		state.DropMissing(members)
+		forgetMissing(state, members)
 	}
 }
 

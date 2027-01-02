@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"time"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/adaptiveroute"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/failover"
+	"github.com/kuzzrus/keenetic-xray-go/internal/keenetic"
 	"github.com/kuzzrus/keenetic-xray-go/internal/meminfo"
 )
 
@@ -47,5 +51,20 @@ func cmdStopLeftovers() error {
 	failover.StopLeftovers(daemonPaths(), cfg, func(format string, a ...any) {
 		fmt.Printf("keenetic-xray: "+format+"\n", a...)
 	})
+	return clearStoppedRedirect()
+}
+
+// Keep set membership for a restart. No packet should be redirected
+// while the production listener is gone. Shutdown has cancelled the
+// daemon context already, so give cleanup its own bounded lifetime.
+func clearStoppedRedirect() error {
+	if !keenetic.Available() || otherDaemonPID() != 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := adaptiveroute.ClearRedirect(ctx); err != nil {
+		return fmt.Errorf("clearing adaptive rules on stop: %w", err)
+	}
 	return nil
 }

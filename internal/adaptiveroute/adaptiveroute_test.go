@@ -31,7 +31,16 @@ func fakeSystemWithForward(t *testing.T, natDump, forwardDump string, ipsetOK bo
 	setRejectProblem("")
 
 	iptablesRun = func(_ context.Context, args ...string) error {
-		ipt = append(ipt, strings.Join(args, " "))
+		cmd := strings.Join(args, " ")
+		ipt = append(ipt, cmd)
+		// Reflect successful deletions in the subsequent verification read.
+		for prefix, dump := range map[string]*string{"-t nat -D ": &natDump, "-D ": &forwardDump} {
+			if spec, ok := strings.CutPrefix(cmd, prefix); ok {
+				line := "-A " + spec + "\n"
+				*dump = strings.Replace(*dump, line, "", 1)
+				*dump = strings.Replace(*dump, strings.Replace(line, redirectComment, strconv.Quote(redirectComment), 1), "", 1)
+			}
+		}
 		return nil
 	}
 	iptablesListNAT = func(_ context.Context) (string, error) { return natDump, nil }
@@ -82,26 +91,14 @@ func TestEnsureIPSet(t *testing.T) {
 // can't destroy a set a kernel component holds a reference to) and
 // destroy+recreate it.
 func TestEnsureIPSet_RecoversFromStaleWrongTypeSet(t *testing.T) {
-	origIpset, origIptables, origList, origFwd := ipsetRun, iptablesRun, iptablesListNAT, iptablesListFORWARD
-	t.Cleanup(func() {
-		ipsetRun, iptablesRun, iptablesListNAT, iptablesListFORWARD = origIpset, origIptables, origList, origFwd
-	})
-
-	iptablesListNAT = func(context.Context) (string, error) {
-		return "-A PREROUTING -i br0 -p tcp -m set --match-set keenetic_xray_adaptive dst " +
-			"-m comment --comment " + redirectComment + " -j REDIRECT --to-ports 12080\n", nil
+	nat := "-A PREROUTING -i br0 -p tcp -m set --match-set keenetic_xray_adaptive dst " +
+		"-m comment --comment " + redirectComment + " -j REDIRECT --to-ports 12080\n"
+	fwd := forwardRejectLine(RedirectSetName, "br0")
+	calls, _ := fakeSystemWithForward(t, nat, fwd, true, nil)
+	ipsetOutput = func(context.Context, ...string) (string, error) {
+		return "Name: keenetic_xray_adaptive\nType: hash:ip\n", nil
 	}
-	// The QUIC REJECT references the set too -- it has to go before the
-	// destroy as well, or "in use by a kernel component" comes back.
-	iptablesListFORWARD = func(context.Context) (string, error) {
-		return "-A FORWARD -i br0 -p udp -m set --match-set keenetic_xray_adaptive dst -m udp --dport 443 " +
-			"-m comment --comment " + redirectComment + " -j REJECT --reject-with icmp-port-unreachable\n", nil
-	}
-	var iptablesCalls, ipsetCalls []string
-	iptablesRun = func(_ context.Context, args ...string) error {
-		iptablesCalls = append(iptablesCalls, strings.Join(args, " "))
-		return nil
-	}
+	var ipsetCalls []string
 	firstCreateFailed := false
 	ipsetRun = func(_ context.Context, args ...string) error {
 		joined := strings.Join(args, " ")
@@ -130,6 +127,7 @@ func TestEnsureIPSet_RecoversFromStaleWrongTypeSet(t *testing.T) {
 			t.Errorf("ipset call %d = %q, want %q", i, ipsetCalls[i], w)
 		}
 	}
+	iptablesCalls := *calls
 	if len(iptablesCalls) != 2 ||
 		!strings.HasPrefix(iptablesCalls[0], "-t nat -D PREROUTING ") ||
 		!strings.HasPrefix(iptablesCalls[1], "-D FORWARD ") {
@@ -137,22 +135,22 @@ func TestEnsureIPSet_RecoversFromStaleWrongTypeSet(t *testing.T) {
 	}
 }
 
-func TestEnsureIPSet_GenuineFailureSurfacesAfterRetry(t *testing.T) {
-	origIpset, origList, origFwd := ipsetRun, iptablesListNAT, iptablesListFORWARD
-	t.Cleanup(func() { ipsetRun, iptablesListNAT, iptablesListFORWARD = origIpset, origList, origFwd })
-
-	iptablesListNAT = func(context.Context) (string, error) { return "", nil }
-	iptablesListFORWARD = func(context.Context) (string, error) { return "", nil }
+func TestEnsureIPSet_FailurePreservesLiveSet(t *testing.T) {
+	fakeSystem(t, "", true, nil)
+	ipsetOutput = func(context.Context, ...string) (string, error) {
+		return "Type: hash:net\n", nil
+	}
 	ipsetRun = func(_ context.Context, args ...string) error {
 		if args[0] == "create" {
 			return fmt.Errorf("Kernel error received: Unknown error -524")
 		}
+		t.Errorf("unexpected ipset command: %v", args)
 		return nil
 	}
 
 	err := EnsureIPSet(context.Background(), "keenetic_xray_adaptive")
 	if err == nil {
-		t.Fatal("want an error when create keeps failing even after the recovery attempt")
+		t.Fatal("want an error when create fails on a compatible set")
 	}
 	if !strings.Contains(err.Error(), "Unknown error -524") {
 		t.Errorf("error = %v, want the underlying ipset message preserved", err)
@@ -448,7 +446,7 @@ func TestEnsureRedirect_FallsBackWithoutCommentMatch(t *testing.T) {
 // reason is kept for the status lines.
 func TestEnsureRedirect_RejectFailureIsNotFatal(t *testing.T) {
 	nat := natDumpFor("susanin_ok", 12345, "br0")
-	fakeSystemWithForward(t, nat, "-P FORWARD ACCEPT\n", true, nil)
+	fakeSystemWithForward(t, "", "-P FORWARD ACCEPT\n", true, nil)
 	var sent []string
 	iptablesRun = func(_ context.Context, args ...string) error {
 		joined := strings.Join(args, " ")
@@ -474,6 +472,7 @@ func TestEnsureRedirect_RejectFailureIsNotFatal(t *testing.T) {
 	if natAdds != len(redirectPorts) {
 		t.Errorf("nat -A calls = %d, want %d: the REDIRECT must be in place regardless", natAdds, len(redirectPorts))
 	}
+	iptablesListNAT = func(context.Context) (string, error) { return nat, nil }
 	// And that is not drift: the reconcile loop must not rebuild a working
 	// REDIRECT every two minutes chasing a rule this router cannot hold.
 	if !RedirectInPlace(context.Background(), opts) {
@@ -609,13 +608,13 @@ func TestRedirectInPlace_InvalidOptions(t *testing.T) {
 
 func TestClearRedirect(t *testing.T) {
 	nat := "-P PREROUTING ACCEPT\n" +
-		"-A PREROUTING -i br0 -p tcp -m set --match-set susanin_ok dst -m comment --comment " +
+		"-A PREROUTING -i br0 -p tcp -m set --match-set keenetic_xray_adaptive dst -m comment --comment " +
 		redirectComment + " -j REDIRECT --to-ports 12345\n" +
-		"-A PREROUTING -i br0 -p udp -m set --match-set susanin_ok dst -m comment --comment " +
+		"-A PREROUTING -i br0 -p udp -m set --match-set keenetic_xray_adaptive dst -m comment --comment " +
 		redirectComment + " -j REDIRECT --to-ports 12345\n" +
 		"-A PREROUTING -j DNAT --to-destination 10.0.0.1\n" // not ours -- must survive
 	fwd := "-P FORWARD ACCEPT\n" +
-		forwardRejectLine("susanin_ok", "br0") +
+		forwardRejectLine("keenetic_xray_adaptive", "br0") +
 		// l7sni's NFLOG rule and somebody else's REJECT live in the same chain:
 		"-A FORWARD -o eth2.4 -p tcp -m tcp --dport 443 -m comment --comment keenetic-xray-l7sni -j NFLOG --nflog-group 4210\n" +
 		"-A FORWARD -i br0 -p tcp -j REJECT --reject-with tcp-reset\n"
@@ -656,7 +655,7 @@ func TestClearRedirect_NoRulesIsNoop(t *testing.T) {
 // would carry those quotes into a value iptables never stored -- the delete
 // silently matches nothing. (The bug internal/keenetic's MSS clamp had.)
 func TestClearRedirect_UnquotesTheComment(t *testing.T) {
-	fwd := "-A FORWARD -i br0 -p udp -m set --match-set susanin_ok dst -m udp --dport 443 " +
+	fwd := "-A FORWARD -i br0 -p udp -m set --match-set keenetic_xray_adaptive dst -m udp --dport 443 " +
 		"-m comment --comment \"" + redirectComment + "\" -j REJECT --reject-with icmp-port-unreachable\n"
 	sent, _ := fakeSystemWithForward(t, "", fwd, true, nil)
 	if err := ClearRedirect(context.Background()); err != nil {
@@ -695,7 +694,7 @@ func TestIsOurRejectRule(t *testing.T) {
 		"-A FORWARD -i br0 -p udp -m set --match-set x dst -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable",
 	}
 	for _, l := range ours {
-		if !isOurRejectRule(l) {
+		if ownedRule(l, "x", "FORWARD") == nil {
 			t.Errorf("isOurRejectRule(%q) = false, want true", l)
 		}
 	}
@@ -706,7 +705,7 @@ func TestIsOurRejectRule(t *testing.T) {
 		"-A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
 	}
 	for _, l := range notOurs {
-		if isOurRejectRule(l) {
+		if ownedRule(l, "x", "FORWARD") != nil {
 			t.Errorf("isOurRejectRule(%q) = true, want false", l)
 		}
 	}

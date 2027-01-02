@@ -386,8 +386,14 @@ func cmdDaemon(args []string) (err error) {
 	}()
 
 	// Run was started right after the WG-transport step, see above.
-	if err := <-runErr; err != nil && ctx.Err() == nil {
-		return err
+	runResult := <-runErr
+	stopping := ctx.Err() != nil
+	cancel()
+	if cleanupErr := clearStoppedRedirect(); cleanupErr != nil {
+		logf("adaptive-route: %v", cleanupErr)
+	}
+	if !stopping {
+		return runResult
 	}
 	return nil
 }

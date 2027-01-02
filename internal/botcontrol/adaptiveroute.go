@@ -198,9 +198,6 @@ func (h *RouterHandler) adaptiveRouteOn(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := adaptiveroute.EnsureIPSet(ctx, adaptiveroute.RedirectSetName); err != nil {
-		return "", fmt.Errorf("создание ipset: %w", err)
-	}
 	if err := adaptiveroute.EnsureRedirect(ctx, adaptiveroute.RedirectOptions{
 		SetName:       adaptiveroute.RedirectSetName,
 		Port:          h.Config.AdaptiveRoute.EffectivePort(),
@@ -331,12 +328,8 @@ func namesImpossible(err error) string {
 // the rule, even addresses that were false positives. A bare off/on
 // toggle silently undid nothing.
 //
-// Deliberately does NOT also clear the classifier's own persisted state
-// the way adaptiveRouteFlush does: while AdaptiveRoute.Enabled is false,
-// adaptiveRouteClassifyLoop's ticker branch is a no-op, so a stale
-// in-memory belief just sits frozen and harmless until re-enabled -- no
-// redirecting happens either way while off. It only matters again once
-// switched back on, which is what adaptiveRouteFlush is for.
+// Before classifying again, the daemon forgets timers for addresses
+// that disappeared from the set while adaptive routing was off.
 //
 // Unlike l7sniOff it does not restart the daemon for the names: a restart
 // has failover start over with the primary. A capture without its rules gets no

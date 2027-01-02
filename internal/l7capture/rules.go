@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/kuzzrus/keenetic-xray-go/internal/iptables"
 )
 
 // The points below are the only places this file touches the system --
@@ -24,21 +26,17 @@ import (
 // iptablesRun/iptablesListNAT, so the rule-shaping logic is testable
 // without real iptables.
 var (
-	iptablesRun = func(ctx context.Context, args ...string) error {
-		return runLoggedCmd(ctx, "iptables", args...)
-	}
+	iptablesRun = iptables.Run
 	// iptablesListFORWARD is `iptables -t <table> -S FORWARD`: the rules, as
 	// commands that would recreate them.
 	iptablesListFORWARD = func(ctx context.Context, table string) (string, error) {
-		out, err := exec.CommandContext(ctx, "iptables", "-t", table, "-S", "FORWARD").Output()
-		return string(out), err
+		return iptables.Output(ctx, "-t", table, "-S", "FORWARD")
 	}
 	// iptablesListCounters is `iptables -t <table> -L FORWARD -v -n -x`: the
 	// same chain as a table with the packet and byte count of every rule (-x:
 	// exact numbers, not 12K).
 	iptablesListCounters = func(ctx context.Context, table string) (string, error) {
-		out, err := exec.CommandContext(ctx, "iptables", "-t", table, "-L", "FORWARD", "-v", "-n", "-x").Output()
-		return string(out), err
+		return iptables.Output(ctx, "-t", table, "-L", "FORWARD", "-v", "-n", "-x")
 	}
 )
 

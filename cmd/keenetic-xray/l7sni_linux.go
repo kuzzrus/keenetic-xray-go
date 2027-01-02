@@ -95,48 +95,13 @@ const l7sniNflogGroup = l7capture.DefaultGroup
 // localized to one step instead of producing total silence again.
 const l7sniStartupTimeout = 15 * time.Second
 
-// l7SNIClassifyLoop runs L7 hostname detection end to end, self-healing
-// across capture failures (L7-02): a session (l7SNIClassifySession) that
-// ends because its NFLOG read failed used to leave L7 SNI silently and
-// permanently dead until the whole daemon restarted, with nothing to
-// notice short of an operator eventually realizing matches had stopped
-// happening at all. reconcileL7SNI (routerReconcileLoop) already
-// repairs firewall-rule drift on its own schedule, but never touched
-// this read loop itself -- a session that goes down now gets a fresh
-// one, with the whole startup sequence (kernel modules, WAN detection,
-// rules, socket) run again from scratch.
-//
-// Startup-level failures (feature disabled, no ndmc, config load
-// failed) are deliberately NOT retried here -- l7SNIClassifySession
-// reports started=false for all of those, same as it returning at all
-// used to mean before this change -- since none of them are expected to
-// resolve themselves moments later on their own; toggling L7SNI live,
-// or a router only appearing later, already needs a daemon restart to
-// be noticed, matching AdaptiveRoute.Enabled's own documented behavior.
+// Restart from scratch on a failed read or a transient startup failure.
+// Each attempt rechecks the feature switch before touching any rules.
 func l7SNIClassifyLoop(ctx context.Context, logf func(string, ...any)) {
-	for {
-		started, err := l7SNIClassifySession(ctx, logf)
-		if ctx.Err() != nil {
-			return
-		}
-		if !started {
-			return
-		}
-		logf("l7sni: capture session ended (%v), restarting in %s", err, l7sniRestartDelay)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(l7sniRestartDelay):
-		}
-	}
+	runCaptureSessions(ctx, func() (bool, error) {
+		return l7SNIClassifySession(ctx, logf)
+	}, logf)
 }
-
-// l7sniRestartDelay is how long l7SNIClassifyLoop waits before opening a
-// fresh capture session after one ends unexpectedly -- long enough that
-// a persistent problem doesn't spin a busy retry loop, short enough that
-// a transient one (a firewall rebuild racing capture setup, say)
-// self-heals in well under a minute.
-const l7sniRestartDelay = 5 * time.Second
 
 // l7SNIClassifySession runs one attempt at L7 hostname detection: brings
 // up the NFLOG capture and its iptables rules (only if cfg.L7SNI.Enabled
@@ -150,11 +115,8 @@ const l7sniRestartDelay = 5 * time.Second
 // adaptive-routing ipset, not Routing's own NDM object-groups, is the
 // right dataplane to feed a directly-detected IP into.
 //
-// started reports whether capture actually got going -- false for every
-// startup-declined-or-failed case (feature off, no ndmc, config load
-// failed, kernel module load, WAN detection, rule install, or socket
-// open); l7SNIClassifyLoop uses this to decide whether retrying the
-// session is even worth attempting (see its own doc comment, L7-02).
+// started reports whether capture actually got going. Before that point
+// only errCaptureNotReady asks the caller to try again.
 func l7SNIClassifySession(ctx context.Context, logf func(string, ...any)) (started bool, sessionErr error) {
 	cfg, err := config.Load(configPath())
 	if err != nil {
@@ -209,7 +171,7 @@ func l7SNIClassifySession(ctx context.Context, logf func(string, ...any)) (start
 	wan, err := l7capture.ResolveWANInterface("")
 	if err != nil {
 		logf("l7sni: WAN interface detection failed: %v", err)
-		return false, err
+		return false, fmt.Errorf("%w: %w", errCaptureNotReady, err)
 	}
 
 	cfgQUIC := cfg.EffectiveL7SNIQUIC()
@@ -221,14 +183,14 @@ func l7SNIClassifySession(ctx context.Context, logf func(string, ...any)) (start
 	rcancel()
 	if err != nil {
 		logf("l7sni: installing NFLOG rules failed: %v", err)
-		return false, err
+		return false, fmt.Errorf("%w: %w", errCaptureNotReady, err)
 	}
 
 	logf("l7sni: opening NFLOG capture socket (group %d)", l7sniNflogGroup)
 	capture, err := l7capture.Open(l7sniNflogGroup)
 	if err != nil {
 		logf("l7sni: NFLOG capture unavailable: %v", err)
-		return false, err
+		return false, fmt.Errorf("%w: %w", errCaptureNotReady, err)
 	}
 	defer capture.Close()
 

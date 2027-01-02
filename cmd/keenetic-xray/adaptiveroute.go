@@ -139,24 +139,13 @@ const (
 	sharedProbeMaxAge = healthCheckInterval - time.Second
 )
 
-// adaptiveRouteFailedOpen mirrors adaptiveRouteHealthCheck's loop-local
-// failedOpen for the one consumer outside adaptiveRouteClassifyLoop's own
-// goroutine: reconcileAdaptiveRoute (driven by routerReconcileLoop, a
-// separate goroutine, every couple of minutes and on-demand via the ndm
-// SIGUSR1 hook). AR-09: reconcile's own "is REDIRECT in place" check
-// can't distinguish a deliberate fail-open clear from the firmware having
-// just dropped the rule on its own -- without this, reconcile silently
-// undid an active emergency fail-open within its own next cycle (at most
-// ~2 minutes, or immediately if SIGUSR1 fires in between), re-redirecting
-// traffic into a tunnel already confirmed dead. Package-level and atomic
-// since the two goroutines have no other shared state today; the
-// loop-local bool stays as the classify loop's own fast, no-atomic-needed
-// check for its own single-goroutine use.
+// Set before clearing the rules, reset only after restoring them. Reconcile
+// checks this again inside the rules lock to close the check/replace race.
 var adaptiveRouteFailedOpen atomic.Bool
 
 // adaptiveRouteOpTimeout bounds every individual ipset/iptables/conntrack
 // call adaptiveRouteClassifyLoop's own goroutine makes directly
-// (applyAdaptiveRouteActions; adaptiveRouteHealthCheck's recovery path
+// (applyAdaptiveRouteActions; adaptiveHealth.probe's recovery path
 // uses a longer budget of its own, see there) -- that same goroutine
 // also drives the classify ticker and the health-check ticker
 // (everything in its select loop runs sequentially), so an unbounded
@@ -242,9 +231,6 @@ func adaptiveRouteOn(cfg *config.Config) error {
 			fmt.Println("правила перенаправления сейчас нет: демон поставит его сам в течение пары минут, если туннель отвечает")
 		}
 	} else {
-		if err := adaptiveroute.EnsureIPSet(ctx, adaptiveRouteIPSet); err != nil {
-			return fmt.Errorf("создание ipset: %w", err)
-		}
 		if err := adaptiveroute.EnsureRedirect(ctx, opts); err != nil {
 			return fmt.Errorf("установка REDIRECT: %w", err)
 		}
@@ -300,14 +286,8 @@ func switchAdaptiveOn(cfg *config.Config, lan string, in *bufio.Reader) error {
 // addresses that were false positives. A bare off/on toggle silently
 // undid nothing.
 //
-// Deliberately does NOT also clear the classifier's own persisted state
-// the way adaptiveRouteFlush does: while AdaptiveRoute.Enabled is false,
-// adaptiveRouteClassifyLoop's own ticker branch is a no-op (see its
-// `!cfg.AdaptiveRoute.Enabled` check), so a stale in-memory belief just
-// sits frozen and harmless until re-enabled -- no redirecting actually
-// happens either way while off, which is exactly what "off" promises.
-// It only matters again once switched back on, which is what
-// adaptiveRouteFlush is for.
+// The classifier reconciles saved timers with the kernel before classifying
+// again, so stale entries cannot suppress detection after a fresh enable.
 //
 // The site names go off with it, as they came on with it: with nothing left to
 // redirect, they would only cost the router work. The config is saved first: the
@@ -459,15 +439,7 @@ func applyAdaptiveRouteAtStartup(cfg *config.Config, logf func(string, ...any)) 
 		logf("adaptive-route: LAN detection failed: %v", err)
 		return
 	}
-	if err := adaptiveroute.EnsureIPSet(ctx, adaptiveRouteIPSet); err != nil {
-		logf("adaptive-route: ipset create failed: %v", err)
-		return
-	}
-	if err := adaptiveroute.EnsureRedirect(ctx, adaptiveroute.RedirectOptions{
-		SetName:       adaptiveRouteIPSet,
-		Port:          cfg.AdaptiveRoute.EffectivePort(),
-		LANInterfaces: []string{iface},
-	}); err != nil {
+	if err := adaptiveroute.EnsureRedirect(ctx, adaptiveDaemonRules(iface, cfg, false)); err != nil {
 		logf("adaptive-route: REDIRECT setup failed: %v", err)
 		return
 	}
@@ -500,8 +472,8 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 	}, logf)
 	var clsCfg *classifier.Config
 	lanIface := ""
-	healthFails := 0
-	failedOpen := false
+	var healthState adaptiveHealth
+	var membership adaptiveMembership
 	var inertWarnedAt time.Time
 
 	// The operator's never-route list (adaptive-exclude.txt next to
@@ -514,6 +486,13 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 	snapshotPath := adaptiveRouteSnapshotPath()
 	seedAdaptiveNotes(state, time.Now())
 	checks, sites := newDirectChecks(), newSiteMemory(clientNames)
+	acceptResults := func() bool {
+		if clsCfg == nil || !membership.ready || membership.revision != adaptiveroute.SetRevision() || adaptiveRouteFailedOpen.Load() {
+			return false
+		}
+		cfg, err := cfgWatch.Get()
+		return err == nil && cfg.AdaptiveRoute.Enabled
+	}
 
 	t := time.NewTicker(classifyInterval)
 	defer t.Stop()
@@ -530,7 +509,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 			_ = classifier.SaveState(statePath, state)
 			return
 		case <-health.C:
-			adaptiveRouteHealthCheck(ctx, &healthFails, &failedOpen, logf)
+			healthState.probe(ctx, logf)
 			continue
 		case <-save.C:
 			_ = classifier.SaveState(statePath, state)
@@ -541,20 +520,20 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 			}
 			continue
 		case r := <-checks.results:
-			if cfg, err := cfgWatch.Get(); err != nil || !cfg.AdaptiveRoute.Enabled || failedOpen {
+			if !acceptResults() {
 				continue // switched off, or failed open, while it was under way
 			}
 			now := time.Now()
 			if line := noteDirectCheck(r, now); line != "" {
 				logf("%s", line)
 			}
-			applyAdaptiveRouteActions(ctx, classifier.ClrChecked(clsCfg, state, r, now), logf)
+			applyAdaptiveRouteActions(ctx, state, classifier.ClrChecked(clsCfg, state, r, now), logf)
 			continue
 		case h := <-sites.names.heard:
-			if cfg, err := cfgWatch.Get(); err != nil || !cfg.AdaptiveRoute.Enabled || failedOpen {
+			if !acceptResults() {
 				continue
 			}
-			applyAdaptiveRouteActions(ctx, classifier.ClrNamed(clsCfg, state, h, time.Now()), logf)
+			applyAdaptiveRouteActions(ctx, state, classifier.ClrNamed(clsCfg, state, h, time.Now()), logf)
 			continue
 		case <-t.C:
 		}
@@ -562,17 +541,17 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 		cfg, err := cfgWatch.Get()
 		if err != nil || !cfg.AdaptiveRoute.Enabled || !keenetic.Available() {
 			sites.off()
+			clsCfg = nil
+			membership = adaptiveMembership{}
 			continue
 		}
-		if failedOpen {
-			// The live egress is unhealthy (see adaptiveRouteHealthCheck)
-			// -- REDIRECT is already cleared, so there's nothing to catch
-			// new destinations *into* right now. Keep classifying nothing
-			// rather than accumulating Actions that would just be redone
-			// once the health check re-asserts the dataplane.
+		if adaptiveRouteFailedOpen.Load() {
 			continue
 		}
 
+		if !membership.sync(ctx, state, time.Now(), adaptiveroute.SetRevision(), adaptiveroute.Members, logf) {
+			continue
+		}
 		if clsCfg == nil {
 			rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			iface, subnet, rerr := adaptiveRouteLAN(rctx, cfg)
@@ -651,7 +630,7 @@ func adaptiveRouteClassifyLoop(ctx context.Context, logf func(string, ...any)) {
 		actions = append(actions, classifier.ClrBlockPromote(clsCfg, state, now)...)
 		recordLapsed(state, state.Expire(now), now, logf)
 
-		applyAdaptiveRouteActions(ctx, actions, logf)
+		applyAdaptiveRouteActions(ctx, state, actions, logf)
 		for _, a := range classifier.ClrCheck(clsCfg, state, flows, now) {
 			checks.start(ctx, a)
 		}
@@ -720,98 +699,96 @@ func liveEgress(ctx context.Context, cfg *config.Config) error {
 	})
 }
 
-// adaptiveRouteHealthCheck is adaptive routing's own fail-open check --
-// see healthCheckInterval/healthFailThreshold's doc comment for why this
-// exists at all. Probes the live egress through the same local SOCKS
-// inbound and the same HealthCheckURL/FallbackURLs/Retries/RetryDelay
-// config the failover daemon's own health check already uses (see
-// internal/failover's realActions.probeOptions) -- deliberately its own
-// independent probe rather than reading failover.Daemon's state,
-// because adaptiveRouteClassifyLoop has no reference to the live Daemon
-// (it's constructed and run standalone from cmd/keenetic-xray's main).
-// With a backup profile the failover daemon probes the same egress more often
-// than this does; its result is used then (xrayctl.RecentLiveProbe) instead of
-// opening another connection for the same answer.
-//
-// failedFails and failedOpen are the caller's own loop-scoped state,
-// passed by pointer so this stays a plain function instead of a method
-// on some new receiver type just for two counters.
-func adaptiveRouteHealthCheck(ctx context.Context, healthFails *int, failedOpen *bool, logf func(string, ...any)) {
+// The classifier owns the counters. A failed cleanup stays pending even
+// while classification and rule repair are suspended.
+type adaptiveHealth struct {
+	failures int
+	cleared  bool
+}
+
+func (h *adaptiveHealth) probe(ctx context.Context, logf func(string, ...any)) {
 	cfg, err := config.Load(configPath())
 	if err != nil || !cfg.AdaptiveRoute.Enabled || !keenetic.Available() {
 		return
 	}
-
-	perr := liveEgress(ctx, cfg)
-
-	if perr != nil {
-		*healthFails++
-		if *healthFails < healthFailThreshold || *failedOpen {
-			return
-		}
-		*failedOpen = true
-		adaptiveRouteFailedOpen.Store(true) // AR-09: tell reconcileAdaptiveRoute not to undo this
-		// 30s, not adaptiveRouteOpTimeout -- same budget as the recovery
-		// sequence below and applyAdaptiveRouteAtStartup/
-		// reconcileAdaptiveRoute's own equivalent calls, all of which run
-		// on this same classify-loop goroutine and must not be able to
-		// block it indefinitely (see adaptiveRouteOpTimeout's doc comment
-		// for the incident that found this gap).
-		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		if err := adaptiveroute.ClearRedirect(cctx); err != nil {
-			logf("adaptive-route: fail-open to DIRECT: clearing REDIRECT failed: %v", err)
-			return
-		}
-		logf("adaptive-route: live egress unhealthy (%d probe failures) -- failed open to DIRECT", *healthFails)
-		return
-	}
-
-	*healthFails = 0
-	if !*failedOpen {
-		return
-	}
-	*failedOpen = false
-	adaptiveRouteFailedOpen.Store(false) // AR-09: reconcileAdaptiveRoute may re-assert again now
-
+	healthy := liveEgress(ctx, cfg) == nil
 	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	iface, _, err := adaptiveRouteLAN(cctx, cfg)
-	if err != nil {
-		logf("adaptive-route: egress healthy again, but re-asserting REDIRECT failed: %v", err)
-		return
-	}
-	if err := adaptiveroute.EnsureIPSet(cctx, adaptiveRouteIPSet); err != nil {
-		logf("adaptive-route: egress healthy again, but ipset recreate failed: %v", err)
-		return
-	}
-	if err := adaptiveroute.EnsureRedirect(cctx, adaptiveroute.RedirectOptions{
-		SetName:       adaptiveRouteIPSet,
-		Port:          cfg.AdaptiveRoute.EffectivePort(),
-		LANInterfaces: []string{iface},
-	}); err != nil {
-		logf("adaptive-route: egress healthy again, but REDIRECT re-assert failed: %v", err)
-		return
-	}
-	logf("adaptive-route: live egress healthy again -- re-enabled REDIRECT on %s", iface)
+	h.update(healthy, func() error {
+		return adaptiveroute.ClearRedirect(cctx)
+	}, func() error {
+		iface, _, err := adaptiveRouteLAN(cctx, cfg)
+		if err != nil {
+			return err
+		}
+		return adaptiveroute.EnsureRedirect(cctx, adaptiveDaemonRules(iface, cfg, true))
+	}, logf)
 }
 
-// applyAdaptiveRouteActions carries out one classification pass's
-// Actions. Best-effort throughout, same spirit as
-// keenetic.FlushConntrackForGroups' per-IP deletes: a single failed
-// ipset/conntrack call isn't worth aborting the rest of the batch over,
-// and every one of these is naturally retried on the next tick anyway.
-// Logs AddIP/RemoveIP (the two user-meaningful events -- a destination
-// started or stopped being redirected) so `keenetic-xray logs`/📜 Логи
-// has something real to grep during hardware verification; the matching
-// conntrack -D is just plumbing underneath an Add/Remove, not its own
-// event. noteAdaptiveAction builds the line and keeps the counters and the
-// per-address notes the bot's status and list read.
-//
-// An AddIP that fails is logged as such and not counted: the address never
-// entered the redirect set, so calling it "redirecting" would put a false
-// line in the very log the operator reads to find out what is redirected.
-func applyAdaptiveRouteActions(ctx context.Context, actions []classifier.Action, logf func(string, ...any)) {
+func (h *adaptiveHealth) update(healthy bool, clearRules, restore func() error, logf func(string, ...any)) {
+	if !healthy {
+		h.failures++
+		if h.cleared || (h.failures < healthFailThreshold && !adaptiveRouteFailedOpen.Load()) {
+			return
+		}
+		adaptiveRouteFailedOpen.Store(true)
+		if err := clearRules(); err != nil {
+			logf("adaptive-route: clearing REDIRECT failed, will retry: %v", err)
+			return
+		}
+		h.cleared = true
+		logf("adaptive-route: live egress unhealthy (%d probe failures) -- failed open to DIRECT", h.failures)
+		return
+	}
+	h.failures = 0
+	if !adaptiveRouteFailedOpen.Load() {
+		return
+	}
+	// A partial restore may have added rules. If the next probe fails,
+	// clear again even if the previous cleanup succeeded.
+	h.cleared = false
+	if err := restore(); err != nil {
+		logf("adaptive-route: re-enabling REDIRECT failed, will retry: %v", err)
+		return
+	}
+	adaptiveRouteFailedOpen.Store(false)
+	logf("adaptive-route: live egress healthy again -- re-enabled REDIRECT")
+}
+
+// A CLI or bot disable saves the config before removing the rules. Check
+// it under the same lock as ClearRedirect, after slow LAN discovery.
+func adaptiveDaemonRules(iface string, cfg *config.Config, recovering bool) adaptiveroute.RedirectOptions {
+	port := cfg.AdaptiveRoute.EffectivePort()
+	return adaptiveroute.RedirectOptions{
+		SetName:       adaptiveRouteIPSet,
+		Port:          port,
+		LANInterfaces: []string{iface},
+		Check: func() error {
+			if !recovering && adaptiveRouteFailedOpen.Load() {
+				return errors.New("tunnel offline")
+			}
+			current, err := config.Load(configPath())
+			if err != nil {
+				return err
+			}
+			if !current.AdaptiveRoute.Enabled || current.AdaptiveRoute.EffectivePort() != port {
+				return errors.New("adaptive routing settings changed")
+			}
+			return nil
+		},
+	}
+}
+
+// A failed ipset write must not trigger the associated connection reset.
+// Keep processing independent destinations in the same classification pass.
+func applyAdaptiveRouteActions(ctx context.Context, state *classifier.State, actions []classifier.Action, logf func(string, ...any)) {
+	applyRouteBatch(ctx, state, actions, logf, adaptiveroute.AddIP, keenetic.DeleteConntrackFlow)
+}
+
+func applyRouteBatch(ctx context.Context, state *classifier.State, actions []classifier.Action, logf func(string, ...any),
+	add func(context.Context, string, string, time.Duration) error,
+	dropFlow func(context.Context, string, string, string, uint, uint)) {
+	failed := make(map[string]bool)
 	now := time.Now()
 	note := func(a classifier.Action) {
 		if line := noteAdaptiveAction(a, now); line != "" {
@@ -822,20 +799,30 @@ func applyAdaptiveRouteActions(ctx context.Context, actions []classifier.Action,
 		actx, cancel := context.WithTimeout(ctx, adaptiveRouteOpTimeout)
 		switch a.Kind {
 		case classifier.ActionAddIP:
-			if err := adaptiveroute.AddIP(actx, adaptiveRouteIPSet, a.IP, a.TTL); err != nil {
+			if err := add(actx, adaptiveRouteIPSet, a.IP, a.TTL); err != nil {
+				failed[a.IP] = true
+				state.ForgetRedirect(a.IP)
 				logf("adaptive-route: adding %s to the redirect set failed: %v", a.IP, err)
 				break
 			}
 			note(a)
 		case classifier.ActionRemoveIP:
-			_ = adaptiveroute.RemoveIP(actx, adaptiveRouteIPSet, a.IP)
+			if err := adaptiveroute.RemoveIP(actx, adaptiveRouteIPSet, a.IP); err != nil {
+				failed[a.IP] = true
+				logf("adaptive-route: removing %s from the redirect set failed: %v", a.IP, err)
+				break
+			}
 			note(a)
 		case classifier.ActionRemember, classifier.ActionForget:
 			note(a)
 		case classifier.ActionDeleteConntrack:
-			keenetic.DeleteConntrackFlow(actx, a.Flow.Proto, a.Flow.Src, a.Flow.Dst, a.Flow.SPort, a.Flow.DPort)
+			if !failed[a.Flow.Dst] {
+				dropFlow(actx, a.Flow.Proto, a.Flow.Src, a.Flow.Dst, a.Flow.SPort, a.Flow.DPort)
+			}
 		case classifier.ActionDeleteConntrackDst:
-			keenetic.DeleteConntrackToward(actx, a.IP)
+			if !failed[a.IP] {
+				keenetic.DeleteConntrackToward(actx, a.IP)
+			}
 		}
 		cancel()
 	}
@@ -848,7 +835,7 @@ func applyAdaptiveRouteActions(ctx context.Context, actions []classifier.Action,
 // steps in this file's neighbors (reconcileMSSClamp, reconcileWGTransport).
 func reconcileAdaptiveRoute(ctx context.Context, cfg *config.Config, logf func(string, ...any)) {
 	// AR-09: a missing REDIRECT rule isn't always the firmware having
-	// dropped it -- adaptiveRouteHealthCheck clears it on purpose when
+	// dropped it -- adaptiveHealth.probe clears it on purpose when
 	// the live egress is confirmed dead, and re-asserting it here would
 	// silently send traffic straight back into a tunnel that's still
 	// down. Wait for the health check's own recovery probe to confirm
@@ -870,16 +857,8 @@ func reconcileAdaptiveRoute(ctx context.Context, cfg *config.Config, logf func(s
 		logf("adaptive-route: reconcile LAN detection failed: %v", err)
 		return
 	}
-	opts := adaptiveroute.RedirectOptions{
-		SetName:       adaptiveRouteIPSet,
-		Port:          cfg.AdaptiveRoute.EffectivePort(),
-		LANInterfaces: []string{iface},
-	}
+	opts := adaptiveDaemonRules(iface, cfg, false)
 	if adaptiveroute.RedirectInPlace(cctx, opts) {
-		return
-	}
-	if err := adaptiveroute.EnsureIPSet(cctx, adaptiveRouteIPSet); err != nil {
-		logf("adaptive-route: ipset create failed: %v", err)
 		return
 	}
 	if err := adaptiveroute.EnsureRedirect(cctx, opts); err != nil {

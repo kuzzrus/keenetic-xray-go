@@ -84,7 +84,7 @@ func TestPushRekeyedWGConfig_DaemonNotReady(t *testing.T) {
 
 // TestReconcileAdaptiveRoute_SkipsWhenFailedOpen is AR-09's regression
 // test: reconcileAdaptiveRoute must not re-assert REDIRECT while
-// adaptiveRouteHealthCheck has deliberately cleared it for a confirmed-
+// adaptiveHealth.probe has deliberately cleared it for a confirmed-
 // dead egress -- that used to be indistinguishable from the firmware
 // having simply dropped the rule, so reconcile silently undid an active
 // emergency fail-open within its own next cycle. This environment has no
@@ -231,10 +231,10 @@ func TestAdaptiveRouteHealthCheck_NoRouterIsNoop(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fails, failedOpen := 0, false
-	adaptiveRouteHealthCheck(context.Background(), &fails, &failedOpen, func(string, ...any) {})
-	if fails != 0 || failedOpen {
-		t.Errorf("healthFails=%d failedOpen=%v, want both untouched without ndmc", fails, failedOpen)
+	var h adaptiveHealth
+	h.probe(context.Background(), func(string, ...any) {})
+	if h != (adaptiveHealth{}) {
+		t.Errorf("health state changed without ndmc: %+v", h)
 	}
 }
 

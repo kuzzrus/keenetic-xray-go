@@ -31,13 +31,16 @@ package adaptiveroute
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/iptables"
 	"github.com/kuzzrus/keenetic-xray-go/internal/opkg"
 )
 
@@ -53,7 +56,7 @@ const RedirectSetName = "keenetic_xray_adaptive"
 // -- injectable, same convention as keenetic.iptablesRun/ndmcRun, so the
 // rule-shaping logic is testable without real iptables/ipset.
 //
-// iptablesRun/ipsetRun deliberately use CombinedOutput, not Run: a plain
+// ipsetRun deliberately uses CombinedOutput, not Run: a plain
 // Run leaves stdout+stderr connected to nothing, so a failure surfaces
 // as a bare "exit status 1" with the tool's own real complaint (e.g.
 // ipset's "Kernel error received: ..." when a set type's kernel module
@@ -63,16 +66,12 @@ const RedirectSetName = "keenetic_xray_adaptive"
 // reaches whoever's reporting the failure (CLI stdout, `keenetic-xray
 // logs`, ...) instead of vanishing.
 var (
-	iptablesRun = func(ctx context.Context, args ...string) error {
-		return runLogged(ctx, "iptables", args...)
-	}
+	iptablesRun     = iptables.Run
 	iptablesListNAT = func(ctx context.Context) (string, error) {
-		out, err := exec.CommandContext(ctx, "iptables", "-t", "nat", "-S", "PREROUTING").Output()
-		return string(out), err
+		return iptables.Output(ctx, "-t", "nat", "-S", "PREROUTING")
 	}
 	iptablesListFORWARD = func(ctx context.Context) (string, error) {
-		out, err := exec.CommandContext(ctx, "iptables", "-S", "FORWARD").Output()
-		return string(out), err
+		return iptables.Output(ctx, "-S", "FORWARD")
 	}
 	ipsetRun = func(ctx context.Context, args ...string) error {
 		return runLogged(ctx, "ipset", args...)
@@ -143,25 +142,48 @@ func EnsureIPSetTool(ctx context.Context) error {
 // upgrade until something clears it -- confirmed live. On that failure,
 // clear our own REDIRECT and QUIC-REJECT rules (an existing rule
 // referencing the set is exactly what stops "ipset destroy" from working
-// -- "in use by a kernel component") and destroy+recreate: membership is
-// disposable, freshly re-added by the classifier on its own TTLs, so
-// losing it here costs nothing. Whatever EnsureRedirect the caller runs
-// right after this re-adds the rules against the now-recreated set.
+// -- "in use by a kernel component") and destroy+recreate. The classifier
+// must reconcile its own timers against the new membership afterwards.
 //
 // Membership itself is managed by AddIP/RemoveIP (the classifier's
 // job), not here.
 func EnsureIPSet(ctx context.Context, name string) error {
+	unlock, err := lockRules(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return ensureIPSet(ctx, name)
+}
+
+// SetRevision changes when this process has possibly replaced or flushed
+// the set. External changes are covered by the classifier's periodic check.
+func SetRevision() uint64 { return setRevision.Load() }
+
+var setRevision atomic.Uint64
+
+func ensureIPSet(ctx context.Context, name string) error {
 	create := func() error {
 		return ipsetRun(ctx, "create", name, "hash:net", "timeout", "0", "-exist")
 	}
 	if err := create(); err != nil {
-		clearOurRedirectRules(ctx)
-		clearOurRejectRules(ctx)
-		_ = ipsetRun(ctx, "destroy", name)
+		// A temporary failure is not evidence that the live set has the
+		// wrong type. Only migrate the old hash:ip layout.
+		header, readErr := ipsetOutput(ctx, "list", name, "-terse")
+		if readErr != nil || !strings.Contains("\n"+header+"\n", "\nType: hash:ip\n") {
+			return fmt.Errorf("creating %s: %w", name, err)
+		}
+		if err := clearRedirect(ctx, name); err != nil {
+			return err
+		}
+		if err := ipsetRun(ctx, "destroy", name); err != nil {
+			return fmt.Errorf("removing stale %s: %w", name, err)
+		}
 		if err := create(); err != nil {
 			return fmt.Errorf("recreating %s as hash:net (a stale hash:ip set from an older version?): %w", name, err)
 		}
 	}
+	setRevision.Add(1)
 	return nil
 }
 
@@ -195,7 +217,11 @@ func RemoveIP(ctx context.Context, setName, ip string) error {
 
 // Flush empties setName without deleting the set itself.
 func Flush(ctx context.Context, setName string) error {
-	return ipsetRun(ctx, "flush", setName)
+	if err := ipsetRun(ctx, "flush", setName); err != nil {
+		return err
+	}
+	setRevision.Add(1)
+	return nil
 }
 
 // Member is one entry of the redirect set.
@@ -270,9 +296,12 @@ const redirectComment = "keenetic-xray-adaptive"
 // and forwards to whatever outbound is currently live -- plus a REJECT of
 // QUIC to the same destinations (see rejectSpecs).
 type RedirectOptions struct {
-	SetName       string   // the ipset EnsureIPSet already created
+	SetName       string   // destination ipset
 	Port          int      // must match the xray Transparent inbound's port
 	LANInterfaces []string // e.g. ["br0"]; at least one required
+	// Check is run under the rules lock before any change. A delayed
+	// reconcile must not undo a concurrent fail-open or disable.
+	Check func() error
 }
 
 func (o RedirectOptions) validate() error {
@@ -408,7 +437,7 @@ func QUICRejectProblem() string {
 	return rejectProblem.msg
 }
 
-// EnsureRedirect installs opts' REDIRECT rules in nat/PREROUTING and the
+// EnsureRedirect ensures the ipset and installs opts' REDIRECT rules in nat/PREROUTING and the
 // QUIC REJECT rules in filter/FORWARD, removing any stale copy of ours
 // first (e.g. a different port, set, or interface list -- or the UDP 443
 // REDIRECT older versions installed) -- same clear-then-add idempotency as
@@ -422,8 +451,22 @@ func EnsureRedirect(ctx context.Context, opts RedirectOptions) error {
 	if err := opts.validate(); err != nil {
 		return err
 	}
-	clearOurRedirectRules(ctx)
-	clearOurRejectRules(ctx)
+	unlock, err := lockRules(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if opts.Check != nil {
+		if err := opts.Check(); err != nil {
+			return err
+		}
+	}
+	if err := ensureIPSet(ctx, opts.SetName); err != nil {
+		return fmt.Errorf("creating redirect set: %w", err)
+	}
+	if err := clearRedirect(ctx, opts.SetName); err != nil {
+		return err
+	}
 	add := func(withComment bool) error {
 		for _, spec := range redirectSpecs(opts, withComment) {
 			args := append([]string{"-t", "nat", "-A", "PREROUTING"}, spec...)
@@ -434,7 +477,9 @@ func EnsureRedirect(ctx context.Context, opts RedirectOptions) error {
 		return nil
 	}
 	if add(true) != nil {
-		clearOurRedirectRules(ctx) // clean up any partial add before retrying
+		if err := clearChain(ctx, opts.SetName, "PREROUTING"); err != nil {
+			return err
+		}
 		if err := add(false); err != nil {
 			return fmt.Errorf("adding REDIRECT rules (port %d): %w", opts.Port, err)
 		}
@@ -458,11 +503,14 @@ func ensureQUICReject(ctx context.Context, opts RedirectOptions) {
 	}
 	err := add(true)
 	if err != nil {
-		clearOurRejectRules(ctx) // clean up any partial add before retrying
+		if cleanErr := clearChain(ctx, opts.SetName, "FORWARD"); cleanErr != nil {
+			setRejectProblem(cleanErr.Error())
+			return
+		}
 		err = add(false)
 	}
 	if err != nil {
-		clearOurRejectRules(ctx)
+		err = errors.Join(err, clearChain(ctx, opts.SetName, "FORWARD"))
 		setRejectProblem(err.Error())
 		return
 	}
@@ -505,11 +553,11 @@ func RedirectInPlace(ctx context.Context, opts RedirectOptions) bool {
 	// (see redirectPorts): it is the black hole, so it counts as drift and
 	// the next EnsureRedirect clears it.
 	for _, line := range lines {
-		if strings.HasPrefix(line, "-A PREROUTING ") && isOurRedirectRule(line) && strings.Contains(line, "-p udp") {
+		if ownedRule(line, opts.SetName, "PREROUTING") != nil && strings.Contains(line, "-p udp") {
 			return false
 		}
 	}
-	if QUICRejectProblem() != "" {
+	if strings.Contains(QUICRejectProblem(), "No chain/target/match by that name") {
 		return true
 	}
 	return QUICRejectInPlace(ctx, opts)
@@ -559,85 +607,108 @@ func anyLineHasAll(lines []string, prefix string, want ...string) bool {
 	return false
 }
 
-// isOurRedirectRule matches an `iptables -t nat -S PREROUTING` line this
-// package would have produced: our comment, or (on a build without the
-// comment match) the match-set + REDIRECT + to-ports signature, which is
-// specific enough on its own -- nothing else in this project's own
-// iptables use (MSS clamp is `mangle`/`FORWARD`; Proxy0/WAN masquerading
-// don't use `--match-set`) produces a nat/PREROUTING REDIRECT rule.
-func isOurRedirectRule(line string) bool {
-	if strings.Contains(line, redirectComment) {
-		return true
+// ownedRule returns the arguments for deleting exactly one of our rules.
+// Old installations may lack a comment and even the port match, but they
+// always name our destination set. A similar rule or comment is not enough.
+func ownedRule(line, set, chain string) []string {
+	fields := strings.Fields(line)
+	if len(fields) < 3 || fields[0] != "-A" || fields[1] != chain {
+		return nil
 	}
-	return strings.Contains(line, "--match-set") &&
-		strings.Contains(line, "-j REDIRECT") && strings.Contains(line, "--to-ports")
-}
-
-// isOurRejectRule is isOurRedirectRule's counterpart for an `iptables -S
-// FORWARD` line: our comment, or on a build without the comment match the
-// UDP 443 + match-set + REJECT signature -- narrow enough that nothing
-// else in this project (l7sni's NFLOG, the MSS clamp) or the firmware's
-// own chains is likely to produce it.
-func isOurRejectRule(line string) bool {
-	if strings.Contains(line, redirectComment) {
-		return true
+	var matches, toPort bool
+	var proto, target, port string
+	for i := 2; i < len(fields); i++ {
+		if i+1 == len(fields) {
+			return nil
+		}
+		key, value := fields[i], fields[i+1]
+		i++
+		switch key {
+		case "--match-set":
+			if matches || value != set || i+1 >= len(fields) || fields[i+1] != "dst" {
+				return nil
+			}
+			matches = true
+			i++
+		case "--comment":
+			if value != redirectComment && value != strconv.Quote(redirectComment) {
+				return nil
+			}
+			fields[i] = redirectComment
+		case "-p":
+			proto = value
+		case "-j":
+			target = value
+		case "--dport":
+			port = value
+		case "--to-ports":
+			toPort = true
+		case "-i", "-m", "--reject-with":
+		default:
+			return nil
+		}
 	}
-	return strings.Contains(line, "--match-set") && strings.Contains(line, "-j REJECT") &&
-		strings.Contains(line, "-p udp") && strings.Contains(line, "--dport 443")
-}
-
-// ClearRedirect removes this package's REDIRECT and QUIC REJECT rules. A
-// no-op when none exist; iptables itself is already guaranteed present
-// elsewhere in this project (Keenetic's own WAN masquerading needs it),
-// so unlike ipset there's no separate presence guard here --
-// clearOurRedirectRules already tolerates a listing failure by doing
-// nothing.
-func ClearRedirect(ctx context.Context) error {
-	clearOurRedirectRules(ctx)
-	clearOurRejectRules(ctx)
+	if !matches {
+		return nil
+	}
+	switch chain {
+	case "PREROUTING":
+		if target == "REDIRECT" && toPort && (proto == "tcp" || proto == "udp") {
+			return fields[1:]
+		}
+	case "FORWARD":
+		if target == "REJECT" && proto == "udp" && port == "443" {
+			return fields[1:]
+		}
+	}
 	return nil
 }
 
-// clearOurRedirectRules deletes every nat/PREROUTING rule that is ours
-// (see isOurRedirectRule), reading the live spec back with `-S` so the
-// `-D` matches byte-for-byte whatever is actually there.
-func clearOurRedirectRules(ctx context.Context) {
-	out, err := iptablesListNAT(ctx)
+// ClearRedirect removes this package's REDIRECT and QUIC REJECT rules.
+func ClearRedirect(ctx context.Context) error {
+	unlock, err := lockRules(ctx)
 	if err != nil {
-		return
+		return err
 	}
-	for _, line := range strings.Split(out, "\n") {
-		if !strings.HasPrefix(line, "-A PREROUTING ") || !isOurRedirectRule(line) {
-			continue
-		}
-		spec := strings.Fields(strings.TrimPrefix(line, "-A "))
-		_ = iptablesRun(ctx, append([]string{"-t", "nat", "-D"}, spec...)...)
-	}
+	defer unlock()
+	return clearRedirect(ctx, RedirectSetName)
 }
 
-// clearOurRejectRules deletes every filter/FORWARD rule that is ours (see
-// isOurRejectRule), reading the live spec back with `-S` like
-// clearOurRedirectRules. A string argument `iptables -S` wrapped in double
-// quotes (it does that for a comment holding anything beyond letters,
-// digits and a few punctuation marks) is unquoted first: execed directly,
-// with no shell in between, the quotes would become part of the value and
-// the delete would silently match nothing -- the bug internal/keenetic's
-// MSS clamp had (FW-01).
-func clearOurRejectRules(ctx context.Context) {
-	out, err := iptablesListFORWARD(ctx)
+func clearRedirect(ctx context.Context, name string) error {
+	// Attempt both even if one of the tables is unavailable.
+	return errors.Join(clearChain(ctx, name, "PREROUTING"), clearChain(ctx, name, "FORWARD"))
+}
+
+func clearChain(ctx context.Context, name, chain string) error {
+	list, del := iptablesListFORWARD, []string{"-D"}
+	if chain == "PREROUTING" {
+		list, del = iptablesListNAT, []string{"-t", "nat", "-D"}
+	}
+	out, err := list(ctx)
 	if err != nil {
-		return
+		return fmt.Errorf("listing %s: %w", chain, err)
 	}
-	for _, line := range strings.Split(out, "\n") {
-		if !strings.HasPrefix(line, "-A FORWARD ") || !isOurRejectRule(line) {
-			continue
-		}
-		fields := strings.Fields(strings.TrimPrefix(line, "-A "))
-		for i, f := range fields {
-			if len(f) >= 2 && f[0] == '"' && f[len(f)-1] == '"' {
-				fields[i] = f[1 : len(f)-1]
+	var errs []error
+	deleted := false
+	for line := range strings.SplitSeq(out, "\n") {
+		if spec := ownedRule(line, name, chain); spec != nil {
+			if err := iptablesRun(ctx, append(del, spec...)...); err != nil {
+				errs = append(errs, fmt.Errorf("deleting %s rule: %w", chain, err))
 			}
+			deleted = true
 		}
-		_ = iptablesRun(ctx, append([]string{"-D"}, fields...)...)
 	}
+	if !deleted || len(errs) != 0 {
+		return errors.Join(errs...)
+	}
+	out, err = list(ctx)
+	if err != nil {
+		return fmt.Errorf("verifying %s: %w", chain, err)
+	}
+	for line := range strings.SplitSeq(out, "\n") {
+		if ownedRule(line, name, chain) != nil {
+			return fmt.Errorf("rule for %s still present in %s", name, chain)
+		}
+	}
+	return nil
 }

@@ -87,6 +87,7 @@ curl -fsSL https://raw.githubusercontent.com/kuzzrus/keenetic-xray-go/main/serve
 - [Маршруты по сайтам](docs/routing.md)
 - [Защищённый DNS](docs/dns.md)
 - [Бот и сервер управления](docs/bot-control-design.md)
+- [Прямое подключение по MCP](docs/mcp.md) — локальный доступ, HTTPS через KeenDNS/CrazeDNS, подтверждение и откат операций. По умолчанию выключено.
 - [Как всё устроено](docs/architecture.md)
 - [Full и Mini](docs/full-vs-mini.md)
 

@@ -1254,6 +1254,45 @@ func TestProfileValidate_AmneziaWGJunk(t *testing.T) {
 	}
 }
 
+// A download stream without an address, or of another transport than XHTTP, is one
+// that xray loads and then panics on at the first connection.
+func TestProfileValidate_XHTTPDownloadStream(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		extra   string
+		wantErr string // "" = valid
+	}{
+		{"no download stream", `{"xmux":{"maxConcurrency":"16-32"}}`, ""},
+		{"a whole one", `{"downloadSettings":{"address":"d.example.com","port":443,"network":"xhttp","security":"tls"}}`, ""},
+		{"the old name of the transport, and method instead of network", `{"downloadSettings":{"address":"1.2.3.4","port":443,"method":"SplitHTTP"}}`, ""},
+		{"null is none", `{"downloadSettings":null}`, ""},
+		{"not an object is xray's to refuse", `{"downloadSettings":"nonsense"}`, ""},
+		{"no address", `{"downloadSettings":{"network":"xhttp","port":443}}`, "no address"},
+		{"an empty address", `{"downloadSettings":{"address":"","network":"xhttp","port":443}}`, "no address"},
+		{"no transport named: raw", `{"downloadSettings":{"address":"d.example.com","port":443}}`, "must be xhttp"},
+		{"another transport", `{"downloadSettings":{"address":"d.example.com","port":443,"network":"ws"}}`, "must be xhttp"},
+		{"method wins over network, as in xray", `{"downloadSettings":{"address":"d.example.com","network":"xhttp","method":"grpc"}}`, "must be xhttp"},
+		{"the one inside a nested extra is the one read", `{"extra":{"downloadSettings":{"port":443}},"downloadSettings":{"address":"d.example.com","network":"xhttp"}}`, "no address"},
+		{"and what stands beside a nested extra is not", `{"extra":{},"downloadSettings":{"port":443}}`, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := Profile{UUID: "a", Address: "x.example.com", Port: 443, Network: "xhttp", Security: "none", Path: "/x", XHTTPExtra: json.RawMessage(c.extra)}
+			err := p.Validate()
+			if c.wantErr == "" && err != nil {
+				t.Errorf("unexpected error: %v", err)
+			}
+			if c.wantErr != "" && (err == nil || !strings.Contains(err.Error(), c.wantErr)) {
+				t.Errorf("error = %v, want one about %q", err, c.wantErr)
+			}
+			// the blob only reaches xray with XHTTP
+			p.Network = "tcp"
+			if err := p.Validate(); err != nil {
+				t.Errorf("over tcp, where extra is not used: %v", err)
+			}
+		})
+	}
+}
+
 // The lengths in I1-I5 go to the fork as written, and it allocates the packet
 // for their sum at the first handshake: a negative one panics xray, a huge one
 // takes the router's memory. The rest of the notation is the fork's to refuse.

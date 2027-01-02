@@ -1,7 +1,9 @@
 package config
 
 import (
+	"cmp"
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -59,26 +61,80 @@ func (p *Profile) SuperliteLacks() string {
 		}
 		// `extra` can send the download through a second server of its own, and
 		// reaches xray as it is
-		var extra struct {
-			Download struct {
-				Security string `json:"security"`
-				TLS      struct {
-					ALPN json.RawMessage `json:"alpn"`
-					ECH  string          `json:"echConfigList"`
-				} `json:"tlsSettings"`
-			} `json:"downloadSettings"`
+		var download struct {
+			Security string `json:"security"`
+			TLS      struct {
+				ALPN json.RawMessage `json:"alpn"`
+				ECH  string          `json:"echConfigList"`
+			} `json:"tlsSettings"`
 		}
-		if json.Unmarshal(p.XHTTPExtra, &extra) != nil || !strings.EqualFold(extra.Download.Security, "tls") {
+		if json.Unmarshal(xhttpDownload(p.XHTTPExtra), &download) != nil || !strings.EqualFold(download.Security, "tls") {
 			return ""
 		}
-		if onlyH3(stringOrList(extra.Download.TLS.ALPN)) {
+		if onlyH3(stringOrList(download.TLS.ALPN)) {
 			return superliteNoH3
 		}
-		if strings.Contains(extra.Download.TLS.ECH, "://") {
+		if strings.Contains(download.TLS.ECH, "://") {
 			return SuperliteNoECH
 		}
 	}
 	return ""
+}
+
+// xhttpDownload is the "downloadSettings" that xray takes from a profile's
+// `extra`, nil when there is none: a stream of its own for the download half.
+// An `extra` may hold an "extra" again, and xray then reads that one and nothing
+// beside it but host, path and mode (SplitHTTPConfig.Build).
+func xhttpDownload(extra json.RawMessage) json.RawMessage {
+	var outer struct {
+		Extra    json.RawMessage `json:"extra"`
+		Download json.RawMessage `json:"downloadSettings"`
+	}
+	if json.Unmarshal(extra, &outer) != nil {
+		return nil
+	}
+	download := outer.Download
+	if outer.Extra != nil {
+		var inner struct {
+			Download json.RawMessage `json:"downloadSettings"`
+		}
+		if json.Unmarshal(outer.Extra, &inner) != nil {
+			return nil // not an object: xray refuses the config
+		}
+		download = inner.Download
+	}
+	if string(download) == "null" {
+		return nil
+	}
+	return download
+}
+
+// validateXHTTPDownload refuses a download stream that xray takes into its
+// config and then panics on, the whole process, at the first connection
+// (transport/internet/splithttp/dialer.go: `dest2 := *memory2.Destination //
+// just panic`, and the type assertion a few lines on): one without an address,
+// or one whose transport is not XHTTP -- which it is not when none is named,
+// the default being raw. `run -test` passes both. The rest of the stream is
+// xray's to refuse, which it does with an error.
+func validateXHTTPDownload(extra json.RawMessage) error {
+	var download struct {
+		Address string `json:"address"`
+		Method  string `json:"method"`
+		Network string `json:"network"`
+	}
+	raw := xhttpDownload(extra)
+	if raw == nil || json.Unmarshal(raw, &download) != nil {
+		return nil
+	}
+	if download.Address == "" {
+		return fmt.Errorf("xhttp_extra: downloadSettings has no address (xray crashes at the first connection)")
+	}
+	switch network := strings.ToLower(cmp.Or(download.Method, download.Network)); network {
+	case "xhttp", "splithttp":
+		return nil
+	default:
+		return fmt.Errorf("xhttp_extra: downloadSettings network is %q, must be xhttp (xray crashes at the first connection)", network)
+	}
 }
 
 // onlyH3 is xray's own rule for speaking XHTTP over HTTP/3: with anything else

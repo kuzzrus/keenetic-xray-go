@@ -226,6 +226,11 @@ func (p *Profile) validateVLESS() error {
 		if err := json.Unmarshal(p.XHTTPExtra, &obj); err != nil {
 			return fmt.Errorf("xhttp_extra must be a JSON object: %w", err)
 		}
+		if p.Network == "xhttp" { // nothing else puts it into the config
+			if err := validateXHTTPDownload(p.XHTTPExtra); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

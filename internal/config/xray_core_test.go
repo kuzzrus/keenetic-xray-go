@@ -254,6 +254,20 @@ func TestSuperliteLacks(t *testing.T) {
 			t.Errorf("downloadSettings %s: SuperliteLacks = %q, want %q", download, got, want)
 		}
 	}
+	// An "extra" inside `extra` is the one xray reads, and what stands beside it is not.
+	h3, h2 := `{"security":"tls","tlsSettings":{"alpn":["h3"]}}`, `{"security":"tls","tlsSettings":{"alpn":["h2"]}}`
+	for extra, want := range map[string]string{
+		`{"extra":{"downloadSettings":` + h3 + `}}`:                               superliteNoH3,
+		`{"extra":{"downloadSettings":` + h2 + `},"downloadSettings":` + h3 + `}`: "",
+		`{"extra":{},"downloadSettings":` + h3 + `}`:                              "",
+		`{"extra":null,"downloadSettings":` + h3 + `}`:                            "",
+		`{"downloadSettings":null}`:                                               "",
+	} {
+		p = Profile{Network: "xhttp", Security: "tls", XHTTPExtra: json.RawMessage(extra)}
+		if got := p.SuperliteLacks(); got != want {
+			t.Errorf("extra %s: SuperliteLacks = %q, want %q", extra, got, want)
+		}
+	}
 }
 
 func TestSuperliteBlocker(t *testing.T) {

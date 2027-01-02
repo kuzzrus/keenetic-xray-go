@@ -44,7 +44,6 @@ func TestReconcileSteps_NoRouterIsNoop(t *testing.T) {
 	})
 	reconcileWGTransport(ctx, nil, cfg, logf)
 	reconcileMSSClamp(ctx, cfg, logf)
-	reconcileSusanin(ctx, logf)
 	reconcileAdaptiveRoute(ctx, cfg, logf)
 	reconcileWatchdog(logf)
 }

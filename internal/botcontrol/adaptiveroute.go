@@ -11,39 +11,10 @@ import (
 	"time"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/adaptiveroute"
-	"github.com/kuzzrus/keenetic-xray-go/internal/addons"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/featuredeps"
 	"github.com/kuzzrus/keenetic-xray-go/internal/keenetic"
 )
-
-// susaninConfiguredFn reports whether the Phase 1 susanin addon
-// (internal/addons) is installed and has been configured with an
-// egress interface. addons.State has no dedicated "configured" field --
-// Detail is the only cross-package signal susaninAddon.Detect sets:
-// "egress <iface>" once configured, "не настроен -- ..." otherwise.
-// Used to refuse enabling adaptive routing while susanin's own,
-// conflicting REDIRECT/policy-routing dataplane is active -- same idea,
-// same conntrack table, see docs/HANDOFF-susanin.md.
-//
-// A package-level var (not a plain func), same convention as this
-// project's other exec-backed checks (keenetic.ndmcRun,
-// adaptiveroute.ipsetRun, ...): swapping it in a test is far simpler
-// than faking a full addons.Addon and mutating the real, shared,
-// process-global addons registry just to exercise adaptiveRouteOn's
-// refusal path.
-// SusaninConfigured is susaninConfiguredFn for the CLI's own `transport
-// adaptive on`, which used to print a warning where the bot refuses.
-func SusaninConfigured(ctx context.Context) bool { return susaninConfiguredFn(ctx) }
-
-var susaninConfiguredFn = func(ctx context.Context) bool {
-	a, ok := addons.Find("susanin")
-	if !ok {
-		return false
-	}
-	st := a.Detect(ctx)
-	return st.Installed && !strings.HasPrefix(st.Detail, "не настроен")
-}
 
 // adaptiveRouteLAN mirrors cmd/keenetic-xray/adaptiveroute.go's own
 // unexported helper of the same name: resolves the LAN interface (real
@@ -164,17 +135,8 @@ func (h *RouterHandler) adaptiveRouteShow(ctx context.Context) (string, error) {
 // adaptiveRouteOn is the one button of the bot's screen: adaptive routing with
 // everything that belongs to it (SwitchAdaptiveOn). It mirrors the CLI's own
 // adaptiveRouteOn (see cmd/keenetic-xray/adaptiveroute.go) -- the same
-// dependency-check, dependency-install, then dataplane bring-up sequence --
-// plus a guard the CLI only ever printed a warning about: refuse outright if
-// susanin (Phase 1, the same idea via a different, conflicting dataplane) is
-// currently configured. Checked before the ndmc-availability check: it's
-// a plain local addon-state read that doesn't need ndmc at all, so
-// there's no reason to make it wait behind (or hide behind a failure
-// of) a check it's logically independent from.
+// dependency checks, installation and setup.
 func (h *RouterHandler) adaptiveRouteOn(ctx context.Context) (string, error) {
-	if susaninConfiguredFn(ctx) {
-		return "", fmt.Errorf("аддон susanin настроен -- сначала отключите его (🧩 Дополнения → susanin), нельзя запускать оба одновременно (конфликтующий дата-плейн)")
-	}
 	if !keenetic.Available() {
 		return "", fmt.Errorf("ndmc не найден — адаптивная маршрутизация работает только на роутере Keenetic")
 	}

@@ -99,15 +99,27 @@ func wgTransportApply(cfg *config.Config) error {
 }
 
 func wgTransportOff(cfg *config.Config) error {
-	if keenetic.Available() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := keenetic.ClearWGTransport(ctx); err != nil {
-			fmt.Printf("предупреждение: не удалось убрать интерфейс: %v\n", err)
+	configured := ""
+	if cfg.WGTransport.Enabled {
+		configured = cfg.WGTransport.Iface
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	removed, err := keenetic.ClearUnusedWGTransport(ctx, configured, desiredRoutes(cfg.Routing))
+	if err != nil {
+		return err
+	}
+	if !cfg.WGTransport.Enabled {
+		if removed != "" {
+			fmt.Println("WG-транспорт выключен. Удалён оставшийся интерфейс", removed)
+		} else {
+			fmt.Println("WG-транспорт уже выключен")
 		}
+		return nil
 	}
 	cfg.WGTransport.Enabled = false
 	if err := cfg.Save(configPath()); err != nil {
+		cfg.WGTransport.Enabled = true
 		return err
 	}
 	fmt.Println("WG-транспорт выключен (интерфейс снят; xray перестраивается без wg-inbound)")

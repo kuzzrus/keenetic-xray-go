@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -559,7 +560,10 @@ type FailoverConfig struct {
 	CheckRetryDelaySeconds int `json:"check_retry_delay_seconds"`
 	SOCKSPort              int `json:"socks_port"`
 	HTTPPort               int `json:"http_port"`
-	PretestPort            int `json:"pretest_port"`
+	// Keep the numbers across a disable/enable cycle. Old configs enable both.
+	SOCKSDisabled bool `json:"socks_disabled,omitempty"`
+	HTTPDisabled  bool `json:"http_disabled,omitempty"`
+	PretestPort   int  `json:"pretest_port"`
 	// PrimaryStuckWarnHours: after this long carrying traffic on backup
 	// without primary recovering, the daemon pushes ONE advisory to the
 	// bot (the operator otherwise only learns it by opening /doctor).
@@ -809,12 +813,8 @@ func ValidRCIToken(s string) bool {
 	return true
 }
 
-// AdaptiveRouteConfig is Susanin Phase 2: native per-IP adaptive routing
-// (internal/classifier's conntrack-based detector feeding an iptables
-// REDIRECT rule, internal/adaptiveroute) riding whatever vless/naive
-// profile is already the live egress -- no second daemon, no DNS-routing
-// conflict, unlike the Phase 1 `susanin` addon this replaces for anyone
-// who turns it on. See docs/HANDOFF-susanin.md.
+// AdaptiveRouteConfig controls native per-IP routing through the live
+// outbound. The conntrack classifier feeds the REDIRECT rule.
 type AdaptiveRouteConfig struct {
 	Enabled bool `json:"enabled"`
 	Port    int  `json:"port,omitempty"` // xray dokodemo-door inbound port; 0 -> DefaultAdaptiveRoutePort
@@ -1322,11 +1322,7 @@ type Config struct {
 	// from ndmc; writes and other reads still use ndmc. Off by default.
 	RCI RCIConfig `json:"rci,omitempty"`
 
-	// AdaptiveRoute is Susanin Phase 2 -- see AdaptiveRouteConfig's own
-	// doc comment. Off by default; mutually exclusive with the Phase 1
-	// `susanin` addon (internal/addons), not enforced here (that addon
-	// is opkg-managed, outside this package's reach) but documented at
-	// both surfaces.
+	// AdaptiveRoute enables the built-in classifier. Off by default.
 	AdaptiveRoute AdaptiveRouteConfig `json:"adaptive_route,omitempty"`
 
 	// L7SNI is L7 hostname detection -- see L7SNIConfig's own doc
@@ -1980,6 +1976,12 @@ func (c *Config) validate(keep inactiveProfiles) error {
 // port can't actually collide with a TCP SOCKS/HTTP listener at the OS
 // level -- flagging that pair would be a false positive.
 func (c *Config) validatePorts() error {
+	if c.Failover.SOCKSDisabled && c.Failover.HTTPDisabled {
+		return fmt.Errorf("at least one of SOCKS5 and HTTP must stay enabled for tunnel checks")
+	}
+	if c.Proxy0.Enabled && c.Proxy0Port() == 0 {
+		return fmt.Errorf("%s requires an enabled %s inbound", c.Proxy0.IfaceName(), c.Proxy0.ProtoName())
+	}
 	for name, v := range map[string]int{
 		"failover.socks_port":   c.Failover.SOCKSPort,
 		"failover.http_port":    c.Failover.HTTPPort,
@@ -2061,13 +2063,39 @@ func (t TunTransportConfig) validate() error {
 	return nil
 }
 
-// Proxy0Port is the local inbound port Keenetic's Proxy0 should be
-// pointed at, chosen to match Proxy0.Protocol.
+// The generator omits an inbound when passed zero.
+func (f FailoverConfig) SOCKSInbound() int {
+	if f.SOCKSDisabled {
+		return 0
+	}
+	return f.SOCKSPort
+}
+
+func (f FailoverConfig) HTTPInbound() int {
+	if f.HTTPDisabled {
+		return 0
+	}
+	return f.HTTPPort
+}
+
+// LocalProxy is the live tunnel endpoint for probes and downloads. Isolated
+// pretests have their own short-lived SOCKS proxy on a separate port.
+func (f FailoverConfig) LocalProxy() *url.URL {
+	if p := f.SOCKSInbound(); p > 0 {
+		return &url.URL{Scheme: "socks5h", Host: fmt.Sprintf("127.0.0.1:%d", p)}
+	}
+	if p := f.HTTPInbound(); p > 0 {
+		return &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", p)}
+	}
+	return nil
+}
+
+// Proxy0Port is the port for Proxy0.Protocol, or zero when disabled.
 func (c *Config) Proxy0Port() int {
 	if c.Proxy0.Protocol == "http" {
-		return c.Failover.HTTPPort
+		return c.Failover.HTTPInbound()
 	}
-	return c.Failover.SOCKSPort
+	return c.Failover.SOCKSInbound()
 }
 
 // Primary returns the currently-selected primary profile, or nil if unset.

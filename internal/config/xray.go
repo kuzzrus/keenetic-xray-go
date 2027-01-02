@@ -56,7 +56,7 @@ type XrayConfigOptions struct {
 
 	// Transparent, when set, adds a `dokodemo-door` inbound for
 	// REDIRECT-based transparent proxying -- adaptive per-IP routing
-	// (Susanin Phase 2, see docs/HANDOFF-susanin.md) points an iptables
+	// points an iptables
 	// REDIRECT rule at this port for destinations its own classifier has
 	// confirmed are blocked, so that traffic rides whatever vless/naive
 	// profile is currently the live outbound below, same as every other

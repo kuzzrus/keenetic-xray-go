@@ -122,7 +122,11 @@ func proxy0Set(cfg *config.Config, args []string) error {
 
 	// A changed interface leaves the old one still pointing at the local
 	// inbound -- bring it down first so traffic isn't split across both.
-	if old.Interface != cfg.Proxy0.Interface && cfg.Proxy0.Enabled {
+	if old.IfaceName() != cfg.Proxy0.IfaceName() && old.Enabled {
+		if err := keenetic.CheckInterfaceUnused(ctx, old.IfaceName(), desiredRoutes(cfg.Routing)); err != nil {
+			cfg.Proxy0 = old
+			return err
+		}
 		if err := keenetic.DisableProxy0(ctx, old.Interface); err != nil {
 			fmt.Printf("warning: could not bring the previous interface %s down: %v\n", old.IfaceName(), err)
 		} else {
@@ -188,12 +192,13 @@ func applyMSSClamp(cfg *config.Config, logf func(string, ...any)) {
 }
 
 func proxy0Off(cfg *config.Config) error {
-	if keenetic.Available() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := keenetic.DisableProxy0(ctx, cfg.Proxy0.Interface); err != nil {
-			return err
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := keenetic.CheckInterfaceUnused(ctx, cfg.Proxy0.IfaceName(), desiredRoutes(cfg.Routing)); err != nil {
+		return err
+	}
+	if err := keenetic.DisableProxy0(ctx, cfg.Proxy0.Interface); err != nil {
+		return err
 	}
 	cfg.Proxy0.Enabled = false
 	if err := cfg.Save(configPath()); err != nil {

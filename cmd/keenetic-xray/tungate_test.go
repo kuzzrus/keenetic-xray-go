@@ -44,7 +44,7 @@ func TestGateProbeOptions(t *testing.T) {
 	cfg := config.Default()
 	cfg.Failover.SOCKSPort = 10081
 	opts, ok := gateProbeOptions(cfg)
-	if !ok || opts.SOCKSAddr != "127.0.0.1:10081" || opts.URL != cfg.Failover.HealthCheckURL || opts.Retries != 0 || opts.Timeout != tunGateProbeTimeout {
+	if !ok || opts.Proxy.Host != "127.0.0.1:10081" || opts.URL != cfg.Failover.HealthCheckURL || opts.Retries != 0 || opts.Timeout != tunGateProbeTimeout {
 		t.Fatalf("defaults: %+v, %v", opts, ok)
 	}
 

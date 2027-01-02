@@ -39,7 +39,7 @@ type Paths struct {
 type realActions struct {
 	paths Paths
 	cfg   *config.Config
-	socks string // "127.0.0.1:<SOCKSPort>", precomputed once
+	proxy *url.URL // live probe endpoint, refreshed on config reload
 
 	prod    *xrayctl.Supervisor
 	pretest *xrayctl.Supervisor
@@ -164,7 +164,7 @@ func newRealActions(paths Paths, cfg *config.Config) *realActions {
 	return &realActions{
 		paths: paths,
 		cfg:   cfg,
-		socks: fmt.Sprintf("127.0.0.1:%d", cfg.Failover.SOCKSPort),
+		proxy: cfg.Failover.LocalProxy(),
 		prod: &xrayctl.Supervisor{
 			BinaryPath: paths.XrayBinary,
 			ConfigPath: paths.ProductionConfig,
@@ -190,7 +190,7 @@ func (a *realActions) ProbeLive(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, a.probeTimeout())
 	defer cancel()
 	start := time.Now()
-	err := xrayctl.Probe(ctx, a.probeOptions(a.socks))
+	err := xrayctl.Probe(ctx, a.probeOptions(a.proxy))
 	a.recordProbe(probeResult(true, start, err))
 	xrayctl.NoteLiveProbe(err)
 	return err
@@ -202,7 +202,7 @@ func (a *realActions) ProbeBoth(ctx context.Context) (live, isolated error) {
 	ctx, cancel := context.WithTimeout(ctx, a.probeTimeout())
 	defer cancel()
 	start := time.Now()
-	pretest := a.probeOptions(fmt.Sprintf("127.0.0.1:%d", a.cfg.Failover.PretestPort))
+	pretest := a.probeOptions(&url.URL{Scheme: "socks5h", Host: fmt.Sprintf("127.0.0.1:%d", a.cfg.Failover.PretestPort)})
 	var isolatedResult ProbeResult
 	done := make(chan struct{})
 	go func() {
@@ -210,7 +210,7 @@ func (a *realActions) ProbeBoth(ctx context.Context) (live, isolated error) {
 		isolated = xrayctl.Probe(ctx, pretest)
 		isolatedResult = probeResult(false, start, isolated)
 	}()
-	live = xrayctl.Probe(ctx, a.probeOptions(a.socks))
+	live = xrayctl.Probe(ctx, a.probeOptions(a.proxy))
 	liveResult := probeResult(true, start, live)
 	xrayctl.NoteLiveProbe(live)
 	<-done
@@ -290,11 +290,11 @@ func classifyProbeErr(err error) string {
 }
 
 // probeOptions builds the shared probe configuration (URL + fallbacks +
-// retries, from cfg.Failover) for a given SOCKS address -- the live and
+// retries, from cfg.Failover) for a given proxy -- the live and
 // isolated-pretest probes differ only in which local inbound they hit.
-func (a *realActions) probeOptions(socksAddr string) xrayctl.ProbeOptions {
+func (a *realActions) probeOptions(proxy *url.URL) xrayctl.ProbeOptions {
 	return xrayctl.ProbeOptions{
-		SOCKSAddr:    socksAddr,
+		Proxy:        proxy,
 		URL:          a.cfg.Failover.HealthCheckURL,
 		FallbackURLs: a.cfg.Failover.HealthCheckFallbackURLs,
 		Retries:      a.cfg.Failover.CheckRetries,
@@ -497,6 +497,9 @@ func (a *realActions) SwitchLiveTo(ctx context.Context, role Role) error {
 // rebound xray to loopback, and Proxy0 got "connection refused". When
 // the router can't answer, the last decision stands.
 func (a *realActions) lanInbound(ctx context.Context) bool {
+	if a.cfg.Proxy0Port() == 0 {
+		return false
+	}
 	if a.cfg.Proxy0.Enabled || a.cfg.WGTransport.Enabled {
 		return true
 	}
@@ -598,7 +601,7 @@ func wgInboundOpts(cfg *config.Config) *config.WGInboundOptions {
 }
 
 // transparentInboundOpts returns the dokodemo-door inbound opts when
-// Susanin Phase 2 adaptive routing (cfg.AdaptiveRoute) is on, nil
+// native adaptive routing (cfg.AdaptiveRoute) is on, nil
 // otherwise. Never set for the isolated pretest instance, same as WG.
 func transparentInboundOpts(cfg *config.Config) *config.TransparentOptions {
 	if !cfg.AdaptiveRoute.Enabled {
@@ -1020,8 +1023,7 @@ func (d *Daemon) ForceSwitch(ctx context.Context, role Role) error {
 // contract didn't need to change, since it was always written to accept
 // an independent fresh in the first place. Two derived fields that are
 // otherwise only computed at startup get refreshed too:
-// realActions.socks (the SOCKS address ProbeLive/ProbeBoth dial,
-// cached from Failover.SOCKSPort) and Machine's own copy of the tunable
+// realActions.proxy (the local proxy ProbeLive/ProbeBoth use) and Machine's own copy of the tunable
 // failure/recovery counts. Then, as long as a primary is configured
 // (Run refuses to start at all without one, so this is really just
 // guarding against the config having been cleared out from under a
@@ -1066,7 +1068,7 @@ func (d *Daemon) ReloadConfig(ctx context.Context, fresh *config.Config) bool {
 		if d.cfg.TunTransport != tunBefore {
 			d.actions.tunTrippedAt.Store(0) // an operator's change of the transport is a fresh attempt
 		}
-		d.actions.socks = fmt.Sprintf("127.0.0.1:%d", d.cfg.Failover.SOCKSPort)
+		d.actions.proxy = d.cfg.Failover.LocalProxy()
 		d.machine.cfg = failoverConfig(d.cfg.Failover)
 		// FAIL-01: d.machine.cfg above already picked up a changed
 		// CheckIntervalSeconds, but the health-check ticker keeps firing

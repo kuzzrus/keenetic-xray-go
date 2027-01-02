@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 )
@@ -15,8 +16,8 @@ import (
 // several URLs and retry each -- so one rate-limited/flaky endpoint or
 // one sub-second blip doesn't by itself read as "primary is down".
 type ProbeOptions struct {
-	SOCKSAddr string // e.g. "127.0.0.1:1080"
-	URL       string // primary health-check target, e.g. https://www.gstatic.com/generate_204
+	Proxy *url.URL // Local SOCKS5 or HTTP proxy. Never probe directly.
+	URL   string   // primary health-check target, e.g. https://www.gstatic.com/generate_204
 
 	// FallbackURLs are asked in order, each when the one before it has failed
 	// or is taking its time (see Probe) -- insurance against one target being
@@ -33,7 +34,7 @@ type ProbeOptions struct {
 }
 
 // Probe reports whether at least one configured URL answered a non-error
-// HTTP GET through the SOCKS5 proxy at SOCKSAddr, within Retries+1
+// HTTP GET through Proxy, within Retries+1
 // attempts each. This is the only supported health check: a bare ICMP
 // ping or a raw TCP connect to the VLESS server wouldn't prove the
 // VLESS/TLS/auth path actually works, and ICMP is often filtered
@@ -69,7 +70,7 @@ func Probe(ctx context.Context, opts ProbeOptions) error {
 		urls, overdue = urls[1:], nil
 		waiting++
 		go func() {
-			answered <- probeWithRetries(ctx, opts.SOCKSAddr, u, opts.Timeout, opts.Retries, opts.RetryDelay)
+			answered <- probeWithRetries(ctx, opts.Proxy, u, opts.Timeout, opts.Retries, opts.RetryDelay)
 		}()
 		if len(urls) > 0 && share > 0 {
 			overdue = time.After(share)
@@ -96,10 +97,10 @@ func Probe(ctx context.Context, opts ProbeOptions) error {
 
 // probeWithRetries attempts one URL up to retries+1 times, waiting
 // retryDelay between attempts.
-func probeWithRetries(ctx context.Context, socksAddr, url string, timeout time.Duration, retries int, retryDelay time.Duration) error {
+func probeWithRetries(ctx context.Context, proxy *url.URL, target string, timeout time.Duration, retries int, retryDelay time.Duration) error {
 	var err error
 	for attempt := 0; ; attempt++ {
-		if err = probeOnce(ctx, socksAddr, url, timeout); err == nil {
+		if err = probeOnce(ctx, proxy, target, timeout); err == nil {
 			return nil
 		}
 		if attempt >= retries {
@@ -119,8 +120,7 @@ func probeWithRetries(ctx context.Context, socksAddr, url string, timeout time.D
 // say) -- belt and suspenders, not the primary fix.
 const probeIdleConnTimeout = 10 * time.Second
 
-// probeOnce performs a single HTTP GET to url through the SOCKS5 proxy
-// at socksAddr and reports whether it got back a non-error response.
+// probeOnce performs a single HTTP GET through the requested proxy and reports whether it got back a non-error response.
 //
 // FAIL-03: a fresh http.Transport used to be created here on every call
 // with no IdleConnTimeout set (the zero value means "never expires") and
@@ -137,29 +137,43 @@ const probeIdleConnTimeout = 10 * time.Second
 // goes on with a dial that nobody waits for any more, and a TLS handshake that
 // hangs has no end. The context it hands to DialContext does not end with the
 // request, so dialSOCKS5 gets one that ends with this call.
-func probeOnce(ctx context.Context, socksAddr, url string, timeout time.Duration) error {
+func probeOnce(ctx context.Context, proxy *url.URL, target string, timeout time.Duration) error {
 	call, end := context.WithCancel(context.Background())
 	defer end()
-	client := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			IdleConnTimeout: probeIdleConnTimeout,
-			DialContext: func(_ context.Context, network, addr string) (net.Conn, error) {
-				host, portStr, err := net.SplitHostPort(addr)
-				if err != nil {
-					return nil, fmt.Errorf("splitting dial address %q: %w", addr, err)
-				}
-				port, err := strconv.Atoi(portStr)
-				if err != nil {
-					return nil, fmt.Errorf("invalid port in dial address %q: %w", addr, err)
-				}
-				return dialSOCKS5(call, socksAddr, host, port)
-			},
-		},
+	if proxy == nil || proxy.Host == "" {
+		return fmt.Errorf("missing tunnel proxy")
 	}
+	tr := &http.Transport{IdleConnTimeout: probeIdleConnTimeout, TLSHandshakeTimeout: timeout}
+	switch proxy.Scheme {
+	case "http":
+		tr.Proxy = http.ProxyURL(proxy)
+		tr.DialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(call, network, addr)
+			if err == nil {
+				// Also interrupt a stalled CONNECT when another target wins.
+				context.AfterFunc(call, func() { _ = conn.Close() })
+			}
+			return conn, err
+		}
+	case "socks5h":
+		tr.DialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
+			host, portStr, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, fmt.Errorf("splitting dial address %q: %w", addr, err)
+			}
+			port, err := strconv.Atoi(portStr)
+			if err != nil {
+				return nil, fmt.Errorf("invalid port in dial address %q: %w", addr, err)
+			}
+			return dialSOCKS5(call, proxy.Host, host, port)
+		}
+	default:
+		return fmt.Errorf("unsupported tunnel proxy scheme %q", proxy.Scheme)
+	}
+	client := &http.Client{Timeout: timeout, Transport: tr}
 	defer client.CloseIdleConnections()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
 		return fmt.Errorf("building probe request: %w", err)
 	}

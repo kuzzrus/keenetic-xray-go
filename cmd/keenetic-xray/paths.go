@@ -79,7 +79,7 @@ func autoRollbackNoticePath() string {
 	return envOr("KEENETIC_XRAY_AUTOROLLBACK_NOTICE", logDir()+"/auto-rollback-notice.json")
 }
 
-// adaptiveRouteStatePath is where Susanin Phase 2's classifier persists
+// adaptiveRouteStatePath is where the adaptive classifier persists
 // its test/ok/cooldown state (internal/classifier.SaveState/LoadState)
 // across restarts.
 func adaptiveRouteStatePath() string {

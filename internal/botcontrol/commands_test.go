@@ -196,7 +196,8 @@ func TestRouterHandler_UnknownAction(t *testing.T) {
 
 // newTestDaemon builds a failover.Daemon backed by the re-exec'd test
 // binary as a stand-in xray process (see TestMain), started via Run in a
-// background goroutine. Returns the daemon and a cleanup func.
+// background goroutine. Wait for the child to exit before go test removes
+// the executable. On Windows a running child keeps the test binary locked.
 func newTestDaemon(t *testing.T) *failover.Daemon {
 	t.Helper()
 	dir := t.TempDir()
@@ -215,8 +216,16 @@ func newTestDaemon(t *testing.T) *failover.Daemon {
 	d := failover.NewDaemon(paths, cfg)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go func() { _ = d.Run(ctx) }()
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+			t.Error("test daemon did not stop")
+		}
+	})
+	go func() { defer close(done); _ = d.Run(ctx) }()
 
 	// Give Run a moment to reach its select loop before returning --
 	// State/ForceSwitch would otherwise just block until it does anyway,
@@ -536,15 +545,18 @@ func TestRouterHandler_WGTransport_WithoutNdmc(t *testing.T) {
 		t.Errorf("wg_show output = %q", out)
 	}
 
-	// on requires ndmc; off just flips the flag + saves.
+	// Even a disabled transport may have left a marked interface.
 	if _, err := h.Handle(context.Background(), Command{Action: ActionWGTransportOn}); err == nil {
 		t.Error("wg_on should error without ndmc")
 	}
-	if _, err := h.Handle(context.Background(), Command{Action: ActionWGTransportOff}); err != nil {
-		t.Fatalf("wg_off: %v", err)
+	if _, err := h.Handle(context.Background(), Command{Action: ActionWGTransportOff}); err == nil {
+		t.Fatal("wg_off skipped the check for an orphaned interface")
 	}
-	if saved, _ := config.Load(h.ConfigPath); saved.WGTransport.Enabled {
-		t.Error("wg_off left WGTransport.Enabled true")
+	h.Config.WGTransport.Enabled = true
+	for _, action := range []string{ActionWGTransportOff, "wg_off"} {
+		if _, err := h.Handle(t.Context(), Command{Action: action}); err == nil || !h.Config.WGTransport.Enabled {
+			t.Errorf("%s proceeded without checking the router", action)
+		}
 	}
 }
 
@@ -569,23 +581,22 @@ func TestRouterHandler_TunTransport_WithoutNdmc(t *testing.T) {
 		t.Error("a refused tun_on left the transport enabled")
 	}
 
-	// off flips the flag, releases the pinned interface, saves -- and says
-	// which route lists were pointing at the interface it just released.
+	// Refuse before releasing an interface that an active list still needs.
 	h.Config.TunTransport = config.TunTransportConfig{Enabled: true, Iface: "OpkgTun0", MTU: 1400}
 	h.Config.Routing.Lists = []config.RouteList{{Name: "yt", Interface: "OpkgTun0", Entries: []string{"youtube.com"}}}
-	out, err = h.Handle(context.Background(), Command{Action: ActionTunTransportOff})
-	if err != nil {
-		t.Fatalf("tun_off: %v", err)
+	if err := h.Config.Save(h.ConfigPath); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(out, "«yt»") || !strings.Contains(out, "OpkgTun0") {
-		t.Errorf("tun_off did not warn about the list still aimed at the interface: %q", out)
+	_, err = h.Handle(context.Background(), Command{Action: ActionTunTransportOff})
+	if err == nil || !strings.Contains(err.Error(), "«yt»") || !strings.Contains(err.Error(), "OpkgTun0") {
+		t.Fatalf("tun_off did not protect active list: %v", err)
 	}
 	saved, err := config.Load(h.ConfigPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if saved.TunTransport.Enabled || saved.TunTransport.Iface != "" || saved.TunTransport.MTU != 1400 {
-		t.Errorf("saved TunTransport = %+v, want disabled, interface freed, MTU kept", saved.TunTransport)
+	if !saved.TunTransport.Enabled || saved.TunTransport.Iface != "OpkgTun0" || saved.TunTransport != h.Config.TunTransport {
+		t.Errorf("blocked action changed TunTransport: %+v", saved.TunTransport)
 	}
 }
 
@@ -801,24 +812,6 @@ func TestRouterHandler_AdaptiveRouteSetCheck(t *testing.T) {
 		if _, err := h.Handle(context.Background(), Command{Action: ActionAdaptiveRouteSetCheck, Args: args}); err == nil {
 			t.Errorf("adrt_check with args=%v should have errored", args)
 		}
-	}
-}
-
-func TestRouterHandler_AdaptiveRouteOn_RefusesWhenSusaninConfigured(t *testing.T) {
-	orig := susaninConfiguredFn
-	t.Cleanup(func() { susaninConfiguredFn = orig })
-	susaninConfiguredFn = func(context.Context) bool { return true }
-
-	h := &RouterHandler{Config: config.Default(), ConfigPath: filepath.Join(t.TempDir(), "c.json")}
-	_, err := h.Handle(context.Background(), Command{Action: ActionAdaptiveRouteOn})
-	if err == nil {
-		t.Fatal("adrt_on should refuse when susanin is configured")
-	}
-	if !strings.Contains(err.Error(), "susanin") {
-		t.Errorf("error = %v, want it to mention susanin", err)
-	}
-	if h.Config.AdaptiveRoute.Enabled {
-		t.Error("adrt_on must not have enabled adaptive routing")
 	}
 }
 
@@ -2071,9 +2064,9 @@ func TestRouterHandler_Diag(t *testing.T) {
 // TestSelfUpdateFetch_Ladder: the chain downloads install.sh as is, then
 // over IPv4 with a small TLS ClientHello, then through the router's own
 // tunnel -- and hands install.sh that tunnel for its own fetches. With no
-// SOCKS port, the tunnel step and the env are left out.
+// local proxy, the tunnel step and the env are left out.
 func TestSelfUpdateFetch_Ladder(t *testing.T) {
-	fetch, env := selfUpdateFetch("https://example.invalid/install.sh", "/tmp/x.sh", 1080, "")
+	fetch, env := selfUpdateFetch("https://example.invalid/install.sh", "/tmp/x.sh", config.Default().Failover.LocalProxy(), "")
 	for _, want := range []string{
 		"curl -fsSL --connect-timeout 10 --max-time 60 https://example.invalid/install.sh -o /tmp/x.sh",
 		"-4 --curves X25519 https://example.invalid/install.sh",
@@ -2095,9 +2088,15 @@ func TestSelfUpdateFetch_Ladder(t *testing.T) {
 		}
 	}
 
-	fetch, env = selfUpdateFetch("https://example.invalid/install.sh", "/tmp/x.sh", 0, "")
+	f := config.Default().Failover
+	f.SOCKSDisabled = true
+	fetch, env = selfUpdateFetch("https://example.invalid/install.sh", "/tmp/x.sh", f.LocalProxy(), "")
+	if !strings.Contains(fetch, "--proxy http://127.0.0.1:1081 ") || strings.Contains(fetch, "socks5") || env != "KEENETIC_XRAY_FETCH_PROXY=http://127.0.0.1:1081 " {
+		t.Errorf("HTTP-only: fetch %q, env %q", fetch, env)
+	}
+	fetch, env = selfUpdateFetch("https://example.invalid/install.sh", "/tmp/x.sh", nil, "")
 	if strings.Contains(fetch, "--proxy") || env != "" || strings.Count(fetch, " || ") != 1 {
-		t.Errorf("without a SOCKS port: fetch %q, env %q", fetch, env)
+		t.Errorf("without a proxy: fetch %q, env %q", fetch, env)
 	}
 }
 

@@ -3,9 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
-	"net"
+	"net/url"
 	"os"
-	"strconv"
 	"strings"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
@@ -13,15 +12,15 @@ import (
 	"github.com/kuzzrus/keenetic-xray-go/internal/selfupdate"
 )
 
-// The router's own tunnel -- the production xray's local SOCKS inbound --
+// The router's own tunnel -- the production xray's active local proxy --
 // is internal/netfetch's last way out for this binary's downloads:
-// xray-core, naive and susanin updates, presets, the RU range list,
+// xray-core and naive updates, presets, the RU range list,
 // subscriptions, the rollback .ipk. The port is read from the config on
 // every use, since a bot action can change it; on a first install no
 // xray runs yet, and that step just fails fast. cmdDaemon points Logf at
 // daemon.log; the CLI prints to stderr.
 func init() {
-	netfetch.TunnelSOCKS = tunnelSOCKS
+	netfetch.TunnelProxy = tunnelProxy
 	netfetch.Logf = func(format string, args ...any) {
 		fmt.Fprintf(os.Stderr, format+"\n", args...)
 	}
@@ -72,10 +71,10 @@ func cmdSHA256(args []string) error {
 	return nil
 }
 
-func tunnelSOCKS() string {
+func tunnelProxy() *url.URL {
 	cfg, err := config.Load(configPath())
-	if err != nil || cfg.Failover.SOCKSPort <= 0 {
-		return ""
+	if err != nil {
+		return nil
 	}
-	return net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Failover.SOCKSPort))
+	return cfg.Failover.LocalProxy()
 }

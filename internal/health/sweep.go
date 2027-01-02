@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
@@ -27,7 +28,7 @@ type Sweeper struct {
 	XHTTPMode  string               // config.Config.XHTTPMode passthrough
 	Env        []string             // extra env for the child (nil inherits)
 	Stderr     io.Writer            // child stderr sink; nil discards
-	Probe      xrayctl.ProbeOptions // URL/fallbacks/timeout; SOCKSAddr is filled per run
+	Probe      xrayctl.ProbeOptions // URL/fallbacks/timeout; Proxy is filled per run
 	Log        func(format string, a ...any)
 
 	// Seams for tests.
@@ -153,7 +154,7 @@ func (s *Sweeper) probeProfile(ctx context.Context, p config.Profile, key string
 	defer stop()
 
 	opts := s.Probe
-	opts.SOCKSAddr = net.JoinHostPort("127.0.0.1", strconv.Itoa(s.Port))
+	opts.Proxy = &url.URL{Scheme: "socks5h", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(s.Port))}
 	if opts.Retries < 3 {
 		opts.Retries = 3 // one lost handshake is not a dead server
 	}

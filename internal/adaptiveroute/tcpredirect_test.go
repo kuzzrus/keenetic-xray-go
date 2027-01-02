@@ -11,12 +11,12 @@ import (
 // redirected. That is the TCP rules: not the QUIC REJECT, which a router may be
 // unable to hold, and not "no" where the rules could not be read.
 func TestTCPRedirect(t *testing.T) {
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0"}}
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0"}}
 	ctx := context.Background()
 
 	// The rules are there; the REJECT is not, and this process was never told
 	// that the router cannot have one.
-	fakeSystemWithForward(t, natDumpFor("susanin_ok", 12345, "br0"), "-P FORWARD ACCEPT\n", true, nil)
+	fakeSystemWithForward(t, natDumpFor("keenetic_xray_adaptive", 12345, "br0"), "-P FORWARD ACCEPT\n", true, nil)
 	if RedirectInPlace(ctx, opts) {
 		t.Fatal("the drift check is expected to want the REJECT here: the test is of what sets the two apart")
 	}
@@ -31,26 +31,26 @@ func TestTCPRedirect(t *testing.T) {
 	}
 
 	// Half of them is not the redirect.
-	half := "-A PREROUTING -i br0 -p tcp -m set --match-set susanin_ok dst --dport 80 -j REDIRECT --to-ports 12345\n"
+	half := "-A PREROUTING -i br0 -p tcp -m set --match-set keenetic_xray_adaptive dst --dport 80 -j REDIRECT --to-ports 12345\n"
 	fakeSystemWithForward(t, half, "-P FORWARD ACCEPT\n", true, nil)
 	if in, err := TCPRedirect(ctx, opts); in || err != nil {
 		t.Errorf("TCPRedirect = %v, %v; want no: tcp/443 is not redirected", in, err)
 	}
 
 	// On another interface is not on this one.
-	fakeSystemWithForward(t, natDumpFor("susanin_ok", 12345, "br1"), "-P FORWARD ACCEPT\n", true, nil)
+	fakeSystemWithForward(t, natDumpFor("keenetic_xray_adaptive", 12345, "br1"), "-P FORWARD ACCEPT\n", true, nil)
 	if in, err := TCPRedirect(ctx, opts); in || err != nil {
 		t.Errorf("TCPRedirect = %v, %v; want no: the rules are for br1", in, err)
 	}
 
 	// A rule for other ports is not the rule, though it begins the same.
 	for what, dump := range map[string]string{
-		"other ports of the site": strings.NewReplacer("--dport 80 ", "--dport 8080 ", "--dport 443 ", "--dport 4430 ").Replace(natDumpFor("susanin_ok", 12345, "br0")),
-		"another port of ours":    natDumpFor("susanin_ok", 123456, "br0"),
-		"another set":             natDumpFor("susanin_ok2", 12345, "br0"),
+		"other ports of the site": strings.NewReplacer("--dport 80 ", "--dport 8080 ", "--dport 443 ", "--dport 4430 ").Replace(natDumpFor("keenetic_xray_adaptive", 12345, "br0")),
+		"another port of ours":    natDumpFor("keenetic_xray_adaptive", 123456, "br0"),
+		"another set":             natDumpFor("keenetic_xray_adaptive2", 12345, "br0"),
 		// An option with a "!" before it says the opposite of the option.
-		"every interface but this one": strings.ReplaceAll(natDumpFor("susanin_ok", 12345, "br0"), "-i br0 ", "! -i br0 "),
-		"every address but the set's":  strings.ReplaceAll(natDumpFor("susanin_ok", 12345, "br0"), "--match-set susanin_ok dst", "! --match-set susanin_ok dst"),
+		"every interface but this one": strings.ReplaceAll(natDumpFor("keenetic_xray_adaptive", 12345, "br0"), "-i br0 ", "! -i br0 "),
+		"every address but the set's":  strings.ReplaceAll(natDumpFor("keenetic_xray_adaptive", 12345, "br0"), "--match-set keenetic_xray_adaptive dst", "! --match-set keenetic_xray_adaptive dst"),
 	} {
 		fakeSystemWithForward(t, dump, "-P FORWARD ACCEPT\n", true, nil)
 		if in, err := TCPRedirect(ctx, opts); in || err != nil {

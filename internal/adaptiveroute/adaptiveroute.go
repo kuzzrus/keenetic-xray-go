@@ -1,4 +1,4 @@
-// Package adaptiveroute is the dataplane half of Susanin Phase 2 (see
+// Package adaptiveroute is the native adaptive routing dataplane (see
 // docs/HANDOFF-susanin.md and internal/config.TransparentOptions): an
 // ipset holding IPs this project's own classifier has confirmed are
 // blocked, and two iptables rules per LAN interface that act on any

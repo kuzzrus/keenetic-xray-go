@@ -366,20 +366,34 @@ silently writing an entry nothing will read. `📜 Лог` shows
 an empty log means the watchdog has never had to step in. All four are
 also `/watchdog <router> show|enable|disable|log` as text commands.
 
-`⚙️ Порты и транспорт` (`ptm:`) opens a screen, not a dialog straight
-away, since it now covers three things:
+`⚙️ Порты и транспорт` (`ptm:`) opens the ports and transport screen.
 
 - `✏️ Порты SOCKS/HTTP` (`ptwiz:`) -- the one-step wizard (`wizPorts`,
   same shape as the 🔗 Источники dialogs): paste two numbers separated
   by a space, `SOCKS HTTP`. Applied via `set_ports`.
-- `SOCKS5` / `HTTP` (`ptpr:<id>:<proto>`) -- which local inbound the
-  Keenetic Proxy interface is pointed at. xray always listens on both;
-  this only moves the router side. Applied via `proxy0_config`
+- `SOCKS5` / `HTTP` on and off (`ptin:<id>:<proto>:<on|off>`) call
+  `set_inbound`. The router keeps the port number and omits the disabled
+  listener from the live xray config. Both default to enabled. Leave one
+  available for tunnel probes and downloads. With SOCKS5 off these use HTTP.
+- The WG buttons also appear directly on this screen. The server sends
+  `wg_off_checked` so an older agent cannot perform an unchecked removal.
+  New agents check both this command and legacy `wg_off` against configured
+  lists, the router's routes and connection policies.
+  The same version check protects explicit Proxy and TUN shutdowns
+  (`proxy0_off_checked`, `tun_off_checked`). Their route and policy checks
+  run before changing the router or the saved config. A repeated WG or
+  TUN shutdown checks for a leftover marked interface even when disabled.
+  It removes only an unused interface owned by this application. If an
+  agent does not recognize a protected command, the bot asks the operator
+  to update it and does not send an unchecked command.
+- `Proxy → SOCKS5` / `Proxy → HTTP` (`ptpr:<id>:<proto>`) select an enabled
+  inbound for the Keenetic Proxy interface. Applied via `proxy0_config`
   (`args = [proto, ""]`).
 - `✏️ Интерфейс Keenetic` (`ptif:`) -- a one-step wizard (`wizProxyIface`)
   for the interface name (`Proxy0` default, or `Proxy1`, `Proxy2`, …),
-  validated by `config.ValidProxyIface`. Applied via `proxy0_config`
-  (`args = ["", iface]`).
+  validated by `config.ValidProxyIface`. Applied via `proxy0_config_checked`
+  (`args = ["", iface]`). Moving an active Proxy first checks that the
+  old interface can safely be brought down.
 
 `proxy0_config` saves the change and, if Proxy0 is already on, re-points
 it immediately -- bringing the previous interface down first when that
@@ -540,7 +554,7 @@ on, via `proxy0Set`), `failover_set` and `set_ports` all call
 already in its Run loop, that calls `failover.Daemon.ReloadConfig`
 -- since `h.Config` is the exact `*config.Config` the Daemon already
 holds (wired once in `cmdDaemon`), this refreshes the two fields only
-computed at startup (`realActions.socks`, `Machine`'s own copy of the
+computed at startup (`realActions.proxy`, `Machine`'s own copy of the
 tunable failure/recovery counts) in addition to re-applying the current
 live role, so it regenerates `xray-production.json` and restarts the
 supervised xray process -- **without a full daemon restart and without
@@ -548,7 +562,7 @@ touching the Proxy0 interface**. `failover_set` used to skip straight to
 a full detached restart instead (the state machine's tunables were fixed
 at construction, so nothing shorter would've picked up a changed
 threshold); `set_ports` is why that got fixed -- a changed SOCKS port
-needs `realActions.socks` refreshed too, or health-check probes would
+needs `realActions.proxy` refreshed too, or health-check probes would
 keep dialing the old one. If the daemon is still idling (it starts idle
 until *both* primary and backup are set) and the config now has both,
 `rebindXray` instead kicks a detached `init.d restart` so a setup done

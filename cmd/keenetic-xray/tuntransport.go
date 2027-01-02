@@ -213,10 +213,27 @@ func checkTunTransport(cfg *config.Config, check func(bool, string)) {
 // xray without the inbound), then a wait for xray to let go, then the
 // interface itself.
 func tunTransportOff(cfg *config.Config) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	routes := desiredRoutes(cfg.Routing)
+	if !cfg.TunTransport.Enabled {
+		removed, err := keenetic.ClearUnusedTunTransport(ctx, "", routes)
+		if err != nil {
+			return err
+		}
+		if removed != "" {
+			fmt.Println("TUN-транспорт выключен. Удалён оставшийся интерфейс", removed)
+		} else {
+			fmt.Println("TUN-транспорт уже выключен")
+		}
+		return nil
+	}
 	iface := cfg.TunTransport.Iface
 	if lists := tunRouteLists(cfg, iface); len(lists) > 0 {
-		fmt.Printf("внимание: списки маршрутов %s смотрят на %s — после снятия интерфейса они не будут работать; перенацель их (routes set <список> --iface=...)\n",
-			strings.Join(lists, ", "), iface)
+		return fmt.Errorf("списки маршрутов %s используют %s. Сначала смените интерфейс или отключите списки", strings.Join(lists, ", "), iface)
+	}
+	if err := keenetic.CheckInterfaceUnused(ctx, iface, routes); err != nil {
+		return err
 	}
 	cfg.TunTransport.Enabled = false
 	// Pinned only while enabled: the next `on` picks the lowest free one
@@ -228,15 +245,11 @@ func tunTransportOff(cfg *config.Config) error {
 	}
 	applyDaemonChange(bufio.NewReader(os.Stdin), true)
 
-	if keenetic.Available() {
-		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-		defer cancel()
-		if iface != "" {
-			keenetic.WaitTunCarrierGone(ctx, iface, 20*time.Second)
-		}
-		if err := keenetic.ClearTunTransport(ctx); err != nil {
-			fmt.Printf("предупреждение: не удалось убрать интерфейс: %v\n", err)
-		}
+	cleanup, stop := context.WithTimeout(context.Background(), 45*time.Second)
+	defer stop()
+	keenetic.WaitTunCarrierGone(cleanup, iface, 20*time.Second)
+	if _, err := keenetic.ClearUnusedTunTransport(cleanup, iface, routes); err != nil {
+		return fmt.Errorf("TUN выключен, но интерфейс не снят. %w", err)
 	}
 	fmt.Println("TUN-транспорт выключен (интерфейс снят; xray перестраивается без tun-inbound)")
 	return nil
@@ -249,7 +262,7 @@ func tunRouteLists(cfg *config.Config, iface string) []string {
 	}
 	var names []string
 	for _, l := range cfg.Routing.Lists {
-		if l.Interface == iface {
+		if !l.Disabled && l.Interface == iface {
 			names = append(names, l.Name)
 		}
 	}

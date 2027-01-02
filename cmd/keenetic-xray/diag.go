@@ -140,11 +140,15 @@ func writeDiag(w io.Writer) {
 			name string
 			port int
 		}
-		checks := []portCheck{{"SOCKS", cfg.Failover.SOCKSPort}, {"HTTP", cfg.Failover.HTTPPort}}
+		checks := []portCheck{{"SOCKS", cfg.Failover.SOCKSInbound()}, {"HTTP", cfg.Failover.HTTPInbound()}}
 		if cfg.AdaptiveRoute.Enabled {
 			checks = append(checks, portCheck{"transparent-in (dokodemo-door)", cfg.AdaptiveRoute.EffectivePort()})
 		}
 		for _, c := range checks {
+			if c.port == 0 {
+				fmt.Fprintf(w, "%s выключен\n", c.name)
+				continue
+			}
 			state := "НЕ слушает"
 			if diagPortListening(c.port) {
 				state = "слушает"

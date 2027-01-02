@@ -42,7 +42,7 @@ import (
 // safe one.
 func postUpdateProbe(cfg *config.Config) func(context.Context) error {
 	opts := xrayctl.ProbeOptions{
-		SOCKSAddr:    fmt.Sprintf("127.0.0.1:%d", cfg.Failover.SOCKSPort),
+		Proxy:        cfg.Failover.LocalProxy(),
 		URL:          cfg.Failover.HealthCheckURL,
 		FallbackURLs: cfg.Failover.HealthCheckFallbackURLs,
 		Retries:      cfg.Failover.CheckRetries,

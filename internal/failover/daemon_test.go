@@ -999,8 +999,8 @@ func TestDaemon_ReloadConfig(t *testing.T) {
 	if b := cfg.Backup(); b == nil || b.Remark != "backup2" {
 		t.Errorf("cfg.Backup() after reload = %+v, want backup2 -- ReloadConfig mutates the shared *Config in place", b)
 	}
-	if got := d.actions.socks; got != "127.0.0.1:19191" {
-		t.Errorf("actions.socks = %q, want it refreshed to the reloaded SOCKS port", got)
+	if got := d.actions.proxy.Host; got != "127.0.0.1:19191" {
+		t.Errorf("actions.proxy.Host = %q, want it refreshed to the reloaded SOCKS port", got)
 	}
 
 	data, err := os.ReadFile(prodPath)
@@ -1009,6 +1009,18 @@ func TestDaemon_ReloadConfig(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "backup2.invalid") {
 		t.Errorf("production config = %s, want it regenerated for the reloaded backup profile (backup2.invalid)", data)
+	}
+
+	fresh.Proxy0.Protocol = "http"
+	fresh.Failover.SOCKSDisabled = true
+	if !d.ReloadConfig(ctx, fresh) {
+		t.Fatal("HTTP-only reload failed")
+	}
+	if got := d.actions.proxy.String(); got != "http://127.0.0.1:1081" {
+		t.Errorf("live probes still use %s", got)
+	}
+	if got := productionListen(t, prodPath); len(got) != 1 || got["http"] != "0.0.0.0" {
+		t.Fatalf("want only HTTP after reload, got %v", got)
 	}
 
 	cancel()

@@ -71,10 +71,10 @@ func fakeSystemWithForward(t *testing.T, natDump, forwardDump string, ipsetOK bo
 
 func TestEnsureIPSet(t *testing.T) {
 	_, sent := fakeSystem(t, "", true, nil)
-	if err := EnsureIPSet(context.Background(), "susanin_ok"); err != nil {
+	if err := EnsureIPSet(context.Background(), "keenetic_xray_adaptive"); err != nil {
 		t.Fatal(err)
 	}
-	if len(*sent) != 1 || (*sent)[0] != "create susanin_ok hash:net timeout 0 -exist" {
+	if len(*sent) != 1 || (*sent)[0] != "create keenetic_xray_adaptive hash:net timeout 0 -exist" {
 		t.Errorf("calls = %v", *sent)
 	}
 }
@@ -198,14 +198,14 @@ func TestMembers(t *testing.T) {
 	oOut := ipsetOutput
 	t.Cleanup(func() { ipsetOutput = oOut })
 	ipsetOutput = func(_ context.Context, args ...string) (string, error) {
-		if strings.Join(args, " ") != "list susanin_ok -output save" {
+		if strings.Join(args, " ") != "list keenetic_xray_adaptive -output save" {
 			t.Errorf("unexpected ipset args: %v", args)
 		}
-		return "create susanin_ok hash:net family inet hashsize 1024 maxelem 65536\n" +
-			"add susanin_ok 1.2.3.4\n" +
-			"add susanin_ok 5.6.7.8\n", nil
+		return "create keenetic_xray_adaptive hash:net family inet hashsize 1024 maxelem 65536\n" +
+			"add keenetic_xray_adaptive 1.2.3.4\n" +
+			"add keenetic_xray_adaptive 5.6.7.8\n", nil
 	}
-	got, err := Members(context.Background(), "susanin_ok")
+	got, err := Members(context.Background(), "keenetic_xray_adaptive")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +236,7 @@ func forwardRejectLine(setName, iface string) string {
 
 func TestEnsureRedirect_AddsOneRulePerInterfaceProtocolAndPort(t *testing.T) {
 	sent, _ := fakeSystem(t, "-P PREROUTING ACCEPT\n", true, nil)
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0"}}
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0"}}
 	if err := EnsureRedirect(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
@@ -250,7 +250,7 @@ func TestEnsureRedirect_AddsOneRulePerInterfaceProtocolAndPort(t *testing.T) {
 			t.Errorf("call %d = %q, wrong lead-in for %s", i, got, p.proto)
 		}
 		for _, want := range []string{
-			"--match-set susanin_ok dst", "--dport " + strconv.Itoa(p.port),
+			"--match-set keenetic_xray_adaptive dst", "--dport " + strconv.Itoa(p.port),
 			"--comment " + redirectComment, "-j REDIRECT --to-ports 12345",
 		} {
 			if !strings.Contains(got, want) {
@@ -270,7 +270,7 @@ func TestEnsureRedirect_AddsOneRulePerInterfaceProtocolAndPort(t *testing.T) {
 // See redirectPorts' doc comment.
 func TestEnsureRedirect_RedirectsOnlyTCPWebPorts(t *testing.T) {
 	sent, _ := fakeSystem(t, "-P PREROUTING ACCEPT\n", true, nil)
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0"}}
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0"}}
 	if err := EnsureRedirect(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
@@ -303,11 +303,11 @@ func TestEnsureRedirect_RedirectsOnlyTCPWebPorts(t *testing.T) {
 // ICMP port-unreachable.
 func TestEnsureRedirect_InstallsQUICRejectAtTopOfForward(t *testing.T) {
 	sent, _ := fakeSystem(t, "-P PREROUTING ACCEPT\n", true, nil)
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0"}}
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0"}}
 	if err := EnsureRedirect(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
-	want := "-I FORWARD 1 -i br0 -p udp -m set --match-set susanin_ok dst --dport 443 " +
+	want := "-I FORWARD 1 -i br0 -p udp -m set --match-set keenetic_xray_adaptive dst --dport 443 " +
 		"-m comment --comment " + redirectComment + " -j REJECT --reject-with icmp-port-unreachable"
 	if last := (*sent)[len(*sent)-1]; last != want {
 		t.Errorf("last call = %q\nwant        %q", last, want)
@@ -319,7 +319,7 @@ func TestEnsureRedirect_InstallsQUICRejectAtTopOfForward(t *testing.T) {
 
 func TestEnsureRedirect_MultipleInterfaces(t *testing.T) {
 	sent, _ := fakeSystem(t, "-P PREROUTING ACCEPT\n", true, nil)
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0", "br1"}}
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0", "br1"}}
 	if err := EnsureRedirect(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
@@ -340,11 +340,11 @@ func TestEnsureRedirect_ReplacesStaleRule(t *testing.T) {
 	// different interface; asking for 12345 on br0 must delete both (matched
 	// by their live spec) before adding the new rules.
 	nat := "-P PREROUTING ACCEPT\n" +
-		"-A PREROUTING -i br0 -p tcp -m set --match-set susanin_ok dst -m comment --comment " +
+		"-A PREROUTING -i br0 -p tcp -m set --match-set keenetic_xray_adaptive dst -m comment --comment " +
 		redirectComment + " -j REDIRECT --to-ports 9999\n"
-	fwd := "-P FORWARD ACCEPT\n" + forwardRejectLine("susanin_ok", "br9")
+	fwd := "-P FORWARD ACCEPT\n" + forwardRejectLine("keenetic_xray_adaptive", "br9")
 	sent, _ := fakeSystemWithForward(t, nat, fwd, true, nil)
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0"}}
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0"}}
 	if err := EnsureRedirect(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
@@ -372,12 +372,12 @@ func TestEnsureRedirect_RemovesLegacyUDPRedirect(t *testing.T) {
 		proto string
 		port  int
 	}{{"tcp", 80}, {"tcp", 443}, {"udp", 443}} {
-		nat += "-A PREROUTING -i br0 -p " + p.proto + " -m set --match-set susanin_ok dst -m " + p.proto +
+		nat += "-A PREROUTING -i br0 -p " + p.proto + " -m set --match-set keenetic_xray_adaptive dst -m " + p.proto +
 			" --dport " + strconv.Itoa(p.port) + " -m comment --comment " + redirectComment +
 			" -j REDIRECT --to-ports 12345\n"
 	}
 	sent, _ := fakeSystemWithForward(t, nat, "-P FORWARD ACCEPT\n", true, nil)
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0"}}
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0"}}
 	if err := EnsureRedirect(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
@@ -409,7 +409,7 @@ func TestEnsureRedirect_FallsBackWithoutCommentMatch(t *testing.T) {
 		}
 		return nil
 	}
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0"}}
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0"}}
 	if err := EnsureRedirect(context.Background(), opts); err != nil {
 		t.Fatalf("EnsureRedirect = %v, want nil after the no-comment retry", err)
 	}
@@ -445,7 +445,7 @@ func TestEnsureRedirect_FallsBackWithoutCommentMatch(t *testing.T) {
 // then behaves as it did before the reject existed, nothing worse -- and the
 // reason is kept for the status lines.
 func TestEnsureRedirect_RejectFailureIsNotFatal(t *testing.T) {
-	nat := natDumpFor("susanin_ok", 12345, "br0")
+	nat := natDumpFor("keenetic_xray_adaptive", 12345, "br0")
 	fakeSystemWithForward(t, "", "-P FORWARD ACCEPT\n", true, nil)
 	var sent []string
 	iptablesRun = func(_ context.Context, args ...string) error {
@@ -456,7 +456,7 @@ func TestEnsureRedirect_RejectFailureIsNotFatal(t *testing.T) {
 		}
 		return nil
 	}
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0"}}
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0"}}
 	if err := EnsureRedirect(context.Background(), opts); err != nil {
 		t.Fatalf("EnsureRedirect = %v, want nil: only the optional QUIC reject failed", err)
 	}
@@ -483,7 +483,7 @@ func TestEnsureRedirect_RejectFailureIsNotFatal(t *testing.T) {
 func TestEnsureRedirect_SuccessForgetsEarlierRejectProblem(t *testing.T) {
 	fakeSystem(t, "-P PREROUTING ACCEPT\n", true, nil)
 	setRejectProblem("an earlier failure")
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0"}}
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0"}}
 	if err := EnsureRedirect(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
@@ -509,8 +509,8 @@ func TestEnsureRedirect_Validation(t *testing.T) {
 }
 
 func TestRedirectInPlace(t *testing.T) {
-	fakeSystemWithForward(t, natDumpFor("susanin_ok", 12345, "br0"), "-P FORWARD ACCEPT\n"+forwardRejectLine("susanin_ok", "br0"), true, nil)
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0"}}
+	fakeSystemWithForward(t, natDumpFor("keenetic_xray_adaptive", 12345, "br0"), "-P FORWARD ACCEPT\n"+forwardRejectLine("keenetic_xray_adaptive", "br0"), true, nil)
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0"}}
 	if !RedirectInPlace(context.Background(), opts) {
 		t.Error("want true: every rule is live")
 	}
@@ -525,10 +525,10 @@ func TestRedirectInPlace(t *testing.T) {
 // replaces it, not accepted as "close enough".
 func TestRedirectInPlace_PortBlindRuleIsDrift(t *testing.T) {
 	dump := "-P PREROUTING ACCEPT\n" +
-		"-A PREROUTING -i br0 -p tcp -m set --match-set susanin_ok dst -j REDIRECT --to-ports 12345\n" +
-		"-A PREROUTING -i br0 -p udp -m set --match-set susanin_ok dst -j REDIRECT --to-ports 12345\n"
-	fakeSystemWithForward(t, dump, forwardRejectLine("susanin_ok", "br0"), true, nil)
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0"}}
+		"-A PREROUTING -i br0 -p tcp -m set --match-set keenetic_xray_adaptive dst -j REDIRECT --to-ports 12345\n" +
+		"-A PREROUTING -i br0 -p udp -m set --match-set keenetic_xray_adaptive dst -j REDIRECT --to-ports 12345\n"
+	fakeSystemWithForward(t, dump, forwardRejectLine("keenetic_xray_adaptive", "br0"), true, nil)
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0"}}
 	if RedirectInPlace(context.Background(), opts) {
 		t.Error("want false: the old port-blind rules are not what we want now")
 	}
@@ -537,17 +537,17 @@ func TestRedirectInPlace_PortBlindRuleIsDrift(t *testing.T) {
 func TestRedirectInPlace_MissingRuleIsDrift(t *testing.T) {
 	// Only tcp/80 survived (firmware flushed the rest, or it was never
 	// added) -- must report drift, not a partial pass.
-	dump := "-A PREROUTING -i br0 -p tcp -m set --match-set susanin_ok dst --dport 80 -j REDIRECT --to-ports 12345\n"
-	fakeSystemWithForward(t, dump, forwardRejectLine("susanin_ok", "br0"), true, nil)
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0"}}
+	dump := "-A PREROUTING -i br0 -p tcp -m set --match-set keenetic_xray_adaptive dst --dport 80 -j REDIRECT --to-ports 12345\n"
+	fakeSystemWithForward(t, dump, forwardRejectLine("keenetic_xray_adaptive", "br0"), true, nil)
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0"}}
 	if RedirectInPlace(context.Background(), opts) {
 		t.Error("want false: the tcp/443 rule is missing")
 	}
 }
 
 func TestRedirectInPlace_WrongPortIsDrift(t *testing.T) {
-	fakeSystemWithForward(t, natDumpFor("susanin_ok", 1, "br0"), forwardRejectLine("susanin_ok", "br0"), true, nil)
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0"}}
+	fakeSystemWithForward(t, natDumpFor("keenetic_xray_adaptive", 1, "br0"), forwardRejectLine("keenetic_xray_adaptive", "br0"), true, nil)
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0"}}
 	if RedirectInPlace(context.Background(), opts) {
 		t.Error("want false: live rules redirect to a different port")
 	}
@@ -557,25 +557,25 @@ func TestRedirectInPlace_WrongPortIsDrift(t *testing.T) {
 // filter table (ndm does, on many events) and took our reject with it while
 // the nat REDIRECT survived -- the reconcile loop has to notice.
 func TestRedirectInPlace_MissingQUICRejectIsDrift(t *testing.T) {
-	fakeSystemWithForward(t, natDumpFor("susanin_ok", 12345, "br0"), "-P FORWARD ACCEPT\n", true, nil)
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0"}}
+	fakeSystemWithForward(t, natDumpFor("keenetic_xray_adaptive", 12345, "br0"), "-P FORWARD ACCEPT\n", true, nil)
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0"}}
 	if RedirectInPlace(context.Background(), opts) {
 		t.Error("want false: the QUIC reject is gone")
 	}
 }
 
 func TestRedirectInPlace_QUICRejectOnWrongInterfaceIsDrift(t *testing.T) {
-	fakeSystemWithForward(t, natDumpFor("susanin_ok", 12345, "br0"), forwardRejectLine("susanin_ok", "br1"), true, nil)
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0"}}
+	fakeSystemWithForward(t, natDumpFor("keenetic_xray_adaptive", 12345, "br0"), forwardRejectLine("keenetic_xray_adaptive", "br1"), true, nil)
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0"}}
 	if RedirectInPlace(context.Background(), opts) {
 		t.Error("want false: the reject is on another interface")
 	}
 }
 
 func TestRedirectInPlace_QUICRejectUnavailableIsNotDrift(t *testing.T) {
-	fakeSystemWithForward(t, natDumpFor("susanin_ok", 12345, "br0"), "-P FORWARD ACCEPT\n", true, nil)
+	fakeSystemWithForward(t, natDumpFor("keenetic_xray_adaptive", 12345, "br0"), "-P FORWARD ACCEPT\n", true, nil)
 	setRejectProblem("iptables: No chain/target/match by that name.")
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0"}}
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0"}}
 	if !RedirectInPlace(context.Background(), opts) {
 		t.Error("want true: this router was found unable to hold the reject, demanding it is a rebuild loop")
 	}
@@ -586,11 +586,11 @@ func TestRedirectInPlace_QUICRejectUnavailableIsNotDrift(t *testing.T) {
 // daemon that was not restarted after the upgrade) is the QUIC black hole
 // itself; reconcile has to get rid of it.
 func TestRedirectInPlace_LegacyUDPRedirectIsDrift(t *testing.T) {
-	nat := natDumpFor("susanin_ok", 12345, "br0") +
-		"-A PREROUTING -i br0 -p udp -m set --match-set susanin_ok dst -m udp --dport 443 -m comment --comment " +
+	nat := natDumpFor("keenetic_xray_adaptive", 12345, "br0") +
+		"-A PREROUTING -i br0 -p udp -m set --match-set keenetic_xray_adaptive dst -m udp --dport 443 -m comment --comment " +
 		redirectComment + " -j REDIRECT --to-ports 12345\n"
-	fakeSystemWithForward(t, nat, forwardRejectLine("susanin_ok", "br0"), true, nil)
-	opts := RedirectOptions{SetName: "susanin_ok", Port: 12345, LANInterfaces: []string{"br0"}}
+	fakeSystemWithForward(t, nat, forwardRejectLine("keenetic_xray_adaptive", "br0"), true, nil)
+	opts := RedirectOptions{SetName: "keenetic_xray_adaptive", Port: 12345, LANInterfaces: []string{"br0"}}
 	if RedirectInPlace(context.Background(), opts) {
 		t.Error("want false: a leftover UDP 443 REDIRECT must be cleared")
 	}

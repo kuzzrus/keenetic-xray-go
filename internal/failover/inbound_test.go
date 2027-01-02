@@ -91,6 +91,33 @@ func wantListenOf(t *testing.T, path, proxy0, want string) {
 	}
 }
 
+func TestProductionConfig_DisabledInbound(t *testing.T) {
+	for _, disableSOCKS := range []bool{false, true} {
+		cfg := inboundTestConfig()
+		cfg.Failover.SOCKSDisabled = disableSOCKS
+		cfg.Failover.HTTPDisabled = !disableSOCKS
+		want := "socks"
+		if disableSOCKS {
+			want = "http"
+		} else {
+			cfg.Proxy0.Protocol = "http"
+		}
+		data, err := productionConfig(cfg, *cfg.Primary(), "0.0.0.0", nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct {
+			Inbounds []struct{ Protocol, Listen string }
+		}
+		if err := json.Unmarshal(data, &got); err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Inbounds) != 1 || got.Inbounds[0].Protocol != want || got.Inbounds[0].Listen != "127.0.0.1" {
+			t.Fatalf("want only %s on loopback, got %+v", want, got.Inbounds)
+		}
+	}
+}
+
 // TestRealActions_SwitchLiveTo_InboundBind: the production inbound goes
 // on all interfaces whenever Proxy0 points at it, proxy0.enabled or not
 // -- the setup confirmed live on 2026-09-27 (proxy0.enabled false, Proxy0

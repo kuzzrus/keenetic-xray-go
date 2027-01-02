@@ -472,6 +472,10 @@ func ClearTunTransport(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return removeTunInterface(ctx, iface)
+}
+
+func removeTunInterface(ctx context.Context, iface string) error {
 	if iface == "" {
 		return nil
 	}

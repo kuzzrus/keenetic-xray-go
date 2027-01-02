@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -102,18 +103,84 @@ func handleFakeSOCKS5Conn(conn net.Conn) {
 	<-done
 }
 
+func TestProbe_HTTPProxy(t *testing.T) {
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.String() != "http://probe.invalid/health" {
+			t.Errorf("unexpected request: %s", r.URL)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer proxy.Close()
+	u, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := ProbeOptions{Proxy: u, URL: "http://probe.invalid/health", Timeout: 2 * time.Second}
+	if err := Probe(t.Context(), opts); err != nil {
+		t.Fatal(err)
+	}
+	opts.URL = proxy.URL // reachable directly, forbidden without a proxy
+	opts.Proxy = nil
+	if err := Probe(t.Context(), opts); err == nil {
+		t.Fatal("probe went direct")
+	}
+}
+
+func TestProbe_HTTPConnectCancelled(t *testing.T) {
+	started := make(chan struct{}, 1)
+	closed := make(chan struct{}, 1)
+	stop := make(chan struct{})
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "CONNECT" || r.Host != "probe.invalid:443" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.Host)
+		}
+		started <- struct{}{}
+		select {
+		case <-r.Context().Done():
+			closed <- struct{}{}
+		case <-stop:
+		}
+	}))
+	defer proxy.Close()
+	defer close(stop)
+	u, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Probe(ctx, ProbeOptions{Proxy: u, URL: "https://probe.invalid/", Timeout: 10 * time.Second})
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("missing CONNECT")
+	}
+	cancel()
+	if err := <-done; err == nil {
+		t.Fatal("cancelled probe succeeded")
+	}
+	select {
+	case <-closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stalled CONNECT outlived probe")
+	}
+}
+
 func TestProbe_Success(t *testing.T) {
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer backend.Close()
 
-	socksAddr := fakeSOCKS5Server(t)
+	socksAddr := &url.URL{Scheme: "socks5h", Host: fakeSOCKS5Server(t)}
 
 	err := Probe(context.Background(), ProbeOptions{
-		SOCKSAddr: socksAddr,
-		URL:       backend.URL,
-		Timeout:   2 * time.Second,
+		Proxy:   socksAddr,
+		URL:     backend.URL,
+		Timeout: 2 * time.Second,
 	})
 	if err != nil {
 		t.Fatalf("Probe: %v", err)
@@ -126,12 +193,12 @@ func TestProbe_UpstreamError(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	socksAddr := fakeSOCKS5Server(t)
+	socksAddr := &url.URL{Scheme: "socks5h", Host: fakeSOCKS5Server(t)}
 
 	err := Probe(context.Background(), ProbeOptions{
-		SOCKSAddr: socksAddr,
-		URL:       backend.URL,
-		Timeout:   2 * time.Second,
+		Proxy:   socksAddr,
+		URL:     backend.URL,
+		Timeout: 2 * time.Second,
 	})
 	if err == nil {
 		t.Error("expected error for 500 status")
@@ -150,9 +217,9 @@ func TestProbe_RetriesBeforeSucceeding(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	socksAddr := fakeSOCKS5Server(t)
+	socksAddr := &url.URL{Scheme: "socks5h", Host: fakeSOCKS5Server(t)}
 	err := Probe(context.Background(), ProbeOptions{
-		SOCKSAddr:  socksAddr,
+		Proxy:      socksAddr,
 		URL:        backend.URL,
 		Retries:    2,
 		RetryDelay: 10 * time.Millisecond,
@@ -174,9 +241,9 @@ func TestProbe_ExhaustsRetriesThenFails(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	socksAddr := fakeSOCKS5Server(t)
+	socksAddr := &url.URL{Scheme: "socks5h", Host: fakeSOCKS5Server(t)}
 	err := Probe(context.Background(), ProbeOptions{
-		SOCKSAddr:  socksAddr,
+		Proxy:      socksAddr,
 		URL:        backend.URL,
 		Retries:    2,
 		RetryDelay: 10 * time.Millisecond,
@@ -200,9 +267,9 @@ func TestProbe_FallsBackToSecondURL(t *testing.T) {
 	}))
 	defer good.Close()
 
-	socksAddr := fakeSOCKS5Server(t)
+	socksAddr := &url.URL{Scheme: "socks5h", Host: fakeSOCKS5Server(t)}
 	err := Probe(context.Background(), ProbeOptions{
-		SOCKSAddr:    socksAddr,
+		Proxy:        socksAddr,
 		URL:          bad.URL,
 		FallbackURLs: []string{good.URL},
 		Timeout:      2 * time.Second,
@@ -247,7 +314,7 @@ func TestProbe_HangingURLLeavesTimeForTheNext(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer good.Close()
-	socksAddr := fakeSOCKS5Server(t)
+	socksAddr := &url.URL{Scheme: "socks5h", Host: fakeSOCKS5Server(t)}
 
 	for _, scheme := range []string{"http", "https"} {
 		addr, closed := hangingServer(t)
@@ -255,7 +322,7 @@ func TestProbe_HangingURLLeavesTimeForTheNext(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout) // as internal/failover does
 		start := time.Now()
 		err := Probe(ctx, ProbeOptions{
-			SOCKSAddr: socksAddr, URL: scheme + "://" + addr, FallbackURLs: []string{good.URL},
+			Proxy: socksAddr, URL: scheme + "://" + addr, FallbackURLs: []string{good.URL},
 			Retries: 1, RetryDelay: 100 * time.Millisecond, Timeout: timeout,
 		})
 		took := time.Since(start)
@@ -287,7 +354,7 @@ func TestProbe_AsksTheNextURLOnlyWhenItHasTo(t *testing.T) {
 		<-r.Context().Done()
 	}))
 	defer second.Close()
-	socksAddr := fakeSOCKS5Server(t)
+	socksAddr := &url.URL{Scheme: "socks5h", Host: fakeSOCKS5Server(t)}
 
 	for _, c := range []struct {
 		delay time.Duration
@@ -295,7 +362,7 @@ func TestProbe_AsksTheNextURLOnlyWhenItHasTo(t *testing.T) {
 	}{{0, 0}, {1400 * time.Millisecond, 1}} { // slow, and still the first to answer
 		delay.Store(int64(c.delay))
 		err := Probe(context.Background(), ProbeOptions{
-			SOCKSAddr: socksAddr, URL: first.URL, FallbackURLs: []string{second.URL}, Timeout: timeout,
+			Proxy: socksAddr, URL: first.URL, FallbackURLs: []string{second.URL}, Timeout: timeout,
 		})
 		if err != nil || asked.Load() != c.want {
 			t.Errorf("first URL answers after %v: %v, and the second was asked %d times, want %d", c.delay, err, asked.Load(), c.want)
@@ -309,7 +376,7 @@ func TestProbe_AllURLsHang(t *testing.T) {
 	b, _ := hangingServer(t)
 	start := time.Now()
 	err := Probe(context.Background(), ProbeOptions{
-		SOCKSAddr: fakeSOCKS5Server(t), URL: "http://" + a, FallbackURLs: []string{"https://" + b}, Timeout: 600 * time.Millisecond,
+		Proxy: &url.URL{Scheme: "socks5h", Host: fakeSOCKS5Server(t)}, URL: "http://" + a, FallbackURLs: []string{"https://" + b}, Timeout: 600 * time.Millisecond,
 	})
 	// The second has its full timeout as well, from 200 ms on.
 	if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || took < 600*time.Millisecond || took > 3*time.Second {
@@ -327,9 +394,9 @@ func TestProbe_AllURLsFail(t *testing.T) {
 	}))
 	defer bad2.Close()
 
-	socksAddr := fakeSOCKS5Server(t)
+	socksAddr := &url.URL{Scheme: "socks5h", Host: fakeSOCKS5Server(t)}
 	err := Probe(context.Background(), ProbeOptions{
-		SOCKSAddr:    socksAddr,
+		Proxy:        socksAddr,
 		URL:          bad1.URL,
 		FallbackURLs: []string{bad2.URL},
 		Timeout:      2 * time.Second,
@@ -361,14 +428,14 @@ func TestProbe_OuterContextBoundsTotalTime(t *testing.T) {
 	}))
 	defer alsoFailing.Close()
 
-	socksAddr := fakeSOCKS5Server(t)
+	socksAddr := &url.URL{Scheme: "socks5h", Host: fakeSOCKS5Server(t)}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel()
 
 	start := time.Now()
 	err := Probe(ctx, ProbeOptions{
-		SOCKSAddr:    socksAddr,
+		Proxy:        socksAddr,
 		URL:          failing.URL,
 		FallbackURLs: []string{alsoFailing.URL},
 		Retries:      5,
@@ -390,9 +457,9 @@ func TestProbe_OuterContextBoundsTotalTime(t *testing.T) {
 
 func TestProbe_NoSOCKSServer(t *testing.T) {
 	err := Probe(context.Background(), ProbeOptions{
-		SOCKSAddr: "127.0.0.1:1", // nothing listens on tcpmux here
-		URL:       "https://example.invalid/",
-		Timeout:   500 * time.Millisecond,
+		Proxy:   &url.URL{Scheme: "socks5h", Host: "127.0.0.1:1"}, // nothing listens on tcpmux here
+		URL:     "https://example.invalid/",
+		Timeout: 500 * time.Millisecond,
 	})
 	if err == nil {
 		t.Error("expected error when SOCKS5 proxy is unreachable")
@@ -425,7 +492,7 @@ func TestProbeOnce_ClosesIdleConnections(t *testing.T) {
 	backend.Start()
 	defer backend.Close()
 
-	socksAddr := fakeSOCKS5Server(t)
+	socksAddr := &url.URL{Scheme: "socks5h", Host: fakeSOCKS5Server(t)}
 
 	for i := 0; i < 5; i++ {
 		if err := probeOnce(context.Background(), socksAddr, backend.URL, 2*time.Second); err != nil {

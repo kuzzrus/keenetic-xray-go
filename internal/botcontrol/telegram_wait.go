@@ -89,6 +89,9 @@ func notQueued(err error) string {
 // enqueue queues a command for a router, unless it only asks for something and the
 // router is away.
 func (b *TelegramBot) enqueue(routerID, action string, args []string) (sentCommand, error) {
+	if action == ActionProxy0Config && len(args) == 2 && args[1] != "" {
+		action = ActionProxy0Move
+	}
 	cmd := sentCommand{routerID: routerID, action: action, at: time.Now(),
 		view: views[action] || action == ActionAdaptiveRouteNames && len(args) == 0}
 	if cmd.view && b.Store.HasRouter(routerID) && !routerOnline(b.Store.LastPollAt(routerID)) {
@@ -105,12 +108,26 @@ func (b *TelegramBot) enqueue(routerID, action string, args []string) (sentComma
 	return cmd, err
 }
 
+// Keep the original result in the store and never retry with an unchecked command.
+func transportAnswer(cmd sentCommand, res *Result) *Result {
+	switch cmd.action {
+	case ActionSetInbound, ActionProxy0Off, ActionProxy0Move, ActionWGTransportOff, ActionTunTransportOff:
+		if res != nil && strings.Contains(res.Err, "unknown action") {
+			reply := *res
+			reply.Err = "Агент на роутере не поддерживает эту команду. Обновите агент и повторите действие."
+			return &reply
+		}
+	}
+	return res
+}
+
 // await waits for the answer to cmd, for a screen or a reply. One that comes later,
 // or after the operator has gone to another screen, is sent as a message of its own:
 // a change on a router must not go through, or fail, unnoticed. A question that got
 // no answer is taken back.
 func (b *TelegramBot) await(ctx context.Context, cmd sentCommand, wait time.Duration) (*Result, bool) {
 	res, ok := b.Store.AwaitResult(ctx, cmd.routerID, cmd.id, wait)
+	res = transportAnswer(cmd, res)
 	o, known := ctx.Value(originKey{}).(origin)
 	switch {
 	case cmd.view:
@@ -125,7 +142,7 @@ func (b *TelegramBot) await(ctx context.Context, cmd sentCommand, wait time.Dura
 	default:
 		b.inBackground(o.chat, func() {
 			if res, ok := b.Store.AwaitResult(ctx, cmd.routerID, cmd.id, lateAnswer); ok {
-				b.sendAnswer(ctx, o.chat, cmd, res)
+				b.sendAnswer(ctx, o.chat, cmd, transportAnswer(cmd, res))
 			}
 		})
 	}

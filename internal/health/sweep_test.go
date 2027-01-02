@@ -66,7 +66,7 @@ func TestSweepOnce_WaitsForTheCoreBeforeProbing(t *testing.T) {
 	probes := 0
 	sw := helperSweeper(t, "slow-listen", func(ctx context.Context, opts xrayctl.ProbeOptions) error {
 		probes++
-		conn, err := net.DialTimeout("tcp", opts.SOCKSAddr, time.Second)
+		conn, err := net.DialTimeout("tcp", opts.Proxy.Host, time.Second)
 		if err != nil {
 			return err
 		}

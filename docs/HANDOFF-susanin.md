@@ -1,5 +1,8 @@
 # Handoff — Susanin adaptive routing addon
 
+> Historical design notes. The external add-on and its installer have been
+> removed. For current built-in adaptive routing, see [reference.md](reference.md).
+
 Kickoff brief for a fresh session with no access to a previous session's
 `.claude/memory/` files. Written 2026-09-13, repo at `v0.30.0` / `main`;
 updated same day at `v0.30.12` after **Phase 1 was confirmed working

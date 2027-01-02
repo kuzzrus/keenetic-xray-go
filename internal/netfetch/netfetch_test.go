@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,12 +43,17 @@ func withSteps(t *testing.T, directFails, smallFails, tunnelFails bool, tunnel s
 	t.Helper()
 	var calls []string
 	var mu sync.Mutex
-	d, s, v, ts, lf := direct, smallHello, viaSOCKS, TunnelSOCKS, Logf
-	t.Cleanup(func() { direct, smallHello, viaSOCKS, TunnelSOCKS, Logf = d, s, v, ts, lf })
+	d, s, v, ts, lf := direct, smallHello, viaProxy, TunnelProxy, Logf
+	t.Cleanup(func() { direct, smallHello, viaProxy, TunnelProxy, Logf = d, s, v, ts, lf })
 	direct = fakeRT{"direct", directFails, &calls, &mu}
 	smallHello = fakeRT{"small", smallFails, &calls, &mu}
-	viaSOCKS = func(addr string) http.RoundTripper { return fakeRT{"tunnel@" + addr, tunnelFails, &calls, &mu} }
-	TunnelSOCKS = func() string { return tunnel }
+	viaProxy = func(addr *url.URL) http.RoundTripper { return fakeRT{"tunnel@" + addr.Host, tunnelFails, &calls, &mu} }
+	TunnelProxy = func() *url.URL {
+		if tunnel == "" {
+			return nil
+		}
+		return &url.URL{Scheme: "socks5h", Host: tunnel}
+	}
 	Logf = nil
 	return &calls
 }
@@ -189,6 +195,36 @@ func socks5Server(t *testing.T) (string, *atomic.Int32) {
 	return ln.Addr().String(), &relayed
 }
 
+func TestHTTPOnlyTunnel(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.String() != "http://example.invalid/a" {
+			t.Errorf("proxy request %s", r.URL)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	proxy, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := TunnelProxy
+	t.Cleanup(func() { TunnelProxy = old })
+	TunnelProxy = func() *url.URL { return proxy }
+	tr, ok := TunnelTransport()
+	if !ok {
+		t.Fatal("no HTTP tunnel")
+	}
+	req, _ := http.NewRequest(http.MethodGet, "http://example.invalid/a", nil)
+	res, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatal(res.Status)
+	}
+}
+
 // TestSOCKSStep_ReallyGoesThroughTheProxy: the tunnel step is a real
 // SOCKS5 client, and a request actually reaches its target through it.
 func TestSOCKSStep_ReallyGoesThroughTheProxy(t *testing.T) {
@@ -199,7 +235,7 @@ func TestSOCKSStep_ReallyGoesThroughTheProxy(t *testing.T) {
 	addr, relayed := socks5Server(t)
 
 	req, _ := http.NewRequest(http.MethodGet, target.URL, nil)
-	resp, err := socksTransport(addr).RoundTrip(req)
+	resp, err := proxyTransport(&url.URL{Scheme: "socks5h", Host: addr}).RoundTrip(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -272,8 +308,8 @@ func TestTunnelTransport(t *testing.T) {
 	if rt, ok := TunnelTransport(); ok || rt != nil {
 		t.Errorf("TunnelTransport() = %v, %v with no tunnel running", rt, ok)
 	}
-	TunnelSOCKS = nil
+	TunnelProxy = nil
 	if _, ok := TunnelTransport(); ok {
-		t.Error("TunnelTransport() reported a tunnel with TunnelSOCKS unset")
+		t.Error("TunnelTransport() reported a tunnel with TunnelProxy unset")
 	}
 }

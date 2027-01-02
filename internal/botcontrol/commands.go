@@ -1868,10 +1868,15 @@ func (h *RouterHandler) selfUpdate(ctx context.Context) (string, error) {
 		m, err := selfupdate.NewMarker(version.Version, program, selfupdate.WayBack(h.SelfUpdateMarker, version.Version), nil)
 		if err != nil {
 			rollbackNote = " (без точки отката: " + err.Error() + ")"
-		} else if err := selfupdate.WriteMarker(h.SelfUpdateMarker, m); err != nil {
-			rollbackNote = " (маркер отката не записан: " + err.Error() + ")"
 		} else {
-			marker, wroteMarker = m, true
+			if !selfupdate.PrepareRollback(ctx, h.SelfUpdateMarker, &m) {
+				rollbackNote = " (нет SHA-256 предыдущего пакета: аварийный откат из shell недоступен)"
+			}
+			if err := selfupdate.WriteMarker(h.SelfUpdateMarker, m); err != nil {
+				rollbackNote = " (маркер отката не записан: " + err.Error() + ")"
+			} else {
+				marker, wroteMarker = m, true
+			}
 		}
 	}
 	// unmark takes this attempt's marker back, when the attempt installed

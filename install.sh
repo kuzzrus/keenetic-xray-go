@@ -390,3 +390,14 @@ fits() {
 fits || exit 1
 
 opkg install "$TMP_IPK"
+
+# Optional offline rollback. Reuse this verified download only on roomy
+# storage. It becomes a rollback package only after the running agent has
+# confirmed the version works and checked the exact package hash again.
+if [ "$TMP_DIR" = /opt ] && [ -n "$WANT_SUM" ] && [ "$GOT_SUM" = "$WANT_SUM" ] &&
+    [ "$(free_kb /opt)" -ge 40960 ] 2>/dev/null; then
+    cache_dir="${KEENETIC_XRAY_LOG_DIR:-/opt/var/log/keenetic-xray}"
+    if mkdir -p "$cache_dir" && [ "$(free_kb "$cache_dir")" -ge 40960 ] 2>/dev/null; then
+        mv -f "$TMP_IPK" "$cache_dir/watchdog-next.ipk" || echo "keenetic-xray: offline rollback cache unavailable" >&2
+    fi
+fi

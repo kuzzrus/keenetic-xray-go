@@ -227,6 +227,14 @@ esac
 			if got := readLines(t, filepath.Join(dir, "given")); got[0] != want {
 				t.Errorf("opkg is given %q, want %s\n%s", got, want, out)
 			}
+			cache, err := os.ReadFile(filepath.Join(dir, "var/log/keenetic-xray/watchdog-next.ipk"))
+			if tc.freeKB >= 40960 {
+				if err != nil || string(cache) != want {
+					t.Errorf("verified candidate = %q, %v", cache, err)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Error("kept an extra IPK on tight storage")
+			}
 		})
 	}
 }

@@ -274,7 +274,7 @@ func NoteGood(ctx context.Context, goodPath string, g Good, get func(ctx context
 	}
 	if get != nil {
 		if sums, err := get(ctx, ChecksumsURL(g.Version)); err == nil {
-			g.SHA256 = checksumFor(string(sums), path.Base(g.IPKURL))
+			g.SHA256, _ = sumIn(string(sums), path.Base(g.IPKURL))
 		}
 	}
 	return WriteGood(goodPath, g)
@@ -391,12 +391,16 @@ func Rollback(ctx context.Context, markerPath string, o RollbackOptions) error {
 		}
 	}
 
-	// Before the fetch, not after it: a download that fails half-way
-	// must not leave a partial .ipk behind on the router's flash.
-	defer os.Remove(dest)
-	logf("откат: качаю %s", m.IPKURL)
-	if err := fetch(ctx, m.IPKURL, dest); err != nil {
-		return fmt.Errorf("скачивание %s: %w", m.IPKURL, err)
+	cache := filepath.Join(filepath.Dir(markerPath), "watchdog-rollback.ipk")
+	if matchesPackage(cache, m.SHA256) {
+		dest = cache
+		logf("откат: использую проверенный локальный пакет")
+	} else {
+		defer os.Remove(dest)
+		logf("откат: качаю %s", m.IPKURL)
+		if err := fetch(ctx, m.IPKURL, dest); err != nil {
+			return fmt.Errorf("скачивание %s: %w", m.IPKURL, err)
+		}
 	}
 	if err := verifyIPK(ctx, fetch, m, dest, logf); err != nil {
 		return err
@@ -649,10 +653,7 @@ func releaseSum(ctx context.Context, fetch func(context.Context, string, string)
 }
 
 // sumIn is name's hash in sums, "" when sums has no line for it -- and an error
-// when sums is not `sha256sum` output at all: every line "<64 hex>  <name>",
-// and one of them at least. checksumFor takes any line it can use and makes
-// nothing of the rest, which is right for noting a sum and wrong for deciding
-// that there is none to be had.
+// when sums is not `sha256sum` output or lists the requested file twice.
 func sumIn(sums, name string) (string, error) {
 	found, lines := "", 0
 	for _, line := range strings.Split(sums, "\n") {
@@ -665,6 +666,9 @@ func sumIn(sums, name string) (string, error) {
 		}
 		lines++
 		if strings.TrimPrefix(f[1], "*") == name {
+			if found != "" {
+				return "", fmt.Errorf("повторная запись для %s", name)
+			}
 			found = strings.ToLower(f[0])
 		}
 	}
@@ -674,16 +678,44 @@ func sumIn(sums, name string) (string, error) {
 	return found, nil
 }
 
-// checksumFor finds name's hash in `sha256sum` output ("<hex>  <name>",
-// or "<hex> *<name>" in binary mode); "" when it isn't there.
-func checksumFor(sums, name string) string {
-	for _, line := range strings.Split(sums, "\n") {
-		f := strings.Fields(line)
-		if len(f) == 2 && strings.TrimPrefix(f[1], "*") == name {
-			return strings.ToLower(f[0])
+// PrepareRollback pins the previous package before the updater stops the
+// agent. A failed earlier check of checksums.txt gets one bounded retry.
+// A cache miss or a full flash leaves the verified network path available.
+func PrepareRollback(ctx context.Context, markerPath string, m *Marker) bool {
+	return prepareRollback(ctx, markerPath, m, netfetch.Get)
+}
+
+func prepareRollback(ctx context.Context, markerPath string, m *Marker, get func(context.Context, string, int64) ([]byte, error)) bool {
+	if m.SHA256 == "" && updatecheck.IsVersion(m.PrevVersion) && updatecheck.CompareVersions(m.PrevVersion, firstSummed) >= 0 {
+		c, cancel := context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+		if sums, err := get(c, ChecksumsURL(m.PrevVersion), 1<<20); err == nil {
+			m.SHA256, _ = sumIn(string(sums), path.Base(m.IPKURL))
 		}
 	}
-	return ""
+	if len(m.SHA256) != 64 || strings.Trim(m.SHA256, "0123456789abcdefABCDEF") != "" {
+		return false
+	}
+	m.SHA256 = strings.ToLower(m.SHA256)
+	dir := filepath.Dir(markerPath)
+	next := filepath.Join(dir, "watchdog-next.ipk")
+	if matchesPackage(next, m.SHA256) {
+		// The previous cached package remains intact until the atomic rename.
+		_ = os.Rename(next, filepath.Join(dir, "watchdog-rollback.ipk"))
+	}
+	return true
+}
+
+func matchesPackage(file, want string) bool {
+	if want == "" {
+		return false
+	}
+	info, err := os.Lstat(file)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxIPK {
+		return false
+	}
+	got, err := FileSHA256(file)
+	return err == nil && got == want
 }
 
 // FileSHA256 is the sha256 of the file at p, in hex.

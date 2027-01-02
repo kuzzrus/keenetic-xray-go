@@ -18,6 +18,7 @@ import (
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/failover"
 	"github.com/kuzzrus/keenetic-xray-go/internal/keenetic"
+	"github.com/kuzzrus/keenetic-xray-go/internal/mcpadmin"
 	"github.com/kuzzrus/keenetic-xray-go/internal/netfetch"
 	"github.com/kuzzrus/keenetic-xray-go/internal/presets"
 	"github.com/kuzzrus/keenetic-xray-go/internal/version"
@@ -196,6 +197,7 @@ func cmdDaemon(args []string) (err error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	go mcpadmin.Supervise(ctx, configPath())
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)

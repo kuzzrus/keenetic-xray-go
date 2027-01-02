@@ -126,7 +126,8 @@ type Request struct {
 }
 
 func (d Dir) Pending() (q Request, ok bool) {
-	return q, d.Read("request", &q) == nil && q.Until > time.Now().Unix()
+	ok = d.Read("request", &q) == nil && q.Until > time.Now().Unix()
+	return q, ok
 }
 
 // Control accepts no raw token and never returns a digest.

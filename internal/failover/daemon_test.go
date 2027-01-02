@@ -1191,6 +1191,22 @@ func poolProfile(uuid, remark string) config.Profile {
 	}
 }
 
+func TestRealActions_RotateBackupCandidate_SkipsInvalidProfile(t *testing.T) {
+	cfg := config.Default()
+	stale := config.Profile{Protocol: "amneziawg", Address: "old.invalid", Port: 443,
+		AWG: &config.AmneziaWGParams{PrivateKey: "a", PeerPublicKey: "b", Jc: "129"}}
+	cfg.Profiles = []config.Profile{poolProfile("a", "primary"), poolProfile("b", "backup"),
+		stale, poolProfile("c", "working")}
+	cfg.PrimaryIndex, cfg.BackupIndex = 0, 1
+	a := newRealActions(Paths{}, cfg)
+	if !a.RotateBackupCandidate() || a.currentBackup() != &cfg.Profiles[3] {
+		t.Fatal("did not skip the invalid inactive profile")
+	}
+	if a.RotateBackupCandidate() {
+		t.Fatal("rotated to an invalid profile after the pool ran out")
+	}
+}
+
 // TestRealActions_RotateBackupCandidate_PicksUntriedPoolProfiles is a
 // pure-logic test of the ephemeral pool fallback (see realActions' own
 // doc comment on backupOverride) -- no xray process involved, just

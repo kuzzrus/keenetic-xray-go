@@ -61,6 +61,9 @@ func profileList() error {
 		if i == cfg.BackupIndex {
 			marker += " [backup]"
 		}
+		if p.Validate() != nil {
+			marker += " [invalid: run keenetic-xray doctor]"
+		}
 		fmt.Printf("%d: %s -- %s:%d (%s/%s)%s\n", i, p.Remark, p.Address, p.Port, p.Network, p.Security, marker)
 	}
 	return nil

@@ -228,7 +228,7 @@ func (p *Profile) validateVLESS() error {
 		}
 		if p.Network == "xhttp" { // nothing else puts it into the config
 			if err := validateXHTTPDownload(p.XHTTPExtra); err != nil {
-				return err
+				return &legacySettingError{err}
 			}
 		}
 	}
@@ -353,6 +353,9 @@ func (p *Profile) validateAmneziaWG() error {
 	// one other value ("use the system resolver"); upstream dropped it
 	// before v26.9.30 (#6771, docs/HANDOFF-amneziawg.md), and every core
 	// this build installs refuses a config that has it.
+	if len(p.AWG.DNS) == 1 && p.AWG.DNS[0] == "local" {
+		return &legacySettingError{fmt.Errorf("amneziawg: dns entry %q is not a valid IP address", "local")}
+	}
 	for _, d := range p.AWG.DNS {
 		if _, err := netip.ParseAddr(d); err != nil {
 			return fmt.Errorf("amneziawg: dns entry %q is not a valid IP address (real Xray-core panics the whole process on one that isn't)", d)
@@ -365,7 +368,7 @@ func (p *Profile) validateAmneziaWG() error {
 	// hand-written config.json can.
 	for key, v := range p.AWG.tunables() {
 		if strings.ContainsAny(v, "\r\n") {
-			return fmt.Errorf("amneziawg: %s holds a line break", key)
+			return &legacySettingError{fmt.Errorf("amneziawg: %s holds a line break", key)}
 		}
 	}
 	// AWG-04: jc/jmin/jmax feed straight into the AmneziaWG fork's own
@@ -390,7 +393,7 @@ func (p *Profile) validateAmneziaWG() error {
 			return fmt.Errorf("amneziawg: jc %q is not a valid non-negative integer", p.AWG.Jc)
 		}
 		if jc > awgMaxJunkPackets {
-			return fmt.Errorf("amneziawg: jc (%d) is more than the %d junk packets AmneziaWG sends ahead of a handshake", jc, awgMaxJunkPackets)
+			return &legacySettingError{fmt.Errorf("amneziawg: jc (%d) is more than the %d junk packets AmneziaWG sends ahead of a handshake", jc, awgMaxJunkPackets)}
 		}
 	}
 	if (p.AWG.Jmin == "") != (p.AWG.Jmax == "") {
@@ -409,12 +412,12 @@ func (p *Profile) validateAmneziaWG() error {
 			return fmt.Errorf("amneziawg: jmin (%d) must not exceed jmax (%d) -- the AmneziaWG fork's JunkPackets() underflows the gap and allocates a multi-gigabyte buffer otherwise", jmin, jmax)
 		}
 		if jmax > maxUDPPayload {
-			return fmt.Errorf("amneziawg: jmax (%d) is more than a UDP datagram carries (%d bytes)", jmax, maxUDPPayload)
+			return &legacySettingError{fmt.Errorf("amneziawg: jmax (%d) is more than a UDP datagram carries (%d bytes)", jmax, maxUDPPayload)}
 		}
 	}
 	for i, spec := range []string{p.AWG.I1, p.AWG.I2, p.AWG.I3, p.AWG.I4, p.AWG.I5} {
 		if err := validateAWGSignature(spec); err != nil {
-			return fmt.Errorf("amneziawg: i%d: %w", i+1, err)
+			return &legacySettingError{fmt.Errorf("amneziawg: i%d: %w", i+1, err)}
 		}
 	}
 	return nil
@@ -1831,7 +1834,7 @@ func (c *Config) IsFile(path string) bool {
 // both find the file as they left it. A config that was not read from path --
 // a new one, or one read elsewhere -- is written as before.
 func (c *Config) Save(path string) error {
-	if err := c.Validate(); err != nil {
+	if err := c.validateForSave(path); err != nil {
 		return fmt.Errorf("refusing to save invalid config: %w", err)
 	}
 	c.SchemaVersion = CurrentSchemaVersion // whatever it was loaded as, it's current now
@@ -1894,6 +1897,10 @@ func (c *Config) Save(path string) error {
 // Validate checks internal consistency: known variant, in-range profile
 // indices, and that every profile is individually valid.
 func (c *Config) Validate() error {
+	return c.validate(nil)
+}
+
+func (c *Config) validate(keep inactiveProfiles) error {
 	switch c.Variant {
 	case VariantMini, VariantFull:
 	default:
@@ -1907,6 +1914,9 @@ func (c *Config) Validate() error {
 	}
 	for i, p := range c.Profiles {
 		if err := p.Validate(); err != nil {
+			if i != c.PrimaryIndex && i != c.BackupIndex && keep.take(p) {
+				continue
+			}
 			return fmt.Errorf("profile %d (%s): %w", i, p.Remark, err)
 		}
 	}

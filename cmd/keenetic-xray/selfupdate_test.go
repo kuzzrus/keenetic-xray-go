@@ -49,6 +49,27 @@ func TestWatchPostUpdate_NoMarker(t *testing.T) {
 	}
 }
 
+func TestWatchPostUpdate_WarnsAboutIncompatibleSpare(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("KEENETIC_XRAY_CONFIG", filepath.Join(dir, "config.json"))
+	old := `{"primary_index":-1,"backup_index":-1,"profiles":[{"protocol":"amneziawg","address":"old.invalid","port":443,"awg":{"private_key":"test-key","peer_public_key":"peer","jc":"129"}}]}`
+	if err := os.WriteFile(configPath(), []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "self-update.json")
+	if err := selfupdate.WriteMarker(path, selfupdate.Marker{
+		PrevVersion: "0.32.143", IPKURL: "https://example.invalid/old.ipk", StartedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	out := make(chan botcontrol.Event, 1)
+	watchPostUpdate(context.Background(), fixedState(failover.StateActivePrimary), probeOK, path, out, func(string, ...any) {})
+	ev, ok := drainOne(t, out)
+	if !ok || !strings.Contains(ev.Text, "исключён") || strings.Contains(ev.Text, "test-key") {
+		t.Fatalf("unexpected update message: %q", ev.Text)
+	}
+}
+
 func TestWatchPostUpdate_Healthy(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "self-update.json")
 	if err := selfupdate.WriteMarker(path, selfupdate.Marker{

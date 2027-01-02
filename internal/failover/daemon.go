@@ -137,7 +137,7 @@ func (a *realActions) RotateBackupCandidate() bool {
 	for i := range a.cfg.Profiles {
 		p := &a.cfg.Profiles[i]
 		key := p.ImportKey()
-		if key == primary || a.backupTried[key] {
+		if key == primary || a.backupTried[key] || p.Validate() != nil {
 			continue
 		}
 		a.backupOverride = p

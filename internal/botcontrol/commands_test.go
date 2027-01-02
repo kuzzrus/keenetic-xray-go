@@ -1746,6 +1746,24 @@ func TestRouterHandler_SelfUpdate(t *testing.T) {
 	}
 }
 
+func TestShellRollbackNote(t *testing.T) {
+	for _, tool := range []string{"sha256sum", "openssl", ""} {
+		look := func(name string) (string, error) {
+			if name == tool {
+				return tool, nil
+			}
+			return "", exec.ErrNotFound
+		}
+		note := shellRollbackNote(true, look)
+		if tool != "" && note != "" || tool == "" && !strings.Contains(note, "opkg install coreutils-sha256sum") {
+			t.Errorf("%q: %s", tool, note)
+		}
+		if !strings.Contains(shellRollbackNote(false, look), "нет SHA-256") {
+			t.Error("missing hash warning")
+		}
+	}
+}
+
 func TestRouterHandler_SelfUpdate_LogsSuccess(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("no sh on PATH to exercise the update spawn")
@@ -1773,7 +1791,7 @@ func TestRouterHandler_SelfUpdate_LogsSuccess(t *testing.T) {
 		if !strings.Contains(line, "install.sh finished") {
 			t.Errorf("logged line = %q, want it to say the run finished", line)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(20 * time.Second): // includes the detached shell's two-second delay and CI scheduling
 		t.Fatal("Logf was never called for a successful run")
 	}
 }

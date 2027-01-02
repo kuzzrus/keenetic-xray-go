@@ -1868,10 +1868,13 @@ func (h *RouterHandler) selfUpdate(ctx context.Context) (string, error) {
 		m, err := selfupdate.NewMarker(version.Version, program, selfupdate.WayBack(h.SelfUpdateMarker, version.Version), nil)
 		if err != nil {
 			rollbackNote = " (без точки отката: " + err.Error() + ")"
-		} else if err := selfupdate.WriteMarker(h.SelfUpdateMarker, m); err != nil {
-			rollbackNote = " (маркер отката не записан: " + err.Error() + ")"
 		} else {
-			marker, wroteMarker = m, true
+			rollbackNote = shellRollbackNote(selfupdate.PrepareRollback(ctx, h.SelfUpdateMarker, &m), exec.LookPath)
+			if err := selfupdate.WriteMarker(h.SelfUpdateMarker, m); err != nil {
+				rollbackNote = " (маркер отката не записан: " + err.Error() + ")"
+			} else {
+				marker, wroteMarker = m, true
+			}
 		}
 	}
 	// unmark takes this attempt's marker back, when the attempt installed
@@ -2022,6 +2025,22 @@ func (h *RouterHandler) latestRelease(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("неожиданное имя релиза %q", tag)
 	}
 	return tag, nil
+}
+
+func shellRollbackNote(hasSum bool, lookPath func(string) (string, error)) string {
+	var reasons []string
+	if !hasSum {
+		reasons = append(reasons, "нет SHA-256 предыдущего пакета")
+	}
+	if _, err := lookPath("sha256sum"); err != nil {
+		if _, err := lookPath("openssl"); err != nil {
+			reasons = append(reasons, "нет sha256sum и openssl. Установите opkg install coreutils-sha256sum")
+		}
+	}
+	if len(reasons) == 0 {
+		return ""
+	}
+	return " (⚠️ аварийный откат из shell недоступен: " + strings.Join(reasons, ". ") + ")"
 }
 
 // selfUpdateFetch is the self-update chain's download of install.sh, as

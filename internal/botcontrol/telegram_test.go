@@ -739,6 +739,10 @@ func TestTelegramBot_StatusRoundTrip(t *testing.T) {
 	srv, fake := newFakeTelegram(t)
 	store := newBotStore(t)
 	mustRegister(t, store, "router-1")
+	// Complete the initial heartbeat before the bot can check online status.
+	if _, err := store.Dequeue("router-1"); err != nil {
+		t.Fatal(err)
+	}
 	bot := &TelegramBot{
 		Token:         "test-token",
 		AllowedChats:  map[int64]bool{1: true},

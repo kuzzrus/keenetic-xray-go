@@ -198,7 +198,7 @@ func TestNoteGood(t *testing.T) {
 		if url != ChecksumsURL("0.32.140") {
 			t.Errorf("asked for %s", url)
 		}
-		return []byte("aaa  other.ipk\nfeed  keenetic-xray_0.32.140-1_mipsel-3.4.ipk\n"), nil
+		return []byte(sumOf([]byte("other")) + "  other.ipk\n" + sumOf([]byte("ipk")) + "  keenetic-xray_0.32.140-1_mipsel-3.4.ipk\n"), nil
 	}
 	down := func(context.Context, string) ([]byte, error) { asked++; return nil, errors.New("no network") }
 
@@ -213,7 +213,7 @@ func TestNoteGood(t *testing.T) {
 	if err := NoteGood(context.Background(), path, g, sums); err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := ReadGood(path); got.SHA256 != "feed" {
+	if got, _ := ReadGood(path); got.SHA256 != sumOf([]byte("ipk")) {
 		t.Fatalf("sha256 = %q, want the release's", got.SHA256)
 	}
 	// And once it is all there, nobody is asked again.
@@ -249,6 +249,90 @@ func TestWayBack(t *testing.T) {
 
 // With the marker gone -- the update was long ago, or a restart took it -- the
 // way back is still there.
+func TestPrepareRollback_CacheAndNetwork(t *testing.T) {
+	for _, tc := range []struct {
+		name, candidate, downloaded string
+		fetch, install              bool
+	}{
+		{"offline", "good", "", false, true},
+		{"no room for cache", "", "good", true, true},
+		{"stale cache", "stale", "good", true, true},
+		{"corrupt download", "", "bad", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			marker := filepath.Join(dir, "self-update.json")
+			m := Marker{PrevVersion: "0.32.144", IPKURL: PackageURL("0.32.144", "mipsel-3.4", true)}
+			if tc.candidate != "" {
+				if err := writeRaw(filepath.Join(dir, "watchdog-next.ipk"), tc.candidate); err != nil {
+					t.Fatal(err)
+				}
+			}
+			get := func(_ context.Context, url string, _ int64) ([]byte, error) {
+				if url != ChecksumsURL(m.PrevVersion) {
+					t.Fatal(url)
+				}
+				return []byte(sumOf([]byte("good")) + "  " + path.Base(m.IPKURL) + "\n"), nil
+			}
+			if !prepareRollback(context.Background(), marker, &m, get) || m.SHA256 != sumOf([]byte("good")) {
+				t.Fatalf("missing digest: %q", m.SHA256)
+			}
+			writeMarkerT(t, marker, m)
+			fetched, installed := false, false
+			err := Rollback(context.Background(), marker, RollbackOptions{
+				DownloadPath: filepath.Join(dir, "download.ipk"),
+				Fetch: func(_ context.Context, url, dest string) error {
+					fetched = true
+					if url != m.IPKURL {
+						t.Fatal(url)
+					}
+					return writeRaw(dest, tc.downloaded)
+				},
+				OpkgInstall: func(_ context.Context, ipk string) error {
+					installed = true
+					if !matchesPackage(ipk, m.SHA256) {
+						t.Fatal("wrong bytes passed to opkg")
+					}
+					return nil
+				},
+			})
+			if fetched != tc.fetch || installed != tc.install || (err == nil) != tc.install {
+				t.Fatalf("fetch %v, install %v, err %v", fetched, installed, err)
+			}
+		})
+	}
+}
+
+func TestPrepareRollback_PrunesOnlyStaleCache(t *testing.T) {
+	dir := t.TempDir()
+	cache := filepath.Join(dir, "watchdog-rollback.ipk")
+	m := Marker{SHA256: sumOf([]byte("good"))}
+	for _, s := range []string{"old", "good"} {
+		if err := writeRaw(cache, s); err != nil {
+			t.Fatal(err)
+		}
+		if !prepareRollback(t.Context(), filepath.Join(dir, "marker"), &m, nil) {
+			t.Fatal("lost pinned digest")
+		}
+		got, err := os.ReadFile(cache)
+		if s == "old" && !os.IsNotExist(err) || s == "good" && string(got) != "good" {
+			t.Fatalf("cache %s: %q, %v", s, got, err)
+		}
+	}
+}
+
+func TestPrepareRollback_BadSums(t *testing.T) {
+	name := "x.ipk"
+	row := strings.Repeat("a", 64) + "  " + name + "\n"
+	for _, sums := range []string{"", "bad  x.ipk", row + row, row + "not a list", strings.ReplaceAll(row, "x.ipk", "y.ipk")} {
+		m := Marker{PrevVersion: "0.32.144", IPKURL: "https://example.invalid/" + name}
+		get := func(context.Context, string, int64) ([]byte, error) { return []byte(sums), nil }
+		if prepareRollback(context.Background(), filepath.Join(t.TempDir(), "marker"), &m, get) || m.SHA256 != "" {
+			t.Errorf("accepted %q", sums)
+		}
+	}
+}
+
 func TestRollback_ToTheLastGoodVersionWithoutAMarker(t *testing.T) {
 	const ipkBody = "ipk-bytes"
 	marker := filepath.Join(t.TempDir(), "self-update.json")

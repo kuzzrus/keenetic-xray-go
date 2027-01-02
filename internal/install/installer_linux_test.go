@@ -142,6 +142,43 @@ if [ -n "$out" ]; then echo "$body" > "$out"; else echo "$body"; fi
 	}
 }
 
+func TestInstaller_ReclaimsOnlyCandidate(t *testing.T) {
+	dir := t.TempDir()
+	script := relocated(t, dir, "install.sh")
+	data, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, body, ok := strings.Cut(string(data), "fits() {")
+	if !ok {
+		t.Fatal("missing fits")
+	}
+	body, _, ok = strings.Cut(body, "\n}")
+	if !ok {
+		t.Fatal("missing end of fits")
+	}
+	next, cache := filepath.Join(dir, "watchdog-next.ipk"), filepath.Join(dir, "watchdog-rollback.ipk")
+	putFile(t, next, "candidate")
+	putFile(t, cache, "working")
+	putFile(t, filepath.Join(dir, "sbin", "keenetic-xray"), "program")
+	putFile(t, script, `set -eu
+cache_dir="$DIR"
+TMP_IPK="$DIR/package.ipk"
+TMP_DIR=/tmp
+OPT_FREE=1
+ASSET_URL=package.ipk
+free_kb() { if [ -f "$DIR/watchdog-next.ipk" ]; then echo 1; else echo 1024; fi; }
+fits() {`+body+"\n}\nfits\n")
+	putFile(t, filepath.Join(dir, "package.ipk"), "new")
+	out, code := runScript(t, dir, script, []string{"DIR=" + dir})
+	if _, err := os.Stat(next); !os.IsNotExist(err) || code != 0 {
+		t.Fatalf("candidate: %v, exit %d: %s", err, code, out)
+	}
+	if got, _ := os.ReadFile(cache); string(got) != "working" {
+		t.Fatal("discarded rollback package")
+	}
+}
+
 // A router with 128 MB of RAM gets the program unpacked, where its flash has room.
 func TestInstaller_WhichPackage(t *testing.T) {
 	if os.Getenv("KX_TEST_SHELL") != "" {
@@ -226,6 +263,14 @@ esac
 			}
 			if got := readLines(t, filepath.Join(dir, "given")); got[0] != want {
 				t.Errorf("opkg is given %q, want %s\n%s", got, want, out)
+			}
+			cache, err := os.ReadFile(filepath.Join(dir, "var/log/keenetic-xray/watchdog-next.ipk"))
+			if tc.freeKB >= 40960 {
+				if err != nil || string(cache) != want {
+					t.Errorf("verified candidate = %q, %v", cache, err)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Error("kept an extra IPK on tight storage")
 			}
 		})
 	}

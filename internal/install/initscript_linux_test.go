@@ -4,8 +4,6 @@ package install
 
 import (
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/kuzzrus/keenetic-xray-go/internal/selfupdate"
 )
 
 // These run the real packaging/init.d/S99keenetic-xray against a
@@ -373,10 +373,9 @@ func TestWatchdogScript_ShellRollbackWhenTheBinaryCannotRun(t *testing.T) {
 	if err := os.Chmod(e.bin, 0o644); err != nil { // the "new version": can't execute
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("old-ipk")) }))
-	defer srv.Close()
 	marker := filepath.Join(e.logDir, "self-update.json")
-	if err := os.WriteFile(marker, []byte(`{"prev_version":"0.32.82","ipk_url":"`+srv.URL+`/old.ipk","arch":"x"}`), 0o644); err != nil {
+	url := selfupdate.IPKURL("0.32.82", "mipsel-3.4")
+	if err := os.WriteFile(marker, []byte(`{"prev_version":"0.32.82","ipk_url":"`+url+`","sha256":"`+sumOf("old-ipk")+`"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	// opkg "installing the old version" puts a runnable binary back.
@@ -384,6 +383,7 @@ func TestWatchdogScript_ShellRollbackWhenTheBinaryCannotRun(t *testing.T) {
 	if err := os.MkdirAll(fakeBin, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	putFile(t, filepath.Join(fakeBin, "curl"), "#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\nprintf old-ipk >\"$2\"\n")
 	if err := os.WriteFile(filepath.Join(fakeBin, "opkg"), []byte("#!/bin/sh\necho \"opkg $*\"\nchmod +x \"$KEENETIC_XRAY_BIN\"\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -395,7 +395,7 @@ func TestWatchdogScript_ShellRollbackWhenTheBinaryCannotRun(t *testing.T) {
 
 	tick()
 	log, _ := os.ReadFile(logFile)
-	for _, want := range []string{"rolling back to " + srv.URL, "opkg install --force-downgrade --force-reinstall /tmp/keenetic-xray-rollback.", "rollback installed"} {
+	for _, want := range []string{"rolling back to " + url, "opkg install --force-downgrade --force-reinstall /tmp/keenetic-xray-rollback.", "rollback installed"} {
 		if !strings.Contains(string(log), want) {
 			t.Errorf("log lacks %q:\n%s", want, log)
 		}

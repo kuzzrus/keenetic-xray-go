@@ -90,7 +90,7 @@ func Serve(ctx context.Context, config string) error {
 		case <-tick.C:
 		}
 		now, ok := wanted(dir)
-		if !ok || now.Port != c.Port || now.Enabled != c.Enabled {
+		if !ok || now.Port != c.Port || now.Enabled != c.Enabled || now.Restart != c.Restart {
 			return nil
 		}
 	}

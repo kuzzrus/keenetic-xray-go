@@ -63,7 +63,7 @@ func TestMCPSecretDelivery(t *testing.T) {
 	}))
 	defer srv.Close()
 	b := TelegramBot{Store: store, AllowedChats: map[int64]bool{7: true}, Token: "fake", APIBase: srv.URL, ResultTimeout: 2 * time.Second}
-	seen := answerCommands(t, store, "home", []Result{{Output: "ok"}, {Output: "ok"}, {Output: "ok"}})
+	seen := answerCommands(t, store, "home", []Result{{Output: "ok"}, {Output: "ok"}, {Output: "verified"}, {Output: "ok"}})
 	command := func(args ...string) string { return b.mcpExecute(t.Context(), 7, "home", args) }
 	if command("https", "router.test") != "ok" || command("rotate") != "ok" {
 		t.Fatal("setup failed")

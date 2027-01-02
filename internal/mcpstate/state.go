@@ -30,6 +30,7 @@ type Settings struct {
 	Host      string
 	LAN       string
 	Published bool
+	Restart   uint64
 	Digest    string
 }
 
@@ -177,6 +178,16 @@ func (d Dir) Control(ctx context.Context, args []string) (string, error) {
 		val = args[1]
 	}
 	switch op {
+	case "restart":
+		if !s.Enabled {
+			return "", errors.New("MCP выключен")
+		}
+		s.Restart++
+	case "verify":
+		if len(args) != 4 || !s.Enabled || s.Digest != val || s.Host != args[2] || s.LAN != args[3] {
+			return "", errors.New("проверьте состояние, домен и токен на роутере")
+		}
+		return "verified", nil
 	case "publish", "unpublish":
 		return d.publish(ctx, s, op == "publish", ndmc)
 	case "lan":
@@ -220,6 +231,9 @@ func (d Dir) Control(ctx context.Context, args []string) (string, error) {
 		return "Разрешён один повтор идентичного вызова " + q.Tool, nil
 	case "status":
 	case "test":
+		if len(args) > 1 && (len(args) != 4 || args[1] != s.Digest || args[2] != s.Host || args[3] != s.LAN) {
+			return "", errors.New("настройки сервера и роутера различаются")
+		}
 		if !s.Enabled {
 			return "", errors.New("MCP выключен")
 		}

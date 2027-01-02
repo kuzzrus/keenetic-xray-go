@@ -25,14 +25,19 @@ type output struct {
 	Truncated bool   `json:"truncated"`
 }
 type limited struct {
-	buf  bytes.Buffer
-	full bool
+	buf   bytes.Buffer
+	full  bool
+	limit int
 }
 
 func (b *limited) Write(p []byte) (int, error) {
 	n := len(p)
-	if n > maxChunk-b.buf.Len() {
-		p = p[:maxChunk-b.buf.Len()]
+	capacity := b.limit
+	if capacity == 0 {
+		capacity = maxChunk
+	}
+	if n > capacity-b.buf.Len() {
+		p = p[:capacity-b.buf.Len()]
 		b.full = true
 	}
 	b.buf.Write(p)
@@ -47,6 +52,9 @@ func run(ctx context.Context, name string, args []string, input string) (output,
 	cmd.WaitDelay = time.Second
 	isolate(cmd)
 	var out, errout limited
+	if name == "ndmc" && len(args) == 2 && args[1] == "show running-config" {
+		out.limit = maxFile
+	}
 	cmd.Stdout = &out
 	cmd.Stderr = &errout
 	err := cmd.Run()

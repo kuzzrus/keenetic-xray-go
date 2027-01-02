@@ -23,10 +23,11 @@ type snapshot struct {
 	Missing bool
 }
 type transaction struct {
-	ID     string
-	Until  int64
-	Before *snapshot
-	Undo   string
+	Attempted bool
+	ID        string
+	Until     int64
+	Before    *snapshot
+	Undo      string
 }
 
 func regular(path string) (*os.File, error) {
@@ -72,6 +73,12 @@ func capture(path string) (snapshot, error) {
 }
 
 func (s *server) revert(ctx context.Context, p transaction) error {
+	// Arbitrary compensation is not idempotent. Persist the attempt
+	// before starting it so crashes never cause an endless replay.
+	p.Attempted = true
+	if err := s.dir.Save("pending", p); err != nil {
+		return errors.New("cannot record rollback attempt")
+	}
 	var err error
 	if b := p.Before; b != nil {
 		if b.Missing {
@@ -111,7 +118,7 @@ func (s *server) recoverExpired(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if time.Now().Unix() < p.Until {
+	if p.Attempted || time.Now().Unix() < p.Until {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)

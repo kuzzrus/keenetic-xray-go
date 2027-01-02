@@ -89,7 +89,7 @@ func (s *server) approve(name string, raw []byte, binding string) error {
 		}
 	}
 	s.audit(name, "approval-required")
-	return fmt.Errorf("Owner approval required via Telegram for %s. ID %s SHA-256 %s. Show owner exact arguments including rollback, then retry unchanged within 180 seconds", name, q.ID, q.Hash)
+	return fmt.Errorf("owner approval required for %s. ID %s SHA-256 %s. Show owner exact arguments including rollback. On router: keenetic-xray mcp approve %s. Retry unchanged within 180 seconds", name, q.ID, q.Hash, q.ID)
 }
 
 func (s *server) call(ctx context.Context, name string, m map[string]json.RawMessage, binding string) (any, error) {
@@ -111,7 +111,7 @@ func (s *server) call(ctx context.Context, name string, m map[string]json.RawMes
 	active := err == nil
 	switch name {
 	case "pending":
-		return map[string]any{"pending": active, "until": p.Until}, nil
+		return map[string]any{"pending": active, "until": p.Until, "rollbackAttempted": p.Attempted}, nil
 	case "confirm", "rollback":
 		if !active || a.ID == "" || p.ID != a.ID {
 			return nil, errors.New("invalid transaction")
@@ -119,7 +119,7 @@ func (s *server) call(ctx context.Context, name string, m map[string]json.RawMes
 		if name == "rollback" {
 			return "reverted", s.revert(ctx, p)
 		}
-		if time.Now().Unix() >= p.Until {
+		if p.Attempted || time.Now().Unix() >= p.Until {
 			return nil, errors.New("expired")
 		}
 		return "committed", os.Remove(s.dir.Path("pending"))

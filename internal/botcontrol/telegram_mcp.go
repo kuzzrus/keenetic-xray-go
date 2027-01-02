@@ -38,6 +38,7 @@ func mcpMenu(id string) inlineKeyboard {
 	return inlineKeyboard{InlineKeyboard: [][]inlineButton{
 		{btn("Статус", "status"), btn("Тест подключения", "test")},
 		{btn("Включить", "enable"), btn("Выключить", "off")},
+		{btn("Перезапустить только MCP", "restart")},
 		{btn("Порт", "port"), btn("IP/CIDR", "allow")},
 		{btn("HTTPS · KeenDNS / CrazeDNS", "https"), btn("LAN HTTPS", "lan")},
 		{btn("Опубликовать", "expose"), btn("Снять публикацию", "unpublish")},
@@ -78,7 +79,7 @@ func (b *TelegramBot) mcpCallback(ctx context.Context, cb tgCallbackQuery, op, i
 			text = "Создать токен? Старый токен перестанет работать."
 		}
 		kb = inlineKeyboard{InlineKeyboard: [][]inlineButton{{{Text: "Подтвердить", CallbackData: "mcp:" + action + ":" + id}, {Text: "Отмена", CallbackData: "mcp:menu:" + id}}}}
-	case "status", "test", "off", "revoke", "rotate", "on", "connect", "publish", "unpublish":
+	case "status", "test", "off", "revoke", "rotate", "on", "connect", "publish", "unpublish", "restart":
 		b.inBackground(cb.Message.Chat.ID, func() {
 			out := b.mcpExecute(ctx, cb.Message.Chat.ID, id, []string{op})
 			b.editCB(ctx, cb, out, kb)
@@ -130,7 +131,7 @@ func (b *TelegramBot) mcpExecute(ctx context.Context, chat int64, id string, arg
 		if cred.Token == "" || !mcpstate.ValidHost(cred.Host) && !mcpstate.ValidLAN(cred.LAN) {
 			return "Сначала настройте HTTPS и создайте токен."
 		}
-		return b.sendMCP(ctx, chat, cred)
+		args = []string{"verify", mcpstate.Hash(cred.Token), cred.Host, cred.LAN}
 	}
 	if !routerOnline(b.Store.LastPollAt(id)) {
 		return "Роутер офлайн. Команда не поставлена в очередь."
@@ -165,7 +166,11 @@ func (b *TelegramBot) mcpExecute(ctx context.Context, chat int64, id string, arg
 		if len(args) != 2 {
 			return "Нужен один аргумент"
 		}
-	case "test", "allow", "on", "off", "status", "publish", "unpublish":
+	case "test":
+		if cred.Token != "" && cred.Host != "" {
+			args = []string{"test", mcpstate.Hash(cred.Token), cred.Host, cred.LAN}
+		}
+	case "allow", "on", "off", "status", "publish", "unpublish", "connect", "restart":
 	default:
 		return "Неизвестная команда MCP"
 	}
@@ -185,6 +190,11 @@ func (b *TelegramBot) mcpExecute(ctx context.Context, chat int64, id string, arg
 		return "MCP · " + res.Err
 	}
 	switch op {
+	case "connect":
+		if res.Output != "verified" {
+			return "Сначала проверьте настройки MCP на роутере."
+		}
+		return b.sendMCP(ctx, chat, cred)
 	case "rotate", "revoke", "https", "lan":
 		if dir.Save(file, cred) != nil {
 			return "Роутер принял изменение, но сервер не сохранил параметры. Повторите операцию."

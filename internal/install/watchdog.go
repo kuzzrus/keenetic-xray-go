@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/opkg"
+	"github.com/kuzzrus/keenetic-xray-go/internal/selfupdate"
 )
 
 // WatchdogMarker tags the cron line this package manages, so it can be
@@ -141,9 +142,8 @@ var shellRollback string
 // start) -- since the hook *is* that binary (UPD-02, whose Go half was
 // fixed 2026-09-20; this is the rest the 2026-09-27 review pointed at).
 // Then, if a self-update left its marker next to this log, the script
-// rolls back on its own: the marker's ipk_url, opkg, init start. Once per
-// marker -- it's renamed before the attempt -- so a version that is
-// broken too can't turn every tick into another download and reinstall.
+// rolls back on its own. Bounded network retries share one marker claim.
+// The verified package can be installed at most once per marker.
 func writeWatchdogScript(scriptPath, initScript, logFile, binaryPath string) error {
 	if err := os.MkdirAll(filepath.Dir(scriptPath), 0o755); err != nil {
 		return fmt.Errorf("creating script directory: %w", err)
@@ -169,7 +169,7 @@ if "$INIT" status >/dev/null 2>&1; then
 	exit 0
 fi
 echo "$(date '+%%Y-%%m-%%d %%H:%%M:%%S') daemon STILL not running (hook exit $rc)" >>"$LOG"
-`, WatchdogMarker, initScript, logFile, binaryPath) + shellRollback
+`, WatchdogMarker, initScript, logFile, binaryPath) + strings.ReplaceAll(shellRollback, "@REPO@", selfupdate.Repo)
 	if err := os.WriteFile(scriptPath, []byte(body), 0o755); err != nil {
 		return fmt.Errorf("writing %s: %w", scriptPath, err)
 	}

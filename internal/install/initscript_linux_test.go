@@ -12,6 +12,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/kuzzrus/keenetic-xray-go/internal/selfupdate"
 )
 
 // These run the real packaging/init.d/S99keenetic-xray against a
@@ -372,7 +374,7 @@ func TestWatchdogScript_ShellRollbackWhenTheBinaryCannotRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	marker := filepath.Join(e.logDir, "self-update.json")
-	const url = "https://github.com/kuzzrus/keenetic-xray-go/releases/download/v0.32.82/old.ipk"
+	url := selfupdate.IPKURL("0.32.82", "mipsel-3.4")
 	if err := os.WriteFile(marker, []byte(`{"prev_version":"0.32.82","ipk_url":"`+url+`","sha256":"`+sumOf("old-ipk")+`"}`), 0o644); err != nil {
 		t.Fatal(err)
 	}

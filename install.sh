@@ -367,6 +367,7 @@ fi
 # about what the program inside does, which comes packed; unpacked, a third more, on
 # a flash that compresses it. The old one makes room, unless it is still running
 # somewhere after the package has stopped the daemon.
+cache_dir="${KEENETIC_XRAY_LOG_DIR:-/opt/var/log/keenetic-xray}"
 fits() {
     [ -f /opt/sbin/keenetic-xray ] || return 0 # a first install: nothing to lose
     if [ -z "$OPT_FREE" ] || [ "$OPT_FREE" -ge 40960 ]; then return 0; fi
@@ -384,6 +385,16 @@ fits() {
     done
     [ -n "$fi_hint" ] || fi_have=$((fi_have + fi_old))
     [ "$fi_have" -lt "$fi_need" ] || return 0
+    # Only the unpromoted candidate is disposable. Keep the package
+    # pinned for emergency rollback even on a nearly full flash.
+    fi_candidate="$cache_dir/watchdog-next.ipk"
+    if [ -f "$fi_candidate" ] && [ ! -L "$fi_candidate" ] && rm -f "$fi_candidate"; then
+        sync
+        fi_have="$(free_kb /opt)"
+        case "$fi_have" in *[!0-9]* | "") fi_have=0 ;; esac
+        [ -n "$fi_hint" ] || fi_have=$((fi_have + fi_old))
+        [ "$fi_have" -lt "$fi_need" ] || return 0
+    fi
     echo "keenetic-xray: на /opt не хватит места для обновления: нужно $fi_need КБ, найдётся $fi_have.$fi_hint Установленная версия не тронута." >&2
     return 1
 }
@@ -396,7 +407,6 @@ opkg install "$TMP_IPK"
 # confirmed the version works and checked the exact package hash again.
 if [ "$TMP_DIR" = /opt ] && [ -n "$WANT_SUM" ] && [ "$GOT_SUM" = "$WANT_SUM" ] &&
     [ "$(free_kb /opt)" -ge 40960 ] 2>/dev/null; then
-    cache_dir="${KEENETIC_XRAY_LOG_DIR:-/opt/var/log/keenetic-xray}"
     if mkdir -p "$cache_dir" && [ "$(free_kb "$cache_dir")" -ge 40960 ] 2>/dev/null; then
         mv -f "$TMP_IPK" "$cache_dir/watchdog-next.ipk" || echo "keenetic-xray: offline rollback cache unavailable" >&2
     fi

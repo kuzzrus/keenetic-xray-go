@@ -699,11 +699,27 @@ func prepareRollback(ctx context.Context, markerPath string, m *Marker, get func
 	m.SHA256 = strings.ToLower(m.SHA256)
 	dir := filepath.Dir(markerPath)
 	next := filepath.Join(dir, "watchdog-next.ipk")
+	cache := filepath.Join(dir, "watchdog-rollback.ipk")
 	if matchesPackage(next, m.SHA256) {
 		// The previous cached package remains intact until the atomic rename.
-		_ = os.Rename(next, filepath.Join(dir, "watchdog-rollback.ipk"))
+		if os.Rename(next, cache) == nil {
+			return true
+		}
 	}
+	// A mismatched cache can never be used by this marker. Leave read
+	// errors and special files alone (in particular, don't follow links).
+	pruneStaleIPK(cache, m.SHA256)
 	return true
+}
+
+func pruneStaleIPK(file, want string) {
+	info, err := os.Lstat(file)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxIPK {
+		return
+	}
+	if got, err := FileSHA256(file); err == nil && got != want {
+		_ = os.Remove(file)
+	}
 }
 
 func matchesPackage(file, want string) bool {

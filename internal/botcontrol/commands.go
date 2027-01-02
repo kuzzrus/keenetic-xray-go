@@ -1869,9 +1869,7 @@ func (h *RouterHandler) selfUpdate(ctx context.Context) (string, error) {
 		if err != nil {
 			rollbackNote = " (без точки отката: " + err.Error() + ")"
 		} else {
-			if !selfupdate.PrepareRollback(ctx, h.SelfUpdateMarker, &m) {
-				rollbackNote = " (нет SHA-256 предыдущего пакета: аварийный откат из shell недоступен)"
-			}
+			rollbackNote = shellRollbackNote(selfupdate.PrepareRollback(ctx, h.SelfUpdateMarker, &m), exec.LookPath)
 			if err := selfupdate.WriteMarker(h.SelfUpdateMarker, m); err != nil {
 				rollbackNote = " (маркер отката не записан: " + err.Error() + ")"
 			} else {
@@ -2027,6 +2025,22 @@ func (h *RouterHandler) latestRelease(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("неожиданное имя релиза %q", tag)
 	}
 	return tag, nil
+}
+
+func shellRollbackNote(hasSum bool, lookPath func(string) (string, error)) string {
+	var reasons []string
+	if !hasSum {
+		reasons = append(reasons, "нет SHA-256 предыдущего пакета")
+	}
+	if _, err := lookPath("sha256sum"); err != nil {
+		if _, err := lookPath("openssl"); err != nil {
+			reasons = append(reasons, "нет sha256sum и openssl. Установите opkg install coreutils-sha256sum")
+		}
+	}
+	if len(reasons) == 0 {
+		return ""
+	}
+	return " (⚠️ аварийный откат из shell недоступен: " + strings.Join(reasons, ". ") + ")"
 }
 
 // selfUpdateFetch is the self-update chain's download of install.sh, as

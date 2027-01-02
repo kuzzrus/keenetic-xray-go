@@ -303,6 +303,24 @@ func TestPrepareRollback_CacheAndNetwork(t *testing.T) {
 	}
 }
 
+func TestPrepareRollback_PrunesOnlyStaleCache(t *testing.T) {
+	dir := t.TempDir()
+	cache := filepath.Join(dir, "watchdog-rollback.ipk")
+	m := Marker{SHA256: sumOf([]byte("good"))}
+	for _, s := range []string{"old", "good"} {
+		if err := writeRaw(cache, s); err != nil {
+			t.Fatal(err)
+		}
+		if !prepareRollback(t.Context(), filepath.Join(dir, "marker"), &m, nil) {
+			t.Fatal("lost pinned digest")
+		}
+		got, err := os.ReadFile(cache)
+		if s == "old" && !os.IsNotExist(err) || s == "good" && string(got) != "good" {
+			t.Fatalf("cache %s: %q, %v", s, got, err)
+		}
+	}
+}
+
 func TestPrepareRollback_BadSums(t *testing.T) {
 	name := "x.ipk"
 	row := strings.Repeat("a", 64) + "  " + name + "\n"

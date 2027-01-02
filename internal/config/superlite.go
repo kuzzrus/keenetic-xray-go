@@ -42,7 +42,7 @@ func (c *Config) SuperliteBlocker() (lacks, profile string) {
 // profile, or a profile on a superlite core, has to ask here first.
 func (p *Profile) SuperliteLacks() string {
 	switch p.Protocol {
-	case "":
+	case "", "vless": // Validate and the generator take both for VLESS
 	case "amneziawg":
 		return "AmneziaWG"
 	default: // naive: a process of its own, xray only reaches it over socks

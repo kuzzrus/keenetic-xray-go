@@ -227,6 +227,13 @@ func TestSuperliteLacks(t *testing.T) {
 			t.Errorf("%s: SuperliteLacks = %q, want %q", c.name, got, want[c.name])
 		}
 	}
+	// A hand-written or imported config may name the protocol that "" stands for.
+	for network, want := range map[string]string{"ws": "WebSocket", "grpc": "gRPC", "tcp": ""} {
+		named := Profile{Protocol: "vless", Network: network}
+		if got := named.SuperliteLacks(); got != want {
+			t.Errorf(`protocol "vless" over %s: SuperliteLacks = %q, want %q`, network, got, want)
+		}
+	}
 	// not TLS, so no ALPN of ours: REALITY speaks HTTP/2 whatever the link says
 	p := Profile{Network: "xhttp", Security: "reality", ALPN: []string{"h3"}}
 	if got := p.SuperliteLacks(); got != "" {

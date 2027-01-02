@@ -55,7 +55,8 @@ func running() string { return trimV(version.Version) }
 // package that is installed: on a router with 128 MB of RAM, the unpacked one.
 func TestWatchPostUpdate_NotesTheVersionThatCameUp(t *testing.T) {
 	name := "keenetic-xray_" + running() + "-1_mipsel-3.4_unpacked.ipk"
-	asRouter(t, "mipsel-3.4", false, "aaa  keenetic-xray_"+running()+"-1_mipsel-3.4.ipk\nfeed  "+name+"\n")
+	sum := strings.Repeat("feed", 16)
+	asRouter(t, "mipsel-3.4", false, strings.Repeat("a", 64)+"  keenetic-xray_"+running()+"-1_mipsel-3.4.ipk\n"+sum+"  "+name+"\n")
 	marker := filepath.Join(t.TempDir(), "self-update.json")
 	if err := selfupdate.WriteMarker(marker, selfupdate.Marker{
 		PrevVersion: "0.26.6", IPKURL: "https://h/x.ipk", Arch: "mipsel-3.4", StartedAt: time.Now(),
@@ -68,7 +69,7 @@ func TestWatchPostUpdate_NotesTheVersionThatCameUp(t *testing.T) {
 		t.Fatalf("want a ✅ confirmation, got %+v ok=%v", ev, ok)
 	}
 	g, ok := selfupdate.ReadGood(selfupdate.GoodPath(marker))
-	if !ok || g.Version != running() || !strings.HasSuffix(g.IPKURL, "/"+name) || g.SHA256 != "feed" {
+	if !ok || g.Version != running() || !strings.HasSuffix(g.IPKURL, "/"+name) || g.SHA256 != sum {
 		t.Errorf("noted as working: %+v (there: %v), want %s with its sum", g, ok, name)
 	}
 }

@@ -83,6 +83,7 @@ func TestTunRouteLists(t *testing.T) {
 		{Name: "c"}, // the Proxy0 default
 		{Name: "d", Interface: "OpkgTun0"},
 		{Name: "e", Interface: "OpkgTun1"},
+		{Name: "off", Interface: "OpkgTun0", Disabled: true},
 	}
 	if got := strings.Join(tunRouteLists(cfg, "OpkgTun0"), ","); got != "a,d" {
 		t.Errorf("tunRouteLists(OpkgTun0) = %q, want a,d", got)
@@ -119,9 +120,7 @@ func TestCmdTransport_TunOnWithoutRouter(t *testing.T) {
 	}
 }
 
-// `off` frees the pinned interface name (so the next `on` picks the lowest
-// free one again) but leaves the operator's route lists alone -- it only
-// warns about them.
+// A list pins its interface until it is disabled or moved.
 func TestCmdTransport_TunOff(t *testing.T) {
 	cfgFile := filepath.Join(t.TempDir(), "config.json")
 	t.Setenv("KEENETIC_XRAY_CONFIG", cfgFile)
@@ -132,15 +131,27 @@ func TestCmdTransport_TunOff(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out := captureStdout(t, func() {
-		if err := run([]string{"transport", "tun", "off"}); err != nil {
-			t.Errorf("transport tun off: %v", err)
-		}
-	})
-	if !strings.Contains(out, "yt") || !strings.Contains(out, "OpkgTun0") {
-		t.Errorf("no warning about the route list that targets the interface:\n%s", out)
+	if err := run([]string{"transport", "tun", "off"}); err == nil || !strings.Contains(err.Error(), "yt") || !strings.Contains(err.Error(), "OpkgTun0") {
+		t.Fatalf("no refusal for an active list: %v", err)
 	}
 	got, err := config.Load(cfgFile)
+	if err != nil || got.TunTransport != cfg.TunTransport {
+		t.Fatalf("blocked action changed config, err=%v", err)
+	}
+	got.Routing.Lists[0].Disabled = true
+	if err := got.Save(cfgFile); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	t.Setenv("KEENETIC_XRAY_POSTINST", "1")
+	if err := os.WriteFile(filepath.Join(bin, "ndmc"), []byte("#!/bin/sh\necho 'interface Bridge0'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"transport", "tun", "off"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = config.Load(cfgFile)
 	if err != nil {
 		t.Fatal(err)
 	}

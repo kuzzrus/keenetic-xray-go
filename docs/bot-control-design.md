@@ -375,6 +375,13 @@ also `/watchdog <router> show|enable|disable|log` as text commands.
   `set_inbound`. The router keeps the port number and omits the disabled
   listener from the live xray config. Both default to enabled. Leave one
   available for tunnel probes and downloads. With SOCKS5 off these use HTTP.
+- The WG buttons also appear directly on this screen. The server sends
+  `wg_off_checked` so an older agent cannot perform an unchecked removal.
+  New agents check both this command and legacy `wg_off` against configured
+  lists, the router's routes and policies, and Susanin's egress.
+  The same version check protects explicit Proxy and TUN shutdowns
+  (`proxy0_off_checked`, `tun_off_checked`). Their route and policy checks
+  run before changing the router or the saved config.
 - `Proxy → SOCKS5` / `Proxy → HTTP` (`ptpr:<id>:<proto>`) select an enabled
   inbound for the Keenetic Proxy interface. Applied via `proxy0_config`
   (`args = [proto, ""]`).

@@ -171,6 +171,7 @@ func portsTransportScreenText(id string) string {
 	return "⚙️ Порты и транспорт " + id + "\n\n" +
 		"SOCKS5 и HTTP можно выключать по отдельности. Xray закроет порт и запомнит его номер. Оставь один вход для проверок связи и обновлений.\n\n" +
 		"Если Proxy использует SOCKS5, сначала включи HTTP и нажми «Proxy → HTTP». Затем выбери «SOCKS5 выкл». Для отключения HTTP сделай наоборот.\n\n" +
+		"Перед отключением WG перенеси его маршруты и политики на другой интерфейс. Если транспорт занят или роутер не ответил, бот отменит отключение.\n\n" +
 		"• Порты — сменить номера локальных входов SOCKS/HTTP.\n" +
 		"• Proxy → SOCKS5 / HTTP — выбрать протокол интерфейса Keenetic.\n" +
 		"• Интерфейс — Proxy0 (по умолчанию), Proxy1, Proxy2 …\n\n" +
@@ -191,11 +192,12 @@ func portsTransportScreenKB(id string) inlineKeyboard {
 		{{Text: "✏️ Порты SOCKS/HTTP", CallbackData: "ptwiz:" + id}},
 		{{Text: "✅ SOCKS5 вкл", CallbackData: "ptin:" + id + ":socks5:on"}, {Text: "⛔ SOCKS5 выкл", CallbackData: "ptin:" + id + ":socks5:off"}},
 		{{Text: "✅ HTTP вкл", CallbackData: "ptin:" + id + ":http:on"}, {Text: "⛔ HTTP выкл", CallbackData: "ptin:" + id + ":http:off"}},
+		{{Text: "✅ WG вкл", CallbackData: "act:wg_on:" + id}, {Text: "⛔ WG выкл", CallbackData: "act:wg_off:" + id}},
 		{{Text: "Proxy → SOCKS5", CallbackData: "ptpr:" + id + ":socks5"}, {Text: "Proxy → HTTP", CallbackData: "ptpr:" + id + ":http"}},
 		{{Text: "✏️ Интерфейс Keenetic", CallbackData: "ptif:" + id}},
 		{{Text: "📶 MSS: Авто", CallbackData: "ptmss:" + id + ":auto"}, {Text: "1400", CallbackData: "ptmss:" + id + ":1400"}},
 		{{Text: "1280", CallbackData: "ptmss:" + id + ":1280"}, {Text: "MSS: Выкл", CallbackData: "ptmss:" + id + ":off"}},
-		{{Text: "🔌 WG-транспорт", CallbackData: "wgt:" + id}, {Text: "🧭 DNS", CallbackData: "dnsm:" + id}},
+		{{Text: "🔌 Подробнее о WG", CallbackData: "wgt:" + id}, {Text: "🧭 DNS", CallbackData: "dnsm:" + id}},
 		{{Text: "🕳 TUN-транспорт (эксперим.)", CallbackData: "tunt:" + id}},
 		{{Text: "📊 Показать", CallbackData: "act:proxy0_show:" + id}, {Text: "⬅️ Назад", CallbackData: "router:" + id}},
 	}}
@@ -211,7 +213,7 @@ func wgTransportScreenText(id string) string {
 		"Интерфейс берётся первый свободный (Wireguard4…), метка `keenetic-xray-wg` — " +
 		"твои ручные WG-туннели не трогаются. У интерфейса свой MTU 1280 и встроенный клампинг MSS, " +
 		"так что видео здесь не залипает.\n\n" +
-		"Состояние — 📊 Показать."
+		"Сначала сними с WG маршруты и политики и проверь выход Susanin. Состояние — 📊 Показать."
 }
 
 func wgTransportScreenKB(id string) inlineKeyboard {
@@ -240,7 +242,7 @@ func tunTransportScreenText(id string) string {
 		"для списков сервисов хватает, большие закачки там лучше оставить Proxy0. Вернуться на актуальное ядро — " +
 		"🧩 Ядро xray → ✅ Стабильное.\n\n" +
 		"⚠️ Не гони через него адрес самого VLESS-сервера — xray ходит по тому же маршруту, что и все.\n" +
-		"Состояние, счётчики пакетов и несущая — 📊 Показать."
+		"Перед отключением перенеси маршруты и политики на другой интерфейс. Состояние, счётчики пакетов и несущая — 📊 Показать."
 }
 
 func tunTransportScreenKB(id string) inlineKeyboard {

@@ -545,15 +545,18 @@ func TestRouterHandler_WGTransport_WithoutNdmc(t *testing.T) {
 		t.Errorf("wg_show output = %q", out)
 	}
 
-	// on requires ndmc; off just flips the flag + saves.
+	// Already off is harmless. Active WG requires a successful dependency check.
 	if _, err := h.Handle(context.Background(), Command{Action: ActionWGTransportOn}); err == nil {
 		t.Error("wg_on should error without ndmc")
 	}
 	if _, err := h.Handle(context.Background(), Command{Action: ActionWGTransportOff}); err != nil {
 		t.Fatalf("wg_off: %v", err)
 	}
-	if saved, _ := config.Load(h.ConfigPath); saved.WGTransport.Enabled {
-		t.Error("wg_off left WGTransport.Enabled true")
+	h.Config.WGTransport.Enabled = true
+	for _, action := range []string{ActionWGTransportOff, "wg_off"} {
+		if _, err := h.Handle(t.Context(), Command{Action: action}); err == nil || !h.Config.WGTransport.Enabled {
+			t.Errorf("%s proceeded without checking the router", action)
+		}
 	}
 }
 
@@ -578,23 +581,22 @@ func TestRouterHandler_TunTransport_WithoutNdmc(t *testing.T) {
 		t.Error("a refused tun_on left the transport enabled")
 	}
 
-	// off flips the flag, releases the pinned interface, saves -- and says
-	// which route lists were pointing at the interface it just released.
+	// Refuse before releasing an interface that an active list still needs.
 	h.Config.TunTransport = config.TunTransportConfig{Enabled: true, Iface: "OpkgTun0", MTU: 1400}
 	h.Config.Routing.Lists = []config.RouteList{{Name: "yt", Interface: "OpkgTun0", Entries: []string{"youtube.com"}}}
-	out, err = h.Handle(context.Background(), Command{Action: ActionTunTransportOff})
-	if err != nil {
-		t.Fatalf("tun_off: %v", err)
+	if err := h.Config.Save(h.ConfigPath); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(out, "«yt»") || !strings.Contains(out, "OpkgTun0") {
-		t.Errorf("tun_off did not warn about the list still aimed at the interface: %q", out)
+	_, err = h.Handle(context.Background(), Command{Action: ActionTunTransportOff})
+	if err == nil || !strings.Contains(err.Error(), "«yt»") || !strings.Contains(err.Error(), "OpkgTun0") {
+		t.Fatalf("tun_off did not protect active list: %v", err)
 	}
 	saved, err := config.Load(h.ConfigPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if saved.TunTransport.Enabled || saved.TunTransport.Iface != "" || saved.TunTransport.MTU != 1400 {
-		t.Errorf("saved TunTransport = %+v, want disabled, interface freed, MTU kept", saved.TunTransport)
+	if !saved.TunTransport.Enabled || saved.TunTransport.Iface != "OpkgTun0" || saved.TunTransport != h.Config.TunTransport {
+		t.Errorf("blocked action changed TunTransport: %+v", saved.TunTransport)
 	}
 }
 

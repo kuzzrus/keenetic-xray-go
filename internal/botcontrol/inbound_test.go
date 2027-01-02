@@ -2,13 +2,37 @@ package botcontrol
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
+	"github.com/kuzzrus/keenetic-xray-go/internal/keenetic"
 )
+
+func transportRouter(t *testing.T, rc string) {
+	t.Helper()
+	t.Setenv("PATH", t.TempDir()) // never execute a real ndmc
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/rci/show/version":
+			_, _ = w.Write([]byte(`{"title":"5.2.1"}`))
+		case "/rci/show/running-config":
+			_ = json.NewEncoder(w).Encode(map[string]string{"message": rc})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(func() { _, _ = keenetic.UseRCI("", ""); srv.Close() })
+	if _, err := keenetic.UseRCI(srv.URL, ""); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestPortsInboundButtons(t *testing.T) {
 	srv, fake := newFakeTelegram(t)
@@ -16,6 +40,9 @@ func TestPortsInboundButtons(t *testing.T) {
 	mustRegister(t, store, "r1")
 	bot := &TelegramBot{Token: "t", AllowedChats: map[int64]bool{1: true}, Store: store, APIBase: srv.URL, ResultTimeout: 2 * time.Second}
 	buttons := buttonData(portsTransportScreenKB("r1"))
+	if !buttons["act:wg_on:r1"] || !buttons["act:wg_off:r1"] || callbackAction("wg_off") != ActionWGTransportOff || ActionWGTransportOff == "wg_off" {
+		t.Fatal("missing protected WG controls")
+	}
 	for _, proto := range []string{"socks5", "http"} {
 		for _, state := range []string{"on", "off"} {
 			data := "ptin:r1:" + proto + ":" + state
@@ -34,6 +61,7 @@ func TestPortsInboundButtons(t *testing.T) {
 }
 
 func TestRouterHandler_SetInbound(t *testing.T) {
+	transportRouter(t, "interface Bridge0\n    up\n")
 	ctx := context.Background()
 	cfg := config.Default()
 	cfg.Proxy0.Protocol = "http"
@@ -74,6 +102,7 @@ func TestRouterHandler_SetInbound(t *testing.T) {
 }
 
 func TestRouterHandler_InboundGuards(t *testing.T) {
+	transportRouter(t, "interface Bridge0\n    up\n")
 	cfg := config.Default()
 	cfg.Proxy0.Enabled = false
 	h := &RouterHandler{Config: cfg, ConfigPath: filepath.Join(t.TempDir(), "config.json")}
@@ -90,6 +119,7 @@ func TestRouterHandler_InboundGuards(t *testing.T) {
 }
 
 func TestRouterHandler_LiveInboundStatus(t *testing.T) {
+	transportRouter(t, "interface Bridge0\n    up\n")
 	cfg := config.Default()
 	cfg.Profiles = []config.Profile{testProfile("primary", "primary.invalid")}
 	cfg.PrimaryIndex, cfg.BackupIndex = 0, 0
@@ -102,5 +132,51 @@ func TestRouterHandler_LiveInboundStatus(t *testing.T) {
 	out, err = h.Handle(t.Context(), Command{Action: ActionStatus})
 	if err != nil || !strings.Contains(out, "socks5 выкл") || strings.Contains(out, "НЕ слушает :1080") {
 		t.Fatalf("status: %s %v", out, err)
+	}
+}
+
+func TestRouterHandler_TransportDependencyGuard(t *testing.T) {
+	transportRouter(t, "interface Proxy2\n    proxy upstream 127.0.0.1 1081\n    up\ninterface Wireguard4\n    description keenetic-xray-wg\n    up\nip policy Policy1\n    permit global Wireguard4 order 0\n")
+	cfg := config.Default()
+	cfg.WGTransport.Enabled = true
+	cfg.WGTransport.Iface = "Wireguard4"
+	h := &RouterHandler{Config: cfg, ConfigPath: filepath.Join(t.TempDir(), "c.json")}
+	for _, tc := range []struct {
+		cmd  Command
+		want string
+	}{
+		{Command{Action: ActionSetInbound, Args: []string{"socks5", "off"}}, "Proxy0"},
+		{Command{Action: ActionSetInbound, Args: []string{"http", "off"}}, "Proxy2"},
+		{Command{Action: ActionWGTransportOff}, "политике"},
+		{Command{Action: "wg_off"}, "политике"},
+	} {
+		if _, err := h.Handle(t.Context(), tc.cmd); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%v: %v", tc.cmd, err)
+		}
+		if _, err := os.Stat(h.ConfigPath); !os.IsNotExist(err) || !cfg.WGTransport.Enabled || cfg.Failover.SOCKSDisabled || cfg.Failover.HTTPDisabled {
+			t.Fatal("blocked command changed configuration")
+		}
+	}
+}
+
+func TestRouterHandler_UnreadableConfigProtectsTransports(t *testing.T) {
+	availableRouter(t) // returns no running-config
+	cfg := config.Default()
+	cfg.WGTransport.Enabled = true
+	cfg.WGTransport.Iface = "Wireguard0"
+	cfg.TunTransport.Enabled = true
+	cfg.TunTransport.Iface = "OpkgTun0"
+	h := &RouterHandler{Config: cfg, ConfigPath: filepath.Join(t.TempDir(), "c.json")}
+	for _, cmd := range []Command{
+		{Action: ActionSetInbound, Args: []string{"http", "off"}},
+		{Action: ActionWGTransportOff}, {Action: ActionTunTransportOff}, {Action: ActionProxy0Off},
+		{Action: "wg_off"}, {Action: "tun_off"}, {Action: "proxy0_off"},
+	} {
+		if _, err := h.Handle(t.Context(), cmd); err == nil || !strings.Contains(err.Error(), "отменено") {
+			t.Fatalf("%v: %v", cmd, err)
+		}
+		if _, err := os.Stat(h.ConfigPath); !os.IsNotExist(err) || !cfg.WGTransport.Enabled || !cfg.TunTransport.Enabled || !cfg.Proxy0.Enabled || cfg.Failover.HTTPDisabled {
+			t.Fatal("blocked command changed configuration")
+		}
 	}
 }

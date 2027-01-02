@@ -76,6 +76,11 @@ func scanIfaces(ctx context.Context, prefix, marker string) (used map[string]boo
 	if err != nil {
 		return nil, "", fmt.Errorf("show running-config: %w", err)
 	}
+	used, ours = parseIfaces(out, prefix, marker)
+	return used, ours, nil
+}
+
+func parseIfaces(out, prefix, marker string) (used map[string]bool, ours string) {
 	used = map[string]bool{}
 	cur := ""
 	for _, line := range strings.Split(out, "\n") {
@@ -96,7 +101,7 @@ func scanIfaces(ctx context.Context, prefix, marker string) (used map[string]boo
 			ours = cur
 		}
 	}
-	return used, ours, nil
+	return used, ours
 }
 
 // WGInterfacePublicKey reads the public key KeeneticOS generated for
@@ -415,6 +420,10 @@ func ClearWGTransport(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	return removeWGInterface(ctx, iface)
+}
+
+func removeWGInterface(ctx context.Context, iface string) error {
 	if iface == "" {
 		return nil
 	}

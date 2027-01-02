@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/addons"
 	"github.com/kuzzrus/keenetic-xray-go/internal/applog"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/depscan"
@@ -557,7 +558,7 @@ func (h *RouterHandler) handle(ctx context.Context, cmd Command) (string, error)
 		return h.proxy0Show(ctx), nil
 	case ActionProxy0On:
 		return h.proxy0Set(ctx)
-	case ActionProxy0Off:
+	case ActionProxy0Off, "proxy0_off":
 		return h.proxy0Off(ctx)
 	case ActionProxy0Config:
 		return h.proxy0Config(ctx, cmd.Args)
@@ -567,13 +568,13 @@ func (h *RouterHandler) handle(ctx context.Context, cmd Command) (string, error)
 		return h.wgTransportShow(ctx)
 	case ActionWGTransportOn:
 		return h.wgTransportOn(ctx)
-	case ActionWGTransportOff:
+	case ActionWGTransportOff, "wg_off": // an older server also gets the guard
 		return h.wgTransportOff(ctx)
 	case ActionTunTransportShow:
 		return h.tunTransportShow(ctx)
 	case ActionTunTransportOn:
 		return h.tunTransportOn(ctx)
-	case ActionTunTransportOff:
+	case ActionTunTransportOff, "tun_off":
 		return h.tunTransportOff(ctx)
 	case ActionAdaptiveRouteShow:
 		return h.adaptiveRouteShow(ctx)
@@ -1265,6 +1266,11 @@ func (h *RouterHandler) proxy0Show(ctx context.Context) string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "proxy0: %s (%s, %s)\n%s\n", on, h.Config.Proxy0.IfaceName(), h.Config.Proxy0.ProtoName(), inboundSummary(h.Config.Failover))
+	if w := h.Config.WGTransport; w.Enabled {
+		fmt.Fprintf(&b, "WG вкл (%s, :%d)\n", w.Iface, w.WGPort())
+	} else {
+		b.WriteString("WG выкл\n")
+	}
 	if !keenetic.Available() {
 		b.WriteString("ndmc недоступен (не роутер Keenetic?)")
 		return b.String()
@@ -1317,13 +1323,16 @@ func (h *RouterHandler) proxy0Set(ctx context.Context) (string, error) {
 }
 
 func (h *RouterHandler) proxy0Off(ctx context.Context) (string, error) {
-	if keenetic.Available() {
-		if err := keenetic.DisableProxy0(ctx, h.Config.Proxy0.Interface); err != nil {
-			return "", err
-		}
+	if err := keenetic.CheckInterfaceUnused(ctx, h.Config.Proxy0.IfaceName(), botDesiredRoutes(h.Config.Routing)); err != nil {
+		return "", err
 	}
+	if err := keenetic.DisableProxy0(ctx, h.Config.Proxy0.Interface); err != nil {
+		return "", err
+	}
+	prev := h.Config.Proxy0.Enabled
 	h.Config.Proxy0.Enabled = false
 	if err := h.saveConfig(); err != nil {
+		h.Config.Proxy0.Enabled = prev
 		return "", err
 	}
 	h.rebindXray(ctx)
@@ -1507,17 +1516,22 @@ func (h *RouterHandler) wgTransportOn(ctx context.Context) (string, error) {
 // wgTransportOff removes the Keenetic WireGuard interface and rebinds
 // xray without the inbound. Keys stay in config for a fast re-enable.
 func (h *RouterHandler) wgTransportOff(ctx context.Context) (string, error) {
-	if keenetic.Available() {
-		if err := keenetic.ClearWGTransport(ctx); err != nil {
-			return "", err
-		}
+	w := &h.Config.WGTransport
+	if !w.Enabled {
+		return "WG-транспорт уже выключен", nil
 	}
-	h.Config.WGTransport.Enabled = false
-	if err := h.saveConfig(); err != nil {
+	if err := keenetic.ClearUnusedWGTransport(ctx, w.Iface, botDesiredRoutes(h.Config.Routing), addons.SusaninEgress()); err != nil {
 		return "", err
 	}
-	h.rebindXray(ctx)
-	return "WG-транспорт выключен (интерфейс снят; xray перестроен без wg-inbound)", nil
+	w.Enabled = false
+	if err := h.saveConfig(); err != nil {
+		w.Enabled = true
+		return "", err
+	}
+	if !h.rebindXray(ctx) {
+		return "WG-транспорт выключен. Для применения настроек Xray запустите или перезапустите демон.", nil
+	}
+	return "WG-транспорт выключен", nil
 }
 
 // tunTransportShow reports the OpkgTun transport: config + the live
@@ -1592,14 +1606,21 @@ func (h *RouterHandler) tunTransportOn(ctx context.Context) (string, error) {
 // device out from under a process that holds it. The pinned interface name
 // is released so the next `on` picks the lowest free one again.
 func (h *RouterHandler) tunTransportOff(ctx context.Context) (string, error) {
-	iface := h.Config.TunTransport.Iface
+	prev := h.Config.TunTransport
+	if !prev.Enabled {
+		return "TUN-транспорт уже выключен", nil
+	}
+	iface := prev.Iface
+	if err := keenetic.CheckInterfaceUnused(ctx, iface, botDesiredRoutes(h.Config.Routing)); err != nil {
+		return "", err
+	}
 	h.Config.TunTransport.Enabled = false
 	h.Config.TunTransport.Iface = ""
 	if err := h.saveConfig(); err != nil {
+		h.Config.TunTransport = prev
 		return "", err
 	}
 	h.rebindXray(ctx)
-	var note string
 	if keenetic.Available() {
 		if iface != "" {
 			keenetic.WaitTunCarrierGone(ctx, iface, 20*time.Second)
@@ -1608,12 +1629,7 @@ func (h *RouterHandler) tunTransportOff(ctx context.Context) (string, error) {
 			return "", err
 		}
 	}
-	for _, l := range h.Config.Routing.Lists {
-		if iface != "" && l.Interface == iface {
-			note += "\n⚠️ список «" + l.Name + "» смотрит на " + iface + " — перенацель его (📍 Маршруты)"
-		}
-	}
-	return "TUN-транспорт выключен (интерфейс снят; xray перестроен без tun-inbound)" + note, nil
+	return "TUN-транспорт выключен", nil
 }
 
 // daemonRestart spawns a detached "restart after a short delay" so this
@@ -1787,17 +1803,8 @@ func (h *RouterHandler) setInbound(ctx context.Context, args []string) (string, 
 		}
 		// The router may be wired by hand, or the last change of
 		// protocol may have been saved without reaching Keenetic.
-		if keenetic.Available() {
-			_, upstream, ok, err := keenetic.Proxy0Upstream(ctx, p.Interface)
-			if err != nil {
-				return "", fmt.Errorf("не удалось проверить %s: %w", p.IfaceName(), err)
-			}
-			if ok && upstream == port {
-				layer, err := keenetic.ProxyIPLayer(ctx, p.Interface)
-				if err != nil || layer != "disabled" && layer != "down" {
-					return "", fmt.Errorf("%s настроен на порт %d. Сначала переключите интерфейс на %s", p.IfaceName(), port, other)
-				}
-			}
+		if err := keenetic.CheckProxyPortUnused(ctx, port, p.LANIP, botDesiredRoutes(h.Config.Routing)); err != nil {
+			return "", err
 		}
 	}
 	*disabled = off

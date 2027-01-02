@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/addons"
 	"github.com/kuzzrus/keenetic-xray-go/internal/botcontrol"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/keenetic"
@@ -99,15 +100,18 @@ func wgTransportApply(cfg *config.Config) error {
 }
 
 func wgTransportOff(cfg *config.Config) error {
-	if keenetic.Available() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if err := keenetic.ClearWGTransport(ctx); err != nil {
-			fmt.Printf("предупреждение: не удалось убрать интерфейс: %v\n", err)
-		}
+	if !cfg.WGTransport.Enabled {
+		fmt.Println("WG-транспорт уже выключен")
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := keenetic.ClearUnusedWGTransport(ctx, cfg.WGTransport.Iface, desiredRoutes(cfg.Routing), addons.SusaninEgress()); err != nil {
+		return err
 	}
 	cfg.WGTransport.Enabled = false
 	if err := cfg.Save(configPath()); err != nil {
+		cfg.WGTransport.Enabled = true
 		return err
 	}
 	fmt.Println("WG-транспорт выключен (интерфейс снят; xray перестраивается без wg-inbound)")

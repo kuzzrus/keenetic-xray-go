@@ -188,12 +188,13 @@ func applyMSSClamp(cfg *config.Config, logf func(string, ...any)) {
 }
 
 func proxy0Off(cfg *config.Config) error {
-	if keenetic.Available() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		if err := keenetic.DisableProxy0(ctx, cfg.Proxy0.Interface); err != nil {
-			return err
-		}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := keenetic.CheckInterfaceUnused(ctx, cfg.Proxy0.IfaceName(), desiredRoutes(cfg.Routing)); err != nil {
+		return err
+	}
+	if err := keenetic.DisableProxy0(ctx, cfg.Proxy0.Interface); err != nil {
+		return err
 	}
 	cfg.Proxy0.Enabled = false
 	if err := cfg.Save(configPath()); err != nil {

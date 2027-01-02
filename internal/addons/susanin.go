@@ -394,6 +394,14 @@ func (susaninAddon) Status(ctx context.Context) (string, error) {
 	return strings.TrimSpace(out), nil
 }
 
+// SusaninEgress is the kernel interface configured for the installed addon.
+func SusaninEgress() string {
+	if _, err := susaninVersion(susaninBin); err != nil {
+		return ""
+	}
+	return susaninConfValue("egress_interface")
+}
+
 // susaninConfValue reads one KEY from susanin.conf's shell-format config
 // (KEY=value, same shape nfqws2's shellConfSet already writes).
 func susaninConfValue(key string) string {

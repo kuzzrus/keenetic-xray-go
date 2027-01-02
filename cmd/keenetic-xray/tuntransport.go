@@ -213,10 +213,18 @@ func checkTunTransport(cfg *config.Config, check func(bool, string)) {
 // xray without the inbound), then a wait for xray to let go, then the
 // interface itself.
 func tunTransportOff(cfg *config.Config) error {
+	if !cfg.TunTransport.Enabled {
+		fmt.Println("TUN-транспорт уже выключен")
+		return nil
+	}
 	iface := cfg.TunTransport.Iface
 	if lists := tunRouteLists(cfg, iface); len(lists) > 0 {
-		fmt.Printf("внимание: списки маршрутов %s смотрят на %s — после снятия интерфейса они не будут работать; перенацель их (routes set <список> --iface=...)\n",
-			strings.Join(lists, ", "), iface)
+		return fmt.Errorf("списки маршрутов %s используют %s. Сначала смените интерфейс или отключите списки", strings.Join(lists, ", "), iface)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := keenetic.CheckInterfaceUnused(ctx, iface, desiredRoutes(cfg.Routing)); err != nil {
+		return err
 	}
 	cfg.TunTransport.Enabled = false
 	// Pinned only while enabled: the next `on` picks the lowest free one
@@ -249,7 +257,7 @@ func tunRouteLists(cfg *config.Config, iface string) []string {
 	}
 	var names []string
 	for _, l := range cfg.Routing.Lists {
-		if l.Interface == iface {
+		if !l.Disabled && l.Interface == iface {
 			names = append(names, l.Name)
 		}
 	}

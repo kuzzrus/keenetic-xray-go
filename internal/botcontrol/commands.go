@@ -24,6 +24,7 @@ import (
 	"github.com/kuzzrus/keenetic-xray-go/internal/health"
 	"github.com/kuzzrus/keenetic-xray-go/internal/install"
 	"github.com/kuzzrus/keenetic-xray-go/internal/keenetic"
+	"github.com/kuzzrus/keenetic-xray-go/internal/mcpstate"
 	"github.com/kuzzrus/keenetic-xray-go/internal/selfupdate"
 	"github.com/kuzzrus/keenetic-xray-go/internal/subscription"
 	"github.com/kuzzrus/keenetic-xray-go/internal/tungate"
@@ -529,6 +530,8 @@ func secretForms(secret string) []string {
 
 func (h *RouterHandler) handle(ctx context.Context, cmd Command) (string, error) {
 	switch cmd.Action {
+	case ActionMCP:
+		return mcpstate.For(h.ConfigPath).Control(ctx, cmd.Args)
 	case ActionStatus:
 		return h.status(ctx), nil
 	case ActionDoctor:

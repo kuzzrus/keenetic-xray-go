@@ -115,6 +115,7 @@ func serve(ctx context.Context, configPath string) error {
 		allowedChats[id] = true
 	}
 	bot := &botcontrol.TelegramBot{
+		MCPOwnerID:   cfg.MCPOwnerID,
 		Token:        cfg.TelegramToken,
 		AllowedChats: allowedChats,
 		Store:        store,

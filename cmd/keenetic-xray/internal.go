@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/mcpadmin"
+
 	"github.com/kuzzrus/keenetic-xray-go/internal/adaptiveroute"
 	"github.com/kuzzrus/keenetic-xray-go/internal/botcontrol"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
@@ -27,6 +29,8 @@ func cmdInternal(args []string) error {
 		return fmt.Errorf("usage: keenetic-xray internal {postinst-setup|needs-setup|prerm-cleanup|ensure-xray-core|ensure-naive-core|self-rollback|watchdog-restart-hook|stop-leftovers|fetch|sha256} [args]")
 	}
 	switch args[0] {
+	case "mcp-serve":
+		return mcpadmin.Serve(context.Background(), configPath())
 	case "postinst-setup":
 		return cmdPostinstSetup()
 	case "needs-setup":

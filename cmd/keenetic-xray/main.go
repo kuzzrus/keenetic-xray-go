@@ -18,6 +18,7 @@ import (
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/failover"
 	"github.com/kuzzrus/keenetic-xray-go/internal/keenetic"
+	"github.com/kuzzrus/keenetic-xray-go/internal/mcpadmin"
 	"github.com/kuzzrus/keenetic-xray-go/internal/netfetch"
 	"github.com/kuzzrus/keenetic-xray-go/internal/presets"
 	"github.com/kuzzrus/keenetic-xray-go/internal/version"
@@ -103,6 +104,8 @@ func run(args []string) error {
 		return cmdDiag(rest)
 	case "internal":
 		return cmdInternal(rest)
+	case "mcp":
+		return cmdMCP(rest)
 	default:
 		return usageError(cmd)
 	}
@@ -144,6 +147,7 @@ commands:
   rci {show|probe [url]|enable [url]|disable|token [<t>|clear]}  read the router config over the local RCI JSON API instead of ndmc (hedge for ndmc-sandboxed firmware); KeeneticOS 5.2+ needs an access token
   georanges {show|refresh [--force]}              Russian IPv4 list behind adaptive routing's exclusion: cache vs built-in copy; fetch the latest now
   explain <name|ip>                               does this site go through the tunnel, and why: router and config lists, adaptive set, exclusions, Russian ranges (changes nothing)
+  mcp {status|test|token|revoke|on|off|restart|port|allow|https|lan|publish|unpublish|approve}
   diag                                           one-shot diagnostic bundle to stdout (config with secrets redacted + resolver/addon/rci/keenetic state + log tail)`)
 }
 
@@ -196,6 +200,7 @@ func cmdDaemon(args []string) (err error) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	go mcpadmin.Supervise(ctx, configPath())
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)

@@ -57,6 +57,7 @@ func routerCardKB(id string) inlineKeyboard {
 		{{Text: "⚙️ Порты и транспорт", CallbackData: "ptm:" + id}, {Text: "🧩 Ядро xray", CallbackData: "corem:" + id}},
 		{{Text: "📍 Маршруты", CallbackData: "rtm:" + id}, {Text: "🧩 Дополнения", CallbackData: "adnm:" + id}},
 		{{Text: "🎯 Адаптивная маршрутизация", CallbackData: "adrt:" + id}},
+		{{Text: "🔐 MCP", CallbackData: "mcp:menu:" + id}},
 		{{Text: "🔄 Обновить подписку", CallbackData: "act:sub_refresh:" + id}, {Text: "♻️ Рестарт демона", CallbackData: "act:restart:" + id}},
 		{{Text: "🔁 Обновить агент", CallbackData: "upd:" + id}, {Text: "✏️ Переименовать", CallbackData: "rename:" + id}},
 		{{Text: "📦 Установка агента", CallbackData: "install:" + id}, {Text: "🗑 Удалить роутер", CallbackData: "del:" + id}},
@@ -467,6 +468,15 @@ func (b *TelegramBot) handleCallback(ctx context.Context, cb tgCallbackQuery) {
 
 	data := cb.Data
 	switch {
+	case strings.HasPrefix(data, "mcp:"):
+		if !b.mcpOwner(cb.Message.Chat, cb.From) {
+			b.editCB(ctx, cb, "MCP доступен только владельцу в личном чате. Проверьте mcp_owner_id на сервере.", backKB("menu"))
+			return
+		}
+		op, id, ok := strings.Cut(strings.TrimPrefix(data, "mcp:"), ":")
+		if ok {
+			b.mcpCallback(ctx, cb, op, id)
+		}
 	case data == "menu":
 		b.editCB(ctx, cb, mainMenuText(), mainMenuKB())
 	case data == "help":

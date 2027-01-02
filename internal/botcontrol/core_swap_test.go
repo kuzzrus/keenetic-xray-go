@@ -40,7 +40,7 @@ func TestUpdateCore_ARunningCoreOnTightFlashIsSwappedWithTheDaemonStopped(t *tes
 		t.Fatalf("detached swaps started = %d, want 1", len(scripts))
 	}
 	s := scripts[0]
-	for _, want := range []string{"S99keenetic-xray' stop", "internal ensure-xray-core --flavor=lite", "S99keenetic-xray' start", coreSwapLog} {
+	for _, want := range []string{"S99keenetic-xray' stop", "internal ensure-xray-core --prefer=vendored --force --flavor=lite", "S99keenetic-xray' start", coreSwapLog} {
 		if !strings.Contains(s, want) {
 			t.Errorf("script lacks %q:\n%s", want, s)
 		}
@@ -64,7 +64,7 @@ func TestUpdateCore_TightSwapPassesTheTagAndStable(t *testing.T) {
 		args []string
 		want []string
 	}{
-		{[]string{"v26.10.31"}, []string{"ensure-xray-core --tag=v26.10.31;"}},
+		{[]string{"v26.10.31"}, []string{"ensure-xray-core --prefer=vendored --force --tag=v26.10.31;"}},
 		{[]string{"stable"}, []string{"--tag=stable"}},
 		{[]string{"auto"}, []string{"--flavor=auto"}},
 	} {
@@ -106,17 +106,18 @@ func TestUpdateCore_TightSwapNeedsAnInitScript(t *testing.T) {
 
 func TestCoreSwapScript(t *testing.T) {
 	got := coreSwapScript("/opt/etc/init.d/S99keenetic-xray", "/opt/sbin/keenetic-xray", "", "lite", true, true)
-	want := "( sleep 3; '/opt/etc/init.d/S99keenetic-xray' stop; sleep 2; '/opt/sbin/keenetic-xray' internal ensure-xray-core --flavor=lite --tag=stable; '/opt/etc/init.d/S99keenetic-xray' start ) >" + coreSwapLog + " 2>&1"
+	want := "( sleep 3; '/opt/etc/init.d/S99keenetic-xray' stop; sleep 2; '/opt/sbin/keenetic-xray' internal ensure-xray-core --prefer=vendored --force --flavor=lite --tag=stable; '/opt/etc/init.d/S99keenetic-xray' start ) >" + coreSwapLog + " 2>&1"
 	if got != want {
 		t.Errorf("script =\n%s\nwant\n%s", got, want)
 	}
 	// the daemon is started again even when the swap failed
-	if !strings.Contains(got, "ensure-xray-core --flavor=lite --tag=stable;") {
+	if !strings.Contains(got, "--flavor=lite --tag=stable;") {
 		t.Error("the steps must be separated by ';', not '&&'")
 	}
-	// nothing named, nothing passed: the CLI goes by what is stored
-	if got := coreSwapScript("/init", "/bin/kx", "v26.11.9", "superlite", false, false); !strings.Contains(got, "'/bin/kx' internal ensure-xray-core; '/init' start") {
-		t.Errorf("script passes what the command did not name:\n%s", got)
+	// nothing named, no tag or flavor passed: the CLI goes by what is stored. It is
+	// still told to replace the core that runs, or a "reinstall" would do nothing.
+	if got := coreSwapScript("/init", "/bin/kx", "v26.11.9", "superlite", false, false); !strings.Contains(got, "'/bin/kx' internal ensure-xray-core --prefer=vendored --force; '/init' start") {
+		t.Errorf("script passes what the command did not name, or does not ask for the core to be replaced:\n%s", got)
 	}
 }
 

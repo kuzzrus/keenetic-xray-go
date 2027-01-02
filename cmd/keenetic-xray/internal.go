@@ -93,6 +93,10 @@ func coreRefusesMessage(cfg *config.Config, refused error) string {
 //	                            An explicit --tag persists to config and
 //	                            forces a reinstall even if a core already
 //	                            runs; without it this only fills a gap.
+//	--force                     reinstall although a core already runs, as
+//	                            --tag does, with what is stored: what the
+//	                            bot's "reinstall" comes to when the core has
+//	                            to be replaced with the daemon stopped.
 //	--flavor=auto|full|lite|superlite
 //	                            which published build of the tag to run (also
 //	                            KEENETIC_XRAY_CORE_FLAVOR): "lite" is the same
@@ -126,9 +130,11 @@ func ensureXrayCoreFor(cfg *config.Config, args []string) (src string, err error
 	prefer := os.Getenv("KEENETIC_XRAY_CORE")
 	tagArg := os.Getenv("KEENETIC_XRAY_CORE_TAG")
 	flavorArg := os.Getenv("KEENETIC_XRAY_CORE_FLAVOR")
-	strict := false
+	strict, force := false, false
 	for _, a := range args {
 		switch {
+		case a == "--force":
+			force = true
 		case strings.HasPrefix(a, "--prefer="):
 			prefer = strings.TrimPrefix(a, "--prefer=")
 		case strings.HasPrefix(a, "--tag="):
@@ -210,7 +216,7 @@ func ensureXrayCoreFor(cfg *config.Config, args []string) (src string, err error
 			fmt.Println(botcontrol.SteppedDown(fetch, to, why))
 			fetch = to
 		},
-		Force:         explicit,
+		Force:         explicit || force,
 		BaseURL:       os.Getenv("KEENETIC_XRAY_CORE_BASE_URL"), // "" -> the real release URL; overridable for a fork or tests
 		Accepts:       check.Accepts,
 		BeforeRemoval: check.Remember,

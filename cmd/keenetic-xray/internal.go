@@ -111,6 +111,18 @@ func coreRefusesMessage(cfg *config.Config, refused error) string {
 // A router without a core and without a flavor chosen gets the biggest build that
 // its flash has room for.
 func ensureXrayCore(args []string) (src string, err error) {
+	cfg, err := config.Load(configPath())
+	if err != nil {
+		return "", err
+	}
+	return ensureXrayCoreFor(cfg, args)
+}
+
+// ensureXrayCoreFor is ensureXrayCore for a caller that holds the config and saves
+// it again afterwards, which is the setup wizard. The choice is saved through cfg:
+// saved through a config of its own, it would leave cfg a copy of a file that is no
+// more, and Save refuses such a copy (config.ErrChangedMeanwhile).
+func ensureXrayCoreFor(cfg *config.Config, args []string) (src string, err error) {
 	prefer := os.Getenv("KEENETIC_XRAY_CORE")
 	tagArg := os.Getenv("KEENETIC_XRAY_CORE_TAG")
 	flavorArg := os.Getenv("KEENETIC_XRAY_CORE_FLAVOR")
@@ -124,11 +136,6 @@ func ensureXrayCore(args []string) (src string, err error) {
 		case strings.HasPrefix(a, "--flavor="):
 			flavorArg, strict = strings.TrimPrefix(a, "--flavor="), true
 		}
-	}
-
-	cfg, err := config.Load(configPath())
-	if err != nil {
-		return "", err
 	}
 
 	// Validate everything first, then save once: a bad second argument must

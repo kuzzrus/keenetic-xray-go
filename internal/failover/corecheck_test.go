@@ -64,7 +64,7 @@ func TestCoreAccepts_OnASmallRouter(t *testing.T) {
 		smallRAM = func() bool { return small }
 		cores := &fakeCores{}
 		cores.install(t)
-		if err := CoreAccepts(context.Background(), cfg, "old")("new"); err != nil {
+		if err := CoreAccepts(context.Background(), cfg, "old").Accepts("new"); err != nil {
 			t.Fatal(err)
 		}
 		if got := strings.Contains(string(cores.last), "MaxReceiveBufferPerStream"); got != small {
@@ -96,12 +96,42 @@ func TestCoreAccepts(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			f := &fakeCores{refuses: c.refuses}
 			f.install(t)
-			err := CoreAccepts(context.Background(), c.cfg, "old")("new")
+			err := CoreAccepts(context.Background(), c.cfg, "old").Accepts("new")
 			if got := errText(err); got != c.wantErr {
 				t.Errorf("error = %q, want %q", got, c.wantErr)
 			}
 			if !slices.Equal(f.asked, c.asked) {
 				t.Errorf("asked %q, want %q", f.asked, c.asked)
+			}
+		})
+	}
+}
+
+// On a flash too small for two cores the installed one is gone by the time the new
+// one can be asked, and a core that is not there refuses everything: what it said
+// while it was there is what counts.
+func TestCoreAccepts_RemembersWhatTheInstalledCoreSaid(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		oldSaidNo []string // what the installed core refused while it was there
+		wantErr   string
+	}{
+		{"the old core took the profile, so the new one is to blame", nil, `profile "one": no such feature`},
+		{"a profile no core takes still does not count", []string{"one.invalid"}, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeCores{refuses: map[string][]string{"new": {"one.invalid"}, "old": c.oldSaidNo}}
+			f.install(t)
+			check := CoreAccepts(context.Background(), twoSlots(), "old")
+			check.Remember()
+			f.refuses["old"] = []string{"one.invalid", "two.invalid"} // removed to make room
+			if got := errText(check.Accepts("new")); got != c.wantErr {
+				t.Errorf("error = %q, want %q", got, c.wantErr)
+			}
+			for _, a := range f.asked[2:] {
+				if strings.HasPrefix(a, "old ") {
+					t.Errorf("the core that is gone was asked again: %q", f.asked)
+				}
 			}
 		})
 	}
@@ -140,7 +170,7 @@ func TestCoreAccepts_ChecksTheWholeProductionConfig(t *testing.T) {
 	cfg.TunTransport.Enabled = true
 	f := &fakeCores{}
 	f.install(t)
-	if err := CoreAccepts(context.Background(), cfg, "old")("new"); err != nil {
+	if err := CoreAccepts(context.Background(), cfg, "old").Accepts("new"); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.asked) != 1 {

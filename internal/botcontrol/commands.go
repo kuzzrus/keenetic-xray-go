@@ -2135,7 +2135,8 @@ func (h *RouterHandler) ensureCore(ctx context.Context) (string, error) {
 // before it replaces the installed one. One that does not, or that this router is
 // too small for, is explained in Russian.
 func (h *RouterHandler) ensureCore0(ctx context.Context, opts xraycore.Options) (string, error) {
-	opts.Accepts = failover.CoreAccepts(ctx, h.Config, h.XrayBinary)
+	check := failover.CoreAccepts(ctx, h.Config, h.XrayBinary)
+	opts.Accepts, opts.BeforeRemoval = check.Accepts, check.Remember
 	ensure := xraycore.Ensure
 	if h.ensureCoreFn != nil {
 		ensure = h.ensureCoreFn

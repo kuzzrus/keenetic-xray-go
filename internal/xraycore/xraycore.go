@@ -242,6 +242,12 @@ type Options struct {
 	// caller is the one who knows that config. Not asked on the opkg path.
 	Accepts func(bin string) error
 
+	// BeforeRemoval, when set, is called right before the installed core is removed
+	// to make room for a new one that can be tried only in its place (an unpacked
+	// core on a flash too small for two): the last moment the caller can ask the
+	// installed core anything, which Accepts does to compare the two.
+	BeforeRemoval func()
+
 	// Test hooks; nil selects the real implementation.
 	smoke   func(bin string) error           // "<bin> version" must exit 0
 	opkg    func(ctx context.Context) error  // install xray-core through opkg
@@ -558,7 +564,7 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 
 	need := a.onFlash(diskspace.Compresses(dir))
 	if free, ferr := freeBytes(opts, dir, need+flashHeadroom); ferr == nil && free < need+flashHeadroom {
-		return installTight(opts, dest, a, need, free, smoke)
+		return installTight(ctx, opts, dest, a, need, free, smoke)
 	}
 
 	tmpFile, err := os.CreateTemp(dir, filepath.Base(dest)+".*.tmp")

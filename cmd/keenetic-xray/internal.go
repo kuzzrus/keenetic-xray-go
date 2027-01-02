@@ -199,6 +199,7 @@ func ensureXrayCoreFor(cfg *config.Config, args []string) (src string, err error
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 
+	check := failover.CoreAccepts(ctx, cfg, xrayBinaryPath())
 	src, err = installXrayCore(ctx, xraycore.Options{
 		Dest:    xrayBinaryPath(),
 		Prefer:  prefer,
@@ -209,9 +210,10 @@ func ensureXrayCoreFor(cfg *config.Config, args []string) (src string, err error
 			fmt.Println(botcontrol.SteppedDown(fetch, to, why))
 			fetch = to
 		},
-		Force:   explicit,
-		BaseURL: os.Getenv("KEENETIC_XRAY_CORE_BASE_URL"), // "" -> the real release URL; overridable for a fork or tests
-		Accepts: failover.CoreAccepts(ctx, cfg, xrayBinaryPath()),
+		Force:         explicit,
+		BaseURL:       os.Getenv("KEENETIC_XRAY_CORE_BASE_URL"), // "" -> the real release URL; overridable for a fork or tests
+		Accepts:       check.Accepts,
+		BeforeRemoval: check.Remember,
 	})
 	if v, old := xraycore.TooOld(xrayBinaryPath()); old {
 		fmt.Fprintf(os.Stderr, "keenetic-xray: %s\n", coreTooOldMessage(v))

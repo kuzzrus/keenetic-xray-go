@@ -1,6 +1,7 @@
 package xraycore
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -131,7 +132,7 @@ func executableInUse(path string) bool {
 // first: whether it fits at all, the in-use check, the download and its checksum,
 // and the smoke test in RAM. An unpacked core would take too much of that, so it is
 // tried on flash only -- and never without a copy of the old one to go back to.
-func installTight(opts Options, dest string, a *asset, need, free int64, smoke func(string) error) error {
+func installTight(ctx context.Context, opts Options, dest string, a *asset, need, free int64, smoke func(string) error) error {
 	dir := filepath.Dir(dest)
 	stageRoot := opts.StageDir
 	if stageRoot == "" {
@@ -202,6 +203,15 @@ func installTight(opts Options, dest string, a *asset, need, free int64, smoke f
 	}
 
 	if haveOld {
+		// An unpacked core is tried only once it is on flash, where the old one was.
+		if a.unpacked && opts.BeforeRemoval != nil {
+			opts.BeforeRemoval()
+		}
+		// Out of time: the check of the new core would not really run, and with the
+		// old one gone nothing would be left to tell. Keep the one that is there.
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("ran out of time before replacing the core, the installed one stays: %w", err)
+		}
 		// Once more, the download took its time: an xray started meanwhile keeps the
 		// space of the old core, and then neither the new one could be written nor
 		// the old one put back.
@@ -230,6 +240,9 @@ func installTight(opts Options, dest string, a *asset, need, free int64, smoke f
 	}
 	switch {
 	case backup != "":
+		// What was written of the new core is deleted by now, and UBIFS gives that
+		// space back only with the journal, as above: the old one needs it.
+		syncDir(dir)
 		if rerr := putFile(backup, !old.packed, dest, nil); rerr != nil {
 			return fmt.Errorf("writing the new core failed (%v) and putting the old one back failed too: %w", err, rerr)
 		}

@@ -211,6 +211,107 @@ func TestInstallTight_AnUnpackedCoreThatDoesNotRunBringsTheOldOneBack(t *testing
 	}
 }
 
+// An unpacked core is tried where the old one was, and the old one is gone by
+// then: whoever compares the two is told while it is still there, and a new core
+// that is refused after that gives the place back.
+func TestInstallTight_TheInstalledCoreIsAskedBeforeItGoes(t *testing.T) {
+	e := newTightEnv(t, false)
+	e.flash, e.lowRAM = flashHeadroom, true
+	old := "UPX! " + programLike(9)
+	if err := os.WriteFile(e.dest, []byte(old), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base, _ := bothForms(t, packedCore, "RAW")
+	opts := e.opts(base)
+	var there []string
+	opts.BeforeRemoval = func() error { there = append(there, e.read()); return nil }
+	opts.Accepts = func(string) error {
+		if len(there) == 0 {
+			t.Error("the new core was asked before the installed one could be")
+		}
+		return errors.New("unknown outbound setting")
+	}
+	_, err := Ensure(context.Background(), opts)
+	var refused *ConfigRefusedError
+	if !errors.As(err, &refused) || !strings.Contains(err.Error(), "old one was put back") {
+		t.Errorf("err = %v, want the refusal and that the old core is back", err)
+	}
+	if len(there) != 1 || there[0] != old {
+		t.Errorf("the installed core was there %d times when asked about, want once and whole", len(there))
+	}
+	if got := e.read(); got != old {
+		t.Errorf("%d bytes are in place, want the %d of the old core", len(got), len(old))
+	}
+	e.noLeftovers()
+}
+
+func TestInstallTight_InconclusiveCheckKeepsOldCore(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		e := newTightEnv(t, false)
+		e.flash, e.lowRAM = flashHeadroom, true
+		old := "UPX! " + programLike(9)
+		if err := os.WriteFile(e.dest, []byte(old), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(e.dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base, _ := bothForms(t, packedCore, "RAW")
+		opts := e.opts(base)
+		timeout := fmt.Errorf("%w: %w", ErrCheckInconclusive, context.DeadlineExceeded)
+		opts.BeforeRemoval = func() error {
+			if before {
+				return timeout
+			}
+			return nil
+		}
+		opts.Accepts = func(string) error {
+			if before {
+				t.Fatal("old core removed despite inconclusive check")
+			}
+			return timeout
+		}
+		_, err = Ensure(context.Background(), opts)
+		var refused *ConfigRefusedError
+		if !errors.Is(err, context.DeadlineExceeded) || errors.As(err, &refused) {
+			t.Fatalf("before=%v: got %v, want an inconclusive check", before, err)
+		}
+		now, err := os.Stat(e.dest)
+		if err != nil || e.read() != old || (before && !os.SameFile(info, now)) {
+			t.Fatalf("before=%v: old core lost or unnecessarily replaced: %v", before, err)
+		}
+		e.noLeftovers()
+	}
+}
+
+// Out of time, nothing can be found out about the new core once the old one is
+// gone: the old one stays, as it does where the flash has room for both.
+func TestInstallTight_OutOfTimeKeepsTheInstalledCore(t *testing.T) {
+	for _, lowRAM := range []bool{true, false} {
+		e := newTightEnv(t, false)
+		e.flash, e.lowRAM = flashHeadroom, lowRAM
+		old := "UPX! " + programLike(9)
+		if err := os.WriteFile(e.dest, []byte(old), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		base, _ := bothForms(t, packedCore, "RAW")
+		ctx, cancel := context.WithCancel(context.Background())
+		opts := e.opts(base)
+		opts.BeforeRemoval = func() error { cancel(); return nil } // asking the old core took what was left
+		opts.Accepts = func(string) error { cancel(); return nil } // or asking the new one did
+		_, err := Ensure(ctx, opts)
+		if err == nil || !strings.Contains(err.Error(), "ran out of time") {
+			t.Errorf("low RAM %v: err = %v, want the time to be named", lowRAM, err)
+		}
+		if got := e.read(); got != old {
+			t.Errorf("low RAM %v: %d bytes are in place, want the %d of the old core", lowRAM, len(got), len(old))
+		}
+		e.noLeftovers()
+		cancel()
+	}
+}
+
 func TestInstall_ABrokenUnpackedDownloadIsRefused(t *testing.T) {
 	name := fmt.Sprintf("xray-%s-linux-%s", DefaultTag, runtime.GOARCH)
 	good := gzipped(t, "RAW")

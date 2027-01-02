@@ -67,6 +67,29 @@ func TestRouterHandler_ProfileList(t *testing.T) {
 	}
 }
 
+func TestRouterHandler_IncompatibleSpare(t *testing.T) {
+	c := config.Default()
+	c.Profiles = []config.Profile{testProfile("working", "ok.invalid"), {
+		Protocol: "amneziawg", Address: "spare.invalid", Port: 443,
+		AWG: &config.AmneziaWGParams{PrivateKey: "private-key", PeerPublicKey: "key", Jc: "129"},
+	}}
+	c.PrimaryIndex, c.BackupIndex = 0, 0
+	h := &RouterHandler{Config: c}
+	if got := InactiveProfileWarning(c); !strings.Contains(got, "№1") || strings.Contains(got, "private-key") {
+		t.Fatalf("unexpected warning %q", got)
+	}
+	if !strings.Contains(h.profileList(), "требуется исправление") {
+		t.Fatal("missing warning in profile list")
+	}
+	if _, err := h.subSetRole(context.Background(), []string{"1"}, false); err == nil || c.BackupIndex != 0 {
+		t.Fatal("invalid backup was selected")
+	}
+	c.Profiles[1].AWG.Jc = "1"
+	if got := InactiveProfileWarning(c); got != "" {
+		t.Fatalf("warning after repair: %q", got)
+	}
+}
+
 func TestRouterHandler_ProfileList_Empty(t *testing.T) {
 	h := &RouterHandler{Config: config.Default()}
 	out, err := h.Handle(context.Background(), Command{Action: ActionSubList})

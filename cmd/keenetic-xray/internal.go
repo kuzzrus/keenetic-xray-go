@@ -93,6 +93,10 @@ func coreRefusesMessage(cfg *config.Config, refused error) string {
 //	                            An explicit --tag persists to config and
 //	                            forces a reinstall even if a core already
 //	                            runs; without it this only fills a gap.
+//	--force                     reinstall although a core already runs, as
+//	                            --tag does, with what is stored: what the
+//	                            bot's "reinstall" comes to when the core has
+//	                            to be replaced with the daemon stopped.
 //	--flavor=auto|full|lite|superlite
 //	                            which published build of the tag to run (also
 //	                            KEENETIC_XRAY_CORE_FLAVOR): "lite" is the same
@@ -111,12 +115,26 @@ func coreRefusesMessage(cfg *config.Config, refused error) string {
 // A router without a core and without a flavor chosen gets the biggest build that
 // its flash has room for.
 func ensureXrayCore(args []string) (src string, err error) {
+	cfg, err := config.Load(configPath())
+	if err != nil {
+		return "", err
+	}
+	return ensureXrayCoreFor(cfg, args)
+}
+
+// ensureXrayCoreFor is ensureXrayCore for a caller that holds the config and saves
+// it again afterwards, which is the setup wizard. The choice is saved through cfg:
+// saved through a config of its own, it would leave cfg a copy of a file that is no
+// more, and Save refuses such a copy (config.ErrChangedMeanwhile).
+func ensureXrayCoreFor(cfg *config.Config, args []string) (src string, err error) {
 	prefer := os.Getenv("KEENETIC_XRAY_CORE")
 	tagArg := os.Getenv("KEENETIC_XRAY_CORE_TAG")
 	flavorArg := os.Getenv("KEENETIC_XRAY_CORE_FLAVOR")
-	strict := false
+	strict, force := false, false
 	for _, a := range args {
 		switch {
+		case a == "--force":
+			force = true
 		case strings.HasPrefix(a, "--prefer="):
 			prefer = strings.TrimPrefix(a, "--prefer=")
 		case strings.HasPrefix(a, "--tag="):
@@ -124,11 +142,6 @@ func ensureXrayCore(args []string) (src string, err error) {
 		case strings.HasPrefix(a, "--flavor="):
 			flavorArg, strict = strings.TrimPrefix(a, "--flavor="), true
 		}
-	}
-
-	cfg, err := config.Load(configPath())
-	if err != nil {
-		return "", err
 	}
 
 	// Validate everything first, then save once: a bad second argument must
@@ -192,6 +205,7 @@ func ensureXrayCore(args []string) (src string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 
+	check := failover.CoreAccepts(ctx, cfg, xrayBinaryPath())
 	src, err = installXrayCore(ctx, xraycore.Options{
 		Dest:    xrayBinaryPath(),
 		Prefer:  prefer,
@@ -202,9 +216,10 @@ func ensureXrayCore(args []string) (src string, err error) {
 			fmt.Println(botcontrol.SteppedDown(fetch, to, why))
 			fetch = to
 		},
-		Force:   explicit,
-		BaseURL: os.Getenv("KEENETIC_XRAY_CORE_BASE_URL"), // "" -> the real release URL; overridable for a fork or tests
-		Accepts: failover.CoreAccepts(ctx, cfg, xrayBinaryPath()),
+		Force:         explicit || force,
+		BaseURL:       os.Getenv("KEENETIC_XRAY_CORE_BASE_URL"), // "" -> the real release URL; overridable for a fork or tests
+		Accepts:       check.Accepts,
+		BeforeRemoval: check.Remember,
 	})
 	if v, old := xraycore.TooOld(xrayBinaryPath()); old {
 		fmt.Fprintf(os.Stderr, "keenetic-xray: %s\n", coreTooOldMessage(v))

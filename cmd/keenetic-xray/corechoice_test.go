@@ -159,6 +159,33 @@ func TestCmdEnsureXrayCore_AStoredSuperliteGivesWayToLite(t *testing.T) {
 	}
 }
 
+// Left to itself the command only fills a gap: a core that runs stays. --force is
+// for the bot's "reinstall" on a flash too small for two cores, where the swap is
+// this command, run with the daemon stopped.
+func TestCmdEnsureXrayCore_ForceReplacesACoreThatRuns(t *testing.T) {
+	needsScripts(t)
+	version := strings.TrimPrefix(xraycore.DefaultTag, "v")
+	installed, published := fakeCore(version, "676eaf6", true), fakeCore(version, "0000000", true)
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{nil, installed},
+		{[]string{"--force"}, published},
+	} {
+		bin, _ := coreChoiceEnv(t, withActive("tcp"), fakeRelease(t, xraycore.DefaultTag, published))
+		if err := os.WriteFile(bin, []byte(installed), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := run(append([]string{"internal", "ensure-xray-core"}, tc.args...)); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(bin); err != nil || string(got) != tc.want {
+			t.Errorf("args %q: the core in place is the published one: %v (%v)", tc.args, string(got) == published, err)
+		}
+	}
+}
+
 // The choice is saved before the download, so that a router that is offline now
 // gets it later. One whose core refuses this router's config must not come back
 // on every update.

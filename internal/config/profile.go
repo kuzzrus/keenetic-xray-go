@@ -226,6 +226,11 @@ func (p *Profile) validateVLESS() error {
 		if err := json.Unmarshal(p.XHTTPExtra, &obj); err != nil {
 			return fmt.Errorf("xhttp_extra must be a JSON object: %w", err)
 		}
+		if p.Network == "xhttp" { // nothing else puts it into the config
+			if err := validateXHTTPDownload(p.XHTTPExtra); err != nil {
+				return &legacySettingError{err}
+			}
+		}
 	}
 	return nil
 }
@@ -250,6 +255,82 @@ func (p *Profile) validateNaive() error {
 // obfuscation field is optional -- absent simply means that UAPI key
 // never gets sent at all (see the patched core's own client.go), so none
 // of them are checked here.
+// tunables are the AmneziaWG settings that go to the core as they are written,
+// by the key the patched core reads them under: it hands each to the fork as
+// one line of its UAPI.
+func (a *AmneziaWGParams) tunables() map[string]string {
+	return map[string]string{
+		"jc": a.Jc, "jmin": a.Jmin, "jmax": a.Jmax,
+		"s1": a.S1, "s2": a.S2, "s3": a.S3, "s4": a.S4,
+		"h1": a.H1, "h2": a.H2, "h3": a.H3, "h4": a.H4,
+		"i1": a.I1, "i2": a.I2, "i3": a.I3, "i4": a.I4, "i5": a.I5,
+		"headerProtectionKey":    a.HeaderProtectionKey,
+		"contentPaddingAddition": a.ContentPaddingAddition,
+		"rekeyAfterTime":         a.RekeyAfterTime,
+		"rekeyTimeout":           a.RekeyTimeout,
+		"rejectAfterTime":        a.RejectAfterTime,
+		"keepaliveTimeout":       a.KeepaliveTimeout,
+		"maxHandshakeAttempts":   a.MaxHandshakeAttempts,
+		"randomTrailers":         a.RandomTrailers,
+		"disableCookies":         a.DisableCookies,
+	}
+}
+
+// maxUDPPayload is the most one UDP datagram carries over IPv4. A junk packet and
+// a signature packet (I1-I5) of AmneziaWG are each sent as one, so neither can be
+// longer whatever a profile says.
+const maxUDPPayload = 65507
+
+// awgMaxJunkPackets is the most junk packets AmneziaWG sends ahead of a handshake:
+// the protocol gives Jc the range 1..128.
+const awgMaxJunkPackets = 128
+
+// validateAWGSignature checks the lengths in one signature packet (I1-I5), which
+// the fork takes as written: `<r N>`, `<rc N>` and `<rd N>` are N random bytes,
+// letters or digits (device/obf_rand*.go, strconv.Atoi and nothing else) and
+// `<b 0x..>` the bytes given. The packet is allocated for their sum at the first
+// handshake, where a negative length panics the whole xray process and a huge one
+// takes the router's memory. Everything else in the notation is the fork's to
+// refuse, which it does with an error.
+func validateAWGSignature(spec string) error {
+	total := 0
+	for rest := spec; ; {
+		start := strings.IndexByte(rest, '<')
+		if start < 0 {
+			return nil
+		}
+		end := strings.IndexByte(rest[start:], '>')
+		if end < 0 {
+			return nil
+		}
+		tag := strings.Fields(rest[start+1 : start+end])
+		rest = rest[start+end+1:]
+		if len(tag) == 0 {
+			continue
+		}
+		val := ""
+		if len(tag) > 1 {
+			val = tag[1]
+		}
+		switch tag[0] {
+		case "r", "rc", "rd":
+			n, err := strconv.Atoi(val)
+			if err != nil || n < 0 {
+				return fmt.Errorf("<%s %s>: the length must be a non-negative integer", tag[0], val)
+			}
+			if n > maxUDPPayload {
+				return fmt.Errorf("<%s %s>: more than a UDP datagram carries (%d bytes)", tag[0], val, maxUDPPayload)
+			}
+			total += n
+		case "b":
+			total += len(strings.TrimPrefix(val, "0x")) / 2
+		}
+		if total > maxUDPPayload {
+			return fmt.Errorf("the packet is longer than a UDP datagram carries (%d bytes)", maxUDPPayload)
+		}
+	}
+}
+
 func (p *Profile) validateAmneziaWG() error {
 	if p.AWG == nil {
 		return fmt.Errorf("amneziawg: missing AWG parameters")
@@ -268,15 +349,26 @@ func (p *Profile) validateAmneziaWG() error {
 	// *entire* xray process the moment this profile is used, not just
 	// this one connection. Confirmed this project's own AWG-03 gap
 	// (upstream's behavior, not something the patch touches): nothing
-	// validated a .conf's DNS line before this. "local" is the one
-	// non-address value real Xray accepts here (it means "use the
-	// system resolver instead of a tunnel-pushed one"), only meaningful
-	// as the sole entry.
-	if !(len(p.AWG.DNS) == 1 && p.AWG.DNS[0] == "local") {
-		for _, d := range p.AWG.DNS {
-			if _, err := netip.ParseAddr(d); err != nil {
-				return fmt.Errorf("amneziawg: dns entry %q is not a valid IP address (real Xray-core panics the whole process on one that isn't)", d)
-			}
+	// validated a .conf's DNS line before this. "local" used to be the
+	// one other value ("use the system resolver"); upstream dropped it
+	// before v26.9.30 (#6771, docs/HANDOFF-amneziawg.md), and every core
+	// this build installs refuses a config that has it.
+	if len(p.AWG.DNS) == 1 && p.AWG.DNS[0] == "local" {
+		return &legacySettingError{fmt.Errorf("amneziawg: dns entry %q is not a valid IP address", "local")}
+	}
+	for _, d := range p.AWG.DNS {
+		if _, err := netip.ParseAddr(d); err != nil {
+			return fmt.Errorf("amneziawg: dns entry %q is not a valid IP address (real Xray-core panics the whole process on one that isn't)", d)
+		}
+	}
+	// Each of these is one line of the fork's UAPI, which the patched core
+	// writes as "key=value\n": a line break inside a value ends it and starts a
+	// command of its own, and an empty line ends the whole transaction, peer
+	// and all. A vpn:// link cannot carry one (it is read line by line); a
+	// hand-written config.json can.
+	for key, v := range p.AWG.tunables() {
+		if strings.ContainsAny(v, "\r\n") {
+			return &legacySettingError{fmt.Errorf("amneziawg: %s holds a line break", key)}
 		}
 	}
 	// AWG-04: jc/jmin/jmax feed straight into the AmneziaWG fork's own
@@ -290,9 +382,18 @@ func (p *Profile) validateAmneziaWG() error {
 	// copies jmin/jmax verbatim, no validation), not just a
 	// hand-edited config, so it's validated here rather than left to
 	// the fork's own (missing) check.
+	//
+	// The fork also builds the whole series of junk packets in memory
+	// before it sends the first (JunkPackets again), at every handshake:
+	// jc and jmax have no bound there either, and jc=100000 with
+	// jmin=jmax=1400 is 140 MB. So both get the bound the protocol has.
 	if p.AWG.Jc != "" {
-		if _, err := strconv.ParseUint(p.AWG.Jc, 10, 32); err != nil {
+		jc, err := strconv.ParseUint(p.AWG.Jc, 10, 32)
+		if err != nil {
 			return fmt.Errorf("amneziawg: jc %q is not a valid non-negative integer", p.AWG.Jc)
+		}
+		if jc > awgMaxJunkPackets {
+			return &legacySettingError{fmt.Errorf("amneziawg: jc (%d) is more than the %d junk packets AmneziaWG sends ahead of a handshake", jc, awgMaxJunkPackets)}
 		}
 	}
 	if (p.AWG.Jmin == "") != (p.AWG.Jmax == "") {
@@ -309,6 +410,14 @@ func (p *Profile) validateAmneziaWG() error {
 		}
 		if jmin > jmax {
 			return fmt.Errorf("amneziawg: jmin (%d) must not exceed jmax (%d) -- the AmneziaWG fork's JunkPackets() underflows the gap and allocates a multi-gigabyte buffer otherwise", jmin, jmax)
+		}
+		if jmax > maxUDPPayload {
+			return &legacySettingError{fmt.Errorf("amneziawg: jmax (%d) is more than a UDP datagram carries (%d bytes)", jmax, maxUDPPayload)}
+		}
+	}
+	for i, spec := range []string{p.AWG.I1, p.AWG.I2, p.AWG.I3, p.AWG.I4, p.AWG.I5} {
+		if err := validateAWGSignature(spec); err != nil {
+			return &legacySettingError{fmt.Errorf("amneziawg: i%d: %w", i+1, err)}
 		}
 	}
 	return nil
@@ -1725,7 +1834,7 @@ func (c *Config) IsFile(path string) bool {
 // both find the file as they left it. A config that was not read from path --
 // a new one, or one read elsewhere -- is written as before.
 func (c *Config) Save(path string) error {
-	if err := c.Validate(); err != nil {
+	if err := c.validateForSave(path); err != nil {
 		return fmt.Errorf("refusing to save invalid config: %w", err)
 	}
 	c.SchemaVersion = CurrentSchemaVersion // whatever it was loaded as, it's current now
@@ -1788,6 +1897,10 @@ func (c *Config) Save(path string) error {
 // Validate checks internal consistency: known variant, in-range profile
 // indices, and that every profile is individually valid.
 func (c *Config) Validate() error {
+	return c.validate(nil)
+}
+
+func (c *Config) validate(keep inactiveProfiles) error {
 	switch c.Variant {
 	case VariantMini, VariantFull:
 	default:
@@ -1801,6 +1914,9 @@ func (c *Config) Validate() error {
 	}
 	for i, p := range c.Profiles {
 		if err := p.Validate(); err != nil {
+			if i != c.PrimaryIndex && i != c.BackupIndex && keep.take(p) {
+				continue
+			}
 			return fmt.Errorf("profile %d (%s): %w", i, p.Remark, err)
 		}
 	}

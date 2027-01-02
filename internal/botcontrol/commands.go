@@ -752,6 +752,9 @@ func (h *RouterHandler) status(ctx context.Context) string {
 	if len(h.Config.Profiles) > 1 && h.Config.PrimaryIndex == h.Config.BackupIndex {
 		b.WriteString("⚠️ primary и backup — один профиль, failover не сработает\n")
 	}
+	if warning := InactiveProfileWarning(h.Config); warning != "" {
+		fmt.Fprintln(&b, warning)
+	}
 
 	// xray listens on both local inbounds at once; show each with its
 	// state so a Proxy0 pointed at the "wrong" one is obvious.
@@ -2135,7 +2138,8 @@ func (h *RouterHandler) ensureCore(ctx context.Context) (string, error) {
 // before it replaces the installed one. One that does not, or that this router is
 // too small for, is explained in Russian.
 func (h *RouterHandler) ensureCore0(ctx context.Context, opts xraycore.Options) (string, error) {
-	opts.Accepts = failover.CoreAccepts(ctx, h.Config, h.XrayBinary)
+	check := failover.CoreAccepts(ctx, h.Config, h.XrayBinary)
+	opts.Accepts, opts.BeforeRemoval = check.Accepts, check.Remember
 	ensure := xraycore.Ensure
 	if h.ensureCoreFn != nil {
 		ensure = h.ensureCoreFn
@@ -2270,6 +2274,17 @@ func (h *RouterHandler) updateCore(ctx context.Context, args []string) (string, 
 	return fmt.Sprintf("xray-core обновлён (%s, пин %s)", src, shown) + note, nil
 }
 
+// InactiveProfileWarning also goes into the post-update notification. Keep it
+// short even on a large subscription and leave profile data out of the event.
+func InactiveProfileWarning(cfg *config.Config) string {
+	for i := range cfg.Profiles {
+		if i != cfg.PrimaryIndex && i != cfg.BackupIndex && cfg.Profiles[i].Validate() != nil {
+			return fmt.Sprintf("⚠️ Профиль №%d несовместим и исключён из автопереключения. Проверьте список профилей и диагностику.", i)
+		}
+	}
+	return ""
+}
+
 func (h *RouterHandler) profileList() string {
 	if len(h.Config.Profiles) == 0 {
 		return "no profiles configured"
@@ -2282,6 +2297,9 @@ func (h *RouterHandler) profileList() string {
 		}
 		if i == h.Config.BackupIndex {
 			marker += " [backup]"
+		}
+		if p.Validate() != nil {
+			marker += " [⚠️ требуется исправление]"
 		}
 		fmt.Fprintf(&b, "%d: %s -- %s:%d%s\n", i, p.Remark, p.Address, p.Port, marker)
 	}
@@ -2465,6 +2483,9 @@ func (h *RouterHandler) subSetRole(ctx context.Context, args []string, primary b
 	}
 	if idx < 0 || idx >= len(h.Config.Profiles) {
 		return "", fmt.Errorf("index %d out of range (%d profiles)", idx, len(h.Config.Profiles))
+	}
+	if err := h.Config.Profiles[idx].Validate(); err != nil {
+		return "", fmt.Errorf("профиль №%d нельзя выбрать: %w", idx, err)
 	}
 	if err := SuperliteRefuses(h.XrayBinary, h.Config.Profiles[idx].SuperliteLacks()); err != nil {
 		return "", err

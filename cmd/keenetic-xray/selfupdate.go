@@ -197,9 +197,15 @@ func watchPostUpdate(ctx context.Context, state steadyStateFn, probe func(contex
 		// that is there then is that update's, and the way back it names.
 		_ = selfupdate.ClearMarkerOf(markerPath, m)
 		logf("post-update: демон в эфире (%s), живой пробник прошёл", st)
+		text := fmt.Sprintf("✅ %s: демон в эфире", what)
+		if cfg, err := config.Load(configPath()); err == nil {
+			if warning := botcontrol.InactiveProfileWarning(cfg); warning != "" {
+				text += "\n" + warning
+			}
+		}
 		send(ctx, out, botcontrol.Event{
 			Kind: "self_update",
-			Text: fmt.Sprintf("✅ %s: демон в эфире", what),
+			Text: text,
 			Time: time.Now(),
 		})
 		return

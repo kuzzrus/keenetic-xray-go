@@ -127,7 +127,7 @@ func askXrayCore(reader *bufio.Reader, cfg *config.Config, again bool) (args []s
 // what it says about a config of this router that it does not take. A variable, so
 // that the tests of the wizard download nothing.
 var installCore = func(cfg *config.Config, args []string) (refused, err error) {
-	if _, err := ensureXrayCore(args); err != nil {
+	if _, err := ensureXrayCoreFor(cfg, args); err != nil {
 		return nil, err
 	}
 	return failover.CoreLoads(context.Background(), cfg, xrayBinaryPath()), nil
@@ -157,7 +157,8 @@ func promptXrayCore(reader *bufio.Reader, cfg *config.Config) {
 		}
 		fmt.Println("  проверяю ядро, если надо — скачиваю…")
 		refused, err := installCore(cfg, args)
-		// The choice went into the file, and cfg is saved over it further on.
+		// The choice went into the file through cfg, which is saved again further on.
+		// One that could not be saved, or was taken back, is not the choice.
 		if saved, lerr := config.Load(configPath()); lerr == nil {
 			cfg.XrayCoreTag, cfg.XrayCoreFlavor = saved.XrayCoreTag, saved.XrayCoreFlavor
 		}

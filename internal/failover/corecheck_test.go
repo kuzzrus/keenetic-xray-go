@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
+	"github.com/kuzzrus/keenetic-xray-go/internal/xraycore"
 	"github.com/kuzzrus/keenetic-xray-go/internal/xrayctl"
 )
 
@@ -35,7 +38,7 @@ func (f *fakeCores) install(t *testing.T) {
 		server := cfg.Outbounds[0].Settings.Address
 		f.asked = append(f.asked, bin+" "+server)
 		if slices.Contains(f.refuses[bin], server) {
-			return errors.New("no such feature")
+			return &xrayctl.ConfigRejection{Err: errors.New("no such feature")}
 		}
 		return nil
 	}
@@ -64,7 +67,7 @@ func TestCoreAccepts_OnASmallRouter(t *testing.T) {
 		smallRAM = func() bool { return small }
 		cores := &fakeCores{}
 		cores.install(t)
-		if err := CoreAccepts(context.Background(), cfg, "old")("new"); err != nil {
+		if err := CoreAccepts(context.Background(), cfg, "old").Accepts("new"); err != nil {
 			t.Fatal(err)
 		}
 		if got := strings.Contains(string(cores.last), "MaxReceiveBufferPerStream"); got != small {
@@ -96,7 +99,7 @@ func TestCoreAccepts(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			f := &fakeCores{refuses: c.refuses}
 			f.install(t)
-			err := CoreAccepts(context.Background(), c.cfg, "old")("new")
+			err := CoreAccepts(context.Background(), c.cfg, "old").Accepts("new")
 			if got := errText(err); got != c.wantErr {
 				t.Errorf("error = %q, want %q", got, c.wantErr)
 			}
@@ -104,6 +107,94 @@ func TestCoreAccepts(t *testing.T) {
 				t.Errorf("asked %q, want %q", f.asked, c.asked)
 			}
 		})
+	}
+}
+
+// On a flash too small for two cores the installed one is gone by the time the new
+// one can be asked, and a core that is not there refuses everything: what it said
+// while it was there is what counts.
+func TestCoreAccepts_RemembersWhatTheInstalledCoreSaid(t *testing.T) {
+	for _, c := range []struct {
+		name      string
+		oldSaidNo []string // what the installed core refused while it was there
+		wantErr   string
+	}{
+		{"the old core took the profile, so the new one is to blame", nil, `profile "one": no such feature`},
+		{"a profile no core takes still does not count", []string{"one.invalid"}, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := &fakeCores{refuses: map[string][]string{"new": {"one.invalid"}, "old": c.oldSaidNo}}
+			f.install(t)
+			check := CoreAccepts(context.Background(), twoSlots(), "old")
+			if err := check.Remember(); err != nil {
+				t.Fatal(err)
+			}
+			f.refuses["old"] = []string{"one.invalid", "two.invalid"} // removed to make room
+			if got := errText(check.Accepts("new")); got != c.wantErr {
+				t.Errorf("error = %q, want %q", got, c.wantErr)
+			}
+			for _, a := range f.asked[2:] {
+				if strings.HasPrefix(a, "old ") {
+					t.Errorf("the core that is gone was asked again: %q", f.asked)
+				}
+			}
+		})
+	}
+}
+
+func TestCoreAccepts_InconclusiveCheck(t *testing.T) {
+	orig := validateCore
+	t.Cleanup(func() { validateCore = orig })
+	for _, cached := range []bool{false, true} {
+		for _, failing := range []string{"old", "new"} {
+			for _, cause := range []error{context.DeadlineExceeded, context.Canceled, os.ErrPermission, errors.New("temporary file failed")} {
+				validateCore = func(_ context.Context, bin string, _ []byte, _ []string) error {
+					if bin == failing {
+						return cause
+					}
+					return &xrayctl.ConfigRejection{Err: errors.New("unsupported")}
+				}
+				check := CoreAccepts(context.Background(), twoSlots(), "old")
+				if cached {
+					err := check.Remember()
+					if failing == "old" {
+						if !errors.Is(err, cause) || !errors.Is(err, xraycore.ErrCheckInconclusive) {
+							t.Fatalf("before removal: got %v, want %v", err, cause)
+						}
+						continue
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				err := check.Accepts("new")
+				if !errors.Is(err, cause) || !errors.Is(err, xraycore.ErrCheckInconclusive) {
+					t.Fatalf("cached=%v, failed=%s: got %v, want %v", cached, failing, err, cause)
+				}
+			}
+		}
+	}
+}
+
+func TestCoreAccepts_AbsentCoreOnlyOnFreshInstall(t *testing.T) {
+	orig := validateCore
+	t.Cleanup(func() { validateCore = orig })
+	old := filepath.Join(t.TempDir(), "xray")
+	validateCore = func(_ context.Context, bin string, _ []byte, _ []string) error {
+		if bin == old {
+			return os.ErrNotExist
+		}
+		return &xrayctl.ConfigRejection{Err: errors.New("unsupported")}
+	}
+	check := CoreAccepts(context.Background(), twoSlots(), old)
+	if err := check.Accepts("new"); err != nil {
+		t.Fatalf("fresh install failed: %v", err)
+	}
+	if err := os.WriteFile(old, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := check.Accepts("new"); !errors.Is(err, xraycore.ErrCheckInconclusive) {
+		t.Fatalf("the old core exists, only a test file was missing: %v", err)
 	}
 }
 
@@ -140,7 +231,7 @@ func TestCoreAccepts_ChecksTheWholeProductionConfig(t *testing.T) {
 	cfg.TunTransport.Enabled = true
 	f := &fakeCores{}
 	f.install(t)
-	if err := CoreAccepts(context.Background(), cfg, "old")("new"); err != nil {
+	if err := CoreAccepts(context.Background(), cfg, "old").Accepts("new"); err != nil {
 		t.Fatal(err)
 	}
 	if len(f.asked) != 1 {

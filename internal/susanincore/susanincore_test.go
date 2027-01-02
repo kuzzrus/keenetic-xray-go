@@ -63,6 +63,26 @@ func fakeRelease(t *testing.T, version string, files map[string]string) (baseURL
 	return srv.URL, assetName
 }
 
+// ownTemp gives the test a temp directory of its own and returns a check that
+// nothing was left in it: on a router that directory is RAM.
+func ownTemp(t *testing.T) (nothingLeft func()) {
+	t.Helper()
+	tmp := t.TempDir()
+	for _, name := range []string{"TMPDIR", "TMP", "TEMP"} {
+		t.Setenv(name, tmp)
+	}
+	return func() {
+		t.Helper()
+		ents, err := os.ReadDir(tmp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range ents {
+			t.Errorf("left in the temp directory: %s", e.Name())
+		}
+	}
+}
+
 func TestPinnedVersion_Sane(t *testing.T) {
 	if PinnedVersion == "" {
 		t.Fatal("PinnedVersion must not be empty")
@@ -121,6 +141,7 @@ func TestEnsure_ExtractsAndSmokeTests(t *testing.T) {
 }
 
 func TestEnsure_MissingBinaryInArchiveErrors(t *testing.T) {
+	defer ownTemp(t)()
 	base, _ := fakeRelease(t, PinnedVersion, map[string]string{
 		"install.sh": "#!/bin/sh\n", // no susanin-agent
 	})
@@ -137,6 +158,7 @@ func TestEnsure_MissingBinaryInArchiveErrors(t *testing.T) {
 }
 
 func TestEnsure_SmokeFailureCleansUp(t *testing.T) {
+	defer ownTemp(t)()
 	base, _ := fakeRelease(t, PinnedVersion, map[string]string{
 		"susanin-agent": "BROKEN",
 	})
@@ -153,6 +175,7 @@ func TestEnsure_SmokeFailureCleansUp(t *testing.T) {
 }
 
 func TestEnsure_ChecksumMismatchErrorsAndCleansUp(t *testing.T) {
+	defer ownTemp(t)()
 	assetName := fmt.Sprintf("susanin-%s-linux-%s.tar.gz", PinnedVersion, runtime.GOARCH)
 	payload := buildTarGz(t, map[string]string{"susanin-agent": "X"})
 	mux := http.NewServeMux()

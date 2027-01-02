@@ -59,9 +59,12 @@ func startDetachedShell(script string) error {
 // tag and the flavor are passed only when the command named them ("stable"
 // clears the pin, "auto" the flavor): what is stored the CLI reads itself, and
 // it takes a stored superlite that cannot serve for lite, but refuses one that
-// it is asked for.
+// it is asked for. The rest is what updateCore asked of Ensure before it found
+// the flash tight: the core is replaced although one runs (left to itself the
+// CLI only fills a gap, and a "reinstall" would stop the daemon for nothing),
+// and by this project's build alone.
 func coreSwapScript(initScript, agentBin, tag, flavor string, tagGiven, flavorGiven bool) string {
-	args := ""
+	args := " --prefer=vendored --force"
 	if flavorGiven {
 		args += " --flavor=" + cmp.Or(flavor, "auto")
 	}

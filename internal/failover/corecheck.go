@@ -2,11 +2,14 @@ package failover
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/meminfo"
+	"github.com/kuzzrus/keenetic-xray-go/internal/xraycore"
 	"github.com/kuzzrus/keenetic-xray-go/internal/xrayctl"
 )
 
@@ -41,22 +44,77 @@ func productionConfig(cfg *config.Config, profile config.Profile, listen string,
 	})
 }
 
-// CoreAccepts returns the check behind xraycore.Options.Accepts: does a core
-// about to be installed load the configs this build would start it with -- one
-// per active slot? installed is the core it would replace. It is run only when
-// the new one refuses, to tell "this core dropped something we write" from a
-// profile no core would take (a mistyped REALITY key, say): the latter is not
-// the new core's fault, and must not pin the router to the old one.
-func CoreAccepts(ctx context.Context, cfg *config.Config, installed string) func(bin string) error {
-	return func(bin string) error {
-		return eachActiveConfig(cfg, func(data []byte) error {
-			refused := checkCore(ctx, bin, data)
-			if refused == nil || checkCore(ctx, installed, data) != nil {
-				return nil
+// CoreCheck is the check behind xraycore.Options.Accepts: does a core about to be
+// installed load the configs this build would start it with -- one per active
+// slot? The installed core is run only when the new one refuses, to tell "this
+// core dropped something we write" from a profile no core would take (a mistyped
+// REALITY key, say): the latter is not the new core's fault, and must not pin the
+// router to the old one.
+type CoreCheck struct {
+	ctx       context.Context
+	cfg       *config.Config
+	installed string
+	before    map[string]error // what the installed core said of a config, once Remember has asked it
+}
+
+// CoreAccepts is the check for a core that is to replace the one at installed.
+func CoreAccepts(ctx context.Context, cfg *config.Config, installed string) *CoreCheck {
+	return &CoreCheck{ctx: ctx, cfg: cfg, installed: installed}
+}
+
+// Remember asks the installed core now, for xraycore.Options.BeforeRemoval: on a
+// flash that cannot hold two cores the new one is tried only after the old one
+// went, and a core that is not there refuses everything -- which would read as
+// "no core takes this profile" and let any new core in.
+func (c *CoreCheck) Remember() error {
+	c.before = map[string]error{}
+	return eachActiveConfig(c.cfg, func(data []byte) error {
+		err := checkCore(c.ctx, c.installed, data)
+		c.before[string(data)] = err
+		if err != nil && !rejected(err) {
+			return fmt.Errorf("%w: installed core: %w", xraycore.ErrCheckInconclusive, err)
+		}
+		return nil
+	})
+}
+
+func rejected(err error) bool {
+	var refusal *xrayctl.ConfigRejection
+	return errors.As(err, &refusal)
+}
+
+// Accepts is nil when the core at bin loads every active config that the
+// installed one loads.
+func (c *CoreCheck) Accepts(bin string) error {
+	return eachActiveConfig(c.cfg, func(data []byte) error {
+		refused := checkCore(c.ctx, bin, data)
+		if refused == nil {
+			return nil
+		}
+		if !rejected(refused) {
+			return fmt.Errorf("%w: downloaded core: %w", xraycore.ErrCheckInconclusive, refused)
+		}
+		old, asked := c.before[string(data)]
+		if c.before == nil {
+			old = checkCore(c.ctx, c.installed, data)
+			// A fresh install has nothing to preserve. Only a genuinely
+			// absent binary qualifies, not a missing file in the test itself.
+			if errors.Is(old, os.ErrNotExist) {
+				if _, err := os.Stat(c.installed); os.IsNotExist(err) {
+					return nil
+				}
 			}
-			return refused
-		})
-	}
+		} else if !asked {
+			return fmt.Errorf("%w: active config changed during replacement", xraycore.ErrCheckInconclusive)
+		}
+		if rejected(old) {
+			return nil
+		}
+		if old != nil {
+			return fmt.Errorf("%w: installed core: %w", xraycore.ErrCheckInconclusive, old)
+		}
+		return refused
+	})
 }
 
 // CoreLoads is what the core at bin says about the first active profile that it

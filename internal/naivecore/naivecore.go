@@ -30,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/atomicfile"
 	"github.com/kuzzrus/keenetic-xray-go/internal/netfetch"
 )
 
@@ -181,10 +182,7 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 	if err := smoke(tmp); err != nil {
 		return fmt.Errorf("%s downloaded and verified but does not run (packed binary may be incompatible with this router): %w", name, err)
 	}
-	if err := os.Rename(tmp, dest); err != nil {
-		return err
-	}
-	return nil
+	return atomicfile.Replace(tmp, dest)
 }
 
 // fetchExpectedSum pulls the sha256sum-format checksum file and returns

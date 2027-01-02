@@ -210,6 +210,36 @@ func TestRunSetupInteractive_TheCoreChoiceSurvivesTheWizard(t *testing.T) {
 	}
 }
 
+// The install writes its choice into the file, and that is another file than the one
+// the wizard read: what the wizard is told after the core step has to be saved all
+// the same, and not only what the install wrote.
+func TestPromptXrayCore_TheWizardCanSaveAfterIt(t *testing.T) {
+	needsScripts(t)
+	core := fakeCore(strings.TrimPrefix(xraycore.DefaultTag, "v"), "superlite-676eaf6.2", true)
+	load := wizardEnv(t, config.Default(), fakeRelease(t, xraycore.DefaultTag, core))
+	useInstallCore(t, realInstallCore)
+	cfg, err := config.Load(configPath()) // as runSetup does
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Proxy0.Enabled {
+		t.Fatal("Proxy0 is off before the wizard: the test would see nothing")
+	}
+
+	out := askCore(t, cfg, "3\n") // superlite: the install saves the choice itself
+	if got := load().XrayCoreFlavor; got != xraycore.FlavorSuperlite {
+		t.Fatalf("flavor %q in the file, want superlite: the core step did not change the file, so the test says nothing\n%s", got, out)
+	}
+
+	cfg.Proxy0.Enabled = false // what the transport step does next
+	if err := cfg.Save(configPath()); err != nil {
+		t.Fatalf("the wizard cannot save what it is told after the core step: %v", err)
+	}
+	if got := load(); got.Proxy0.Enabled || got.XrayCoreFlavor != xraycore.FlavorSuperlite {
+		t.Errorf("saved: Proxy0 on = %v, flavor %q; want it off and superlite", got.Proxy0.Enabled, got.XrayCoreFlavor)
+	}
+}
+
 // On a flash that may be too small for the full core, Enter is not "1": it leaves
 // the size to ensureXrayCore, and only a number names a build.
 func TestPromptXrayCore_ATightFlash(t *testing.T) {

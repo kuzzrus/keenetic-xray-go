@@ -227,6 +227,13 @@ func TestSuperliteLacks(t *testing.T) {
 			t.Errorf("%s: SuperliteLacks = %q, want %q", c.name, got, want[c.name])
 		}
 	}
+	// A hand-written or imported config may name the protocol that "" stands for.
+	for network, want := range map[string]string{"ws": "WebSocket", "grpc": "gRPC", "tcp": ""} {
+		named := Profile{Protocol: "vless", Network: network}
+		if got := named.SuperliteLacks(); got != want {
+			t.Errorf(`protocol "vless" over %s: SuperliteLacks = %q, want %q`, network, got, want)
+		}
+	}
 	// not TLS, so no ALPN of ours: REALITY speaks HTTP/2 whatever the link says
 	p := Profile{Network: "xhttp", Security: "reality", ALPN: []string{"h3"}}
 	if got := p.SuperliteLacks(); got != "" {
@@ -245,6 +252,20 @@ func TestSuperliteLacks(t *testing.T) {
 		p = Profile{Network: "xhttp", Security: "tls", XHTTPExtra: json.RawMessage(`{"downloadSettings":` + download + `}`)}
 		if got := p.SuperliteLacks(); got != want {
 			t.Errorf("downloadSettings %s: SuperliteLacks = %q, want %q", download, got, want)
+		}
+	}
+	// An "extra" inside `extra` is the one xray reads, and what stands beside it is not.
+	h3, h2 := `{"security":"tls","tlsSettings":{"alpn":["h3"]}}`, `{"security":"tls","tlsSettings":{"alpn":["h2"]}}`
+	for extra, want := range map[string]string{
+		`{"extra":{"downloadSettings":` + h3 + `}}`:                               superliteNoH3,
+		`{"extra":{"downloadSettings":` + h2 + `},"downloadSettings":` + h3 + `}`: "",
+		`{"extra":{},"downloadSettings":` + h3 + `}`:                              "",
+		`{"extra":null,"downloadSettings":` + h3 + `}`:                            "",
+		`{"downloadSettings":null}`:                                               "",
+	} {
+		p = Profile{Network: "xhttp", Security: "tls", XHTTPExtra: json.RawMessage(extra)}
+		if got := p.SuperliteLacks(); got != want {
+			t.Errorf("extra %s: SuperliteLacks = %q, want %q", extra, got, want)
 		}
 	}
 }

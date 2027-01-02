@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/atomicfile"
 	"github.com/kuzzrus/keenetic-xray-go/internal/diskspace"
 	"github.com/kuzzrus/keenetic-xray-go/internal/meminfo"
 	"github.com/kuzzrus/keenetic-xray-go/internal/netfetch"
@@ -242,6 +243,13 @@ type Options struct {
 	// caller is the one who knows that config. Not asked on the opkg path.
 	Accepts func(bin string) error
 
+	// BeforeRemoval, when set, is called right before the installed core is removed
+	// to make room for a new one that can be tried only in its place (an unpacked
+	// core on a flash too small for two): the last moment the caller can ask the
+	// installed core anything, which Accepts does to compare the two.
+	// An error aborts the swap before removing the file.
+	BeforeRemoval func() error
+
 	// Test hooks; nil selects the real implementation.
 	smoke   func(bin string) error           // "<bin> version" must exit 0
 	opkg    func(ctx context.Context) error  // install xray-core through opkg
@@ -340,7 +348,7 @@ func Ensure(ctx context.Context, opts Options) (string, error) {
 		// short of flash has no room for opkg's core either, and one that is short
 		// of RAM starts it by luck: it asks for 33 MB in one piece.
 		var tight *FlashTightError
-		if opts.Prefer == "vendored" || IsSmall(opts.Flavor) || running || lowRAM || errors.As(err, &tight) {
+		if opts.Prefer == "vendored" || IsSmall(opts.Flavor) || running || lowRAM || errors.As(err, &tight) || errors.Is(err, ErrCheckInconclusive) {
 			return "", err
 		}
 		fmt.Fprintf(os.Stderr, "keenetic-xray: vendored xray-core unavailable (%v); trying opkg\n", err)
@@ -558,7 +566,7 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 
 	need := a.onFlash(diskspace.Compresses(dir))
 	if free, ferr := freeBytes(opts, dir, need+flashHeadroom); ferr == nil && free < need+flashHeadroom {
-		return installTight(opts, dest, a, need, free, smoke)
+		return installTight(ctx, opts, dest, a, need, free, smoke)
 	}
 
 	tmpFile, err := os.CreateTemp(dir, filepath.Base(dest)+".*.tmp")
@@ -585,10 +593,7 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 			return fmt.Errorf("ran out of time before replacing the core, the installed one stays: %w", err)
 		}
 	}
-	if err := os.Rename(tmp, dest); err != nil {
-		return err
-	}
-	return nil
+	return atomicfile.Replace(tmp, dest)
 }
 
 // staleDownload is how long a download next to the core can be somebody's: the

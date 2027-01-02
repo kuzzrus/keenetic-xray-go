@@ -97,27 +97,29 @@ func Ensure(ctx context.Context, opts Options) (dir string, err error) {
 		return "", fmt.Errorf("checksum for %s: %w", name, err)
 	}
 
-	dir, err = os.MkdirTemp("", "susanin-core-*")
+	// Not the result: a `return "", err` empties that before the cleanup below
+	// runs, and the directory -- on a router, RAM -- would stay with the download.
+	tmp, err := os.MkdirTemp("", "susanin-core-*")
 	if err != nil {
 		return "", err
 	}
 	ok := false
 	defer func() {
 		if !ok {
-			_ = os.RemoveAll(dir)
+			_ = os.RemoveAll(tmp)
 		}
 	}()
 
-	archivePath := filepath.Join(dir, name)
+	archivePath := filepath.Join(tmp, name)
 	if err := downloadVerified(ctx, hc, assetURL, archivePath, wantSum); err != nil {
 		return "", err
 	}
-	if err := extractTarGz(archivePath, dir); err != nil {
+	if err := extractTarGz(archivePath, tmp); err != nil {
 		return "", fmt.Errorf("extracting %s: %w", name, err)
 	}
 	_ = os.Remove(archivePath) // the archive itself isn't needed once extracted
 
-	bin := filepath.Join(dir, "susanin-agent")
+	bin := filepath.Join(tmp, "susanin-agent")
 	if err := os.Chmod(bin, 0o755); err != nil {
 		return "", fmt.Errorf("susanin-agent missing from %s: %w", name, err)
 	}
@@ -126,7 +128,7 @@ func Ensure(ctx context.Context, opts Options) (dir string, err error) {
 	}
 
 	ok = true
-	return dir, nil
+	return tmp, nil
 }
 
 // Version runs `<binary> version` and returns its output, e.g. "0.3.6".

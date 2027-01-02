@@ -27,21 +27,25 @@ func wanted(d mcpstate.Dir) (mcpstate.Settings, bool) {
 
 // Supervise owns only the MCP child, never the forwarding processes.
 func Supervise(ctx context.Context, config string) {
+	supervise(ctx, config, 3*time.Second, func(ctx context.Context) {
+		if exe, e := os.Executable(); e == nil {
+			child := exec.CommandContext(ctx, exe, "internal", "mcp-serve")
+			isolate(child)
+			_ = child.Run()
+		}
+	})
+}
+
+func supervise(ctx context.Context, config string, interval time.Duration, start func(context.Context)) {
 	d := mcpstate.For(config)
-	tick := time.NewTicker(3 * time.Second)
-	defer tick.Stop()
 	for ctx.Err() == nil {
 		if _, ok := wanted(d); ok {
-			if exe, e := os.Executable(); e == nil {
-				child := exec.CommandContext(ctx, exe, "internal", "mcp-serve")
-				isolate(child)
-				_ = child.Run()
-			}
+			start(ctx)
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-tick.C:
+		case <-time.After(interval):
 		}
 	}
 }

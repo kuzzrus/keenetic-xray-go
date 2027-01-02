@@ -105,7 +105,7 @@ func (s *server) revert(ctx context.Context, p transaction) error {
 	return os.Remove(s.dir.Path("pending"))
 }
 
-// A separate watchdog invocation also runs this after process loss or
+// The supervised worker checks the same journal after process loss or
 // cold boot. Never discard an unsuccessful rollback.
 func (s *server) recoverExpired(ctx context.Context) error {
 	s.mu.Lock()

@@ -95,6 +95,47 @@ func TestDirectRouterHTTPSWithoutControlServer(t *testing.T) {
 	}
 }
 
+func TestSupervisorAfterFault(t *testing.T) {
+	s, _ := fixture(t)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	starts := 0
+	supervise(ctx, s.config, time.Millisecond, func(ctx context.Context) {
+		starts++
+		if starts == 1 {
+			return
+		} // unexpected child exit
+		if _, err := s.dir.Control(ctx, []string{"off"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := wanted(s.dir); ok {
+			t.Fatal("disabled worker should stay down")
+		}
+		cancel()
+	})
+	if starts != 2 {
+		t.Fatalf("started %d times", starts)
+	}
+}
+
+func TestFailedRollbackIsNotReplayed(t *testing.T) {
+	s, _ := fixture(t)
+	if err := s.dir.Save("pending", transaction{ID: "trial", Until: 1, Undo: "undo"}); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	s.run = func(context.Context, string, []string, string) (output, error) {
+		calls++
+		return output{Code: 1}, nil
+	}
+	if s.recoverExpired(t.Context()) == nil {
+		t.Fatal("failed compensation was ignored")
+	}
+	if e := s.recoverExpired(t.Context()); e != nil || calls != 1 {
+		t.Fatal("unsafe automatic retry")
+	}
+}
+
 func TestShellBoundsAndExit(t *testing.T) {
 	out, e := run(t.Context(), "sh", nil, "echo result; echo problem >&2; exit 7")
 	if e != nil || out.Code != 7 || strings.TrimSpace(out.Stdout) != "result" || strings.TrimSpace(out.Stderr) != "problem" {

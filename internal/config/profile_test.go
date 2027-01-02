@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -945,6 +946,41 @@ func TestConfig_UpsertProfile_MatchesByImportKeyNotUUID(t *testing.T) {
 	idx = c.UpsertProfile(other)
 	if idx != 1 || len(c.Profiles) != 2 {
 		t.Fatalf("after distinct endpoint insert: idx=%d len=%d, want 1,2", idx, len(c.Profiles))
+	}
+}
+
+// Clone's copy has to be a whole one: the daemon takes it for its own while the
+// bot goes on writing to the original (failover.Daemon.ReloadConfig).
+func TestClone_SharesNothing(t *testing.T) {
+	c := Default()
+	c.Profiles = []Profile{
+		{Remark: "srv1", UUID: "11111111-2222-3333-4444-555555555555", Address: "a.example.com", Port: 443},
+		{Remark: "awg1", Protocol: "awg", Address: "b.example.com", Port: 51820, AWG: &AmneziaWGParams{PrivateKey: "key"}},
+	}
+	c.PrimaryIndex, c.BackupIndex = 0, 1
+	c.Subscription = &Subscription{URL: "https://sub.example.com/one"}
+	c.PrimarySource = &SlotSource{URL: "https://s.example/one"}
+	c.DNS.DoH = []DNSHostHTTPS{{URL: "https://dns.example.com/dns-query"}}
+
+	d := c.Clone()
+	if !reflect.DeepEqual(c, d) {
+		t.Fatalf("the copy differs from the original:\n%+v\n%+v", c, d)
+	}
+
+	same := c.Profiles[0]
+	same.Remark = "srv1, renamed"
+	if i := d.UpsertProfile(same); i != 0 {
+		t.Fatalf("UpsertProfile put the same server at %d, want it replaced in place", i)
+	}
+	d.Profiles[1].AWG.PrivateKey = "another"
+	d.Subscription.URL = "https://sub.example.com/two"
+	d.PrimarySource.URL = "https://s.example/two"
+	d.DNS.DoH[0].URL = "https://dns.example.net/dns-query"
+
+	if c.Profiles[0].Remark != "srv1" || c.Profiles[1].AWG.PrivateKey != "key" ||
+		c.Subscription.URL != "https://sub.example.com/one" || c.PrimarySource.URL != "https://s.example/one" ||
+		c.DNS.DoH[0].URL != "https://dns.example.com/dns-query" {
+		t.Errorf("writing to the copy changed the original: %+v", c)
 	}
 }
 

@@ -311,10 +311,13 @@ func TestRunGeorangesRefresh_EmptyResponseKeepsTable(t *testing.T) {
 
 func TestGeorangesRefreshCLI(t *testing.T) {
 	path := withGeorangesCache(t)
+	// A cache of that size is there already: with none, what the daemon has
+	// is the table built into it, see the test after the next.
+	writeCacheAt(t, path, "192.0.2.0/24\n198.51.100.0/24\n", time.Now().Add(-time.Hour))
 	serveGeoranges(t, http.StatusOK, testCacheBody)
 
 	var out bytes.Buffer
-	if err := georangesRefreshCLI(context.Background(), &out); err != nil {
+	if err := georangesRefreshCLI(context.Background(), &out, false); err != nil {
 		t.Fatal(err)
 	}
 	if b, err := os.ReadFile(path); err != nil || string(b) != testCacheBody {
@@ -326,6 +329,59 @@ func TestGeorangesRefreshCLI(t *testing.T) {
 	// And the running daemon's watch sees it as news.
 	if !reloadGeorangesIfCacheChanged(func(string, ...any) {}) {
 		t.Error("a CLI refresh was not picked up by the cache watch")
+	}
+}
+
+// testLongBody is a list that testCacheBody is under half of.
+const testLongBody = "10.0.0.0/8\n172.16.0.0/12\n192.168.0.0/16\n100.64.0.0/10\n198.18.0.0/15\n"
+
+// A refresh that brings a part of the list does not replace the list: every
+// Russian site would be open to being sent abroad. Three in a row, and that is
+// what the list is now.
+func TestGeorangesRefresh_APartOfTheListIsNotTheList(t *testing.T) {
+	path := withGeorangesCache(t)
+	georangesShrink.reset()
+	t.Cleanup(georangesShrink.reset)
+	serveGeoranges(t, http.StatusOK, testCacheBody)
+	long := georanges.Parse(testLongBody)
+	georanges.SetCurrent(long)
+
+	var log logLines
+	for i := 1; i < shrinkSightings; i++ {
+		if runGeorangesRefresh(context.Background(), log.logf) {
+			t.Fatalf("refresh %d: a list of %d was taken in place of one of %d", i, testCacheLen, long.Len())
+		}
+		if got := georanges.CurrentLen(); got != long.Len() {
+			t.Fatalf("refresh %d: the table has %d ranges, want the %d kept", i, got, long.Len())
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("refresh %d: the refused list reached the cache", i)
+		}
+	}
+	if !runGeorangesRefresh(context.Background(), log.logf) || georanges.CurrentLen() != testCacheLen {
+		t.Errorf("refresh %d: the table has %d ranges, want the list that keeps coming taken", shrinkSightings, georanges.CurrentLen())
+	}
+}
+
+// `georanges refresh` hands what it saves to the daemon as it is, so it does
+// not save what the daemon's own refresh would refuse, unless told to.
+func TestGeorangesRefreshCLI_APartOfTheListNeedsForce(t *testing.T) {
+	path := withGeorangesCache(t)
+	writeCacheAt(t, path, testLongBody, time.Now().Add(-time.Hour))
+	serveGeoranges(t, http.StatusOK, testCacheBody)
+
+	err := georangesRefreshCLI(context.Background(), &bytes.Buffer{}, false)
+	if err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("err = %v, want a refusal that names --force", err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != testLongBody {
+		t.Fatalf("cache = %q, want the previous copy untouched", b)
+	}
+	if err := georangesRefreshCLI(context.Background(), &bytes.Buffer{}, true); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != testCacheBody {
+		t.Errorf("cache = %q after --force, want the fetched body", b)
 	}
 }
 
@@ -342,7 +398,7 @@ func TestGeorangesRefreshCLI_FailureLeavesCacheAlone(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			serveGeoranges(t, srv.status, srv.body)
-			if err := georangesRefreshCLI(context.Background(), &bytes.Buffer{}); err == nil {
+			if err := georangesRefreshCLI(context.Background(), &bytes.Buffer{}, false); err == nil {
 				t.Fatal("want an error")
 			}
 			if b, _ := os.ReadFile(path); string(b) != testCacheBody {
@@ -389,5 +445,82 @@ func TestAgeRU(t *testing.T) {
 		if got := ageRU(d); got != want {
 			t.Errorf("ageRU(%v) = %q, want %q", d, got, want)
 		}
+	}
+}
+
+// "Three refreshes in a row" is in a row. An answer with no ranges in it is
+// upstream being broken, not the list having become that short, and a table
+// loaded from a cache that somebody replaced is not the one the count was
+// against: the count starts over with either.
+func TestGeorangesRefresh_ThreeInARowIsInARow(t *testing.T) {
+	path := withGeorangesCache(t)
+	georangesShrink.reset()
+	t.Cleanup(georangesShrink.reset)
+	long := georanges.Parse(testLongBody)
+	georanges.SetCurrent(long)
+
+	var log logLines
+	refresh := func(body string) bool {
+		serveGeoranges(t, http.StatusOK, body)
+		return runGeorangesRefresh(context.Background(), log.logf)
+	}
+	almost := func(after string) {
+		t.Helper()
+		for i := 1; i < shrinkSightings; i++ {
+			if refresh(testCacheBody) {
+				t.Fatalf("%s, refresh %d: the part of the list was taken", after, i)
+			}
+		}
+	}
+	almost("from the start")
+	refresh("# nothing here\n")
+	almost("after an answer with nothing in it")
+
+	writeCacheAt(t, path, testLongBody, time.Now())
+	if !reloadGeorangesIfCacheChanged(log.logf) {
+		t.Fatal("setup: the replaced cache was not loaded")
+	}
+	almost("after another table was loaded from the cache")
+	if !refresh(testCacheBody) || georanges.CurrentLen() != testCacheLen {
+		t.Errorf("the refresh that makes it %d in a row: the table has %d ranges, want the list taken", shrinkSightings, georanges.CurrentLen())
+	}
+}
+
+// On a first install there is no cache, and what the daemon has is the table
+// built into it -- thousands of ranges that two saved by `georanges refresh`
+// replaced without --force. The same with a cache that the daemon passes over
+// for the newer table of its build.
+func TestGeorangesRefreshCLI_APartOfTheBuiltInTableNeedsForce(t *testing.T) {
+	path := withGeorangesCache(t)
+	serveGeoranges(t, http.StatusOK, testCacheBody)
+	if n := georanges.Embedded().Len(); !shrunk(n, testCacheLen) {
+		t.Fatalf("the built-in table has %d ranges: the test needs %d to be under half of it", n, testCacheLen)
+	}
+	refused := func(when string) {
+		t.Helper()
+		err := georangesRefreshCLI(context.Background(), &bytes.Buffer{}, false)
+		if err == nil || !strings.Contains(err.Error(), "--force") || !strings.Contains(err.Error(), "встроенная таблица") {
+			t.Fatalf("%s: err = %v, want a refusal that names the built-in table and --force", when, err)
+		}
+	}
+
+	refused("no cache")
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("no cache: the refused list was saved (stat: %v)", err)
+	}
+
+	old := "192.0.2.0/24\n198.51.100.0/24\n"
+	writeCacheAt(t, path, old, time.Now().Add(-48*time.Hour))
+	stubEmbeddedAsOf(t, time.Now().Add(-time.Hour), true)
+	refused("a cache older than the build")
+	if b, _ := os.ReadFile(path); string(b) != old {
+		t.Fatalf("a cache older than the build: cache = %q, want it untouched", b)
+	}
+
+	if err := georangesRefreshCLI(context.Background(), &bytes.Buffer{}, true); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != testCacheBody {
+		t.Errorf("cache = %q after --force, want the fetched body", b)
 	}
 }

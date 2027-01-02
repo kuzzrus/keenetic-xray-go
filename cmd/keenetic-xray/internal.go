@@ -24,7 +24,7 @@ import (
 // scripts call -- not meant for interactive use.
 func cmdInternal(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: keenetic-xray internal {postinst-setup|needs-setup|prerm-cleanup|ensure-xray-core|ensure-naive-core|self-rollback|watchdog-restart-hook|stop-leftovers|fetch} [args]")
+		return fmt.Errorf("usage: keenetic-xray internal {postinst-setup|needs-setup|prerm-cleanup|ensure-xray-core|ensure-naive-core|self-rollback|watchdog-restart-hook|stop-leftovers|fetch|sha256} [args]")
 	}
 	switch args[0] {
 	case "postinst-setup":
@@ -45,6 +45,8 @@ func cmdInternal(args []string) error {
 		return cmdStopLeftovers()
 	case "fetch":
 		return cmdFetch(args[1:])
+	case "sha256":
+		return cmdSHA256(args[1:])
 	default:
 		return fmt.Errorf("unknown internal subcommand %q", args[0])
 	}

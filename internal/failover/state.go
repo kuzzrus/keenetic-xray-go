@@ -12,6 +12,7 @@ package failover
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -145,6 +146,8 @@ type Machine struct {
 
 	consecutiveFailures int       // ActivePrimary: consecutive live-probe failures
 	isolatedSuccesses   int       // TestingRecovery: consecutive isolated-probe successes
+	pretestDown         bool      // TestingRecovery: the instance that tests primary could not be started, see startPretest
+	pretestOld          bool      // the primary has been replaced since a pretest last came up: one still running tests the old
 	backupFailures      int       // ActiveBackup, TestingRecovery: consecutive live-probe failures against whatever's currently playing backup
 	confirmFailures     int       // ConfirmingRecovery: consecutive live-probe failures since the recovery switch
 	cooldownRemaining   int       // Cooldown: ticks left
@@ -215,7 +218,7 @@ func (m *Machine) tickActivePrimary(ctx context.Context) {
 			m.enterCooldown(StateActiveBackup)
 			return
 		}
-		_ = m.actions.StartIsolatedPretest(ctx)
+		m.startPretest(ctx)
 		m.enterCooldown(StateTestingRecovery)
 		return
 	}
@@ -235,9 +238,25 @@ func (m *Machine) tickActiveBackup(ctx context.Context) {
 		// Backup is down as well. backupFailures stays as it is, so the
 		// next failure in TestingRecovery already looks for another one.
 	}
-	_ = m.actions.StartIsolatedPretest(ctx)
+	m.startPretest(ctx)
 	m.isolatedSuccesses = 0
 	m.transitionTo(StateTestingRecovery)
+}
+
+var errPretestDown = errors.New("the pretest instance is not up")
+
+// startPretest starts the instance that primary is tested through, and notes
+// whether it came up. When it did not -- its config could not be written, the
+// naive sidecar would not start -- nothing listens where TestingRecovery asks,
+// and every answer is "primary is still down". The error used to be dropped,
+// and as long as backup held nothing started the instance again: production
+// stayed on backup with primary long back. tickTestingRecovery now tries again
+// on every tick until it is up.
+func (m *Machine) startPretest(ctx context.Context) {
+	m.pretestDown = m.actions.StartIsolatedPretest(ctx) != nil
+	if !m.pretestDown {
+		m.pretestOld = false
+	}
 }
 
 func (m *Machine) tickTestingRecovery(ctx context.Context) {
@@ -245,7 +264,18 @@ func (m *Machine) tickTestingRecovery(ctx context.Context) {
 	// still alive, independent of whether primary has recovered. And the
 	// other way round: a primary that answers is the way out of a dead
 	// backup, so it has to be asked then as well.
+	if m.pretestDown {
+		m.startPretest(ctx) // see there; if it is up now, the probe below may still be too early for it
+	}
 	live, isolated := m.actions.ProbeBoth(ctx)
+	if m.pretestDown && m.pretestOld && isolated == nil {
+		// Something answers where the pretest should be, and it is the one
+		// started for the primary of before a reload: the config for the new
+		// primary could not be written, and the old instance was left
+		// running. Its answers say nothing of the server production would be
+		// switched to. With the primary the same, they still do.
+		isolated = errPretestDown
+	}
 
 	if live != nil {
 		m.backupFailures++
@@ -448,6 +478,7 @@ func (m *Machine) primaryReplaced() {
 		m.backoffUntil = time.Time{}
 	}
 	m.forgetOutages()
+	m.pretestOld = true // until one comes up for the new primary, see startPretest
 }
 
 func (m *Machine) forgetOutages() {

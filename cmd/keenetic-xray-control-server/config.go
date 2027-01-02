@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/kuzzrus/keenetic-xray-go/internal/atomicfile"
 )
 
 // settings is the control server's own on-disk configuration. It has
@@ -122,5 +124,7 @@ func (s settings) save(path string) error {
 			return fmt.Errorf("creating %s: %w", dir, err)
 		}
 	}
-	return os.WriteFile(path, data, 0o600)
+	// Not os.WriteFile: that empties the file first, and a full disk or a power
+	// cut then costs the Telegram token and the token of every router.
+	return atomicfile.Write(path, data, 0o600)
 }

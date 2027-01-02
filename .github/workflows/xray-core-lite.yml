@@ -40,7 +40,7 @@ jobs:
   prepare:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Only AmneziaWG-confirmed tags get a small build
         env:
@@ -90,16 +90,16 @@ jobs:
       FLAVOR: ${{ matrix.flavor }}
       GOARCH_OUT: ${{ matrix.goarch }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Checkout Xray-core ${{ inputs.xray_version }}
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: XTLS/Xray-core
           ref: ${{ inputs.xray_version }}
           path: xray-core
 
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: xray-core/go.mod
           check-latest: true
@@ -166,7 +166,7 @@ jobs:
 
           ls -l "$base" "${base}.gz" "${base}.xz" "${base}.sha256" "${base}.provenance.txt"
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: core-check-tools
           path: ${{ runner.temp }}/bin
@@ -207,7 +207,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/xray-emulated"
           "$RUNNER_TEMP/bin/awgloop" -xray "$RUNNER_TEMP/xray-emulated" -only "$ONLY"
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.flavor }}-${{ matrix.goarch }}
           path: |
@@ -223,14 +223,15 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7 # check-superseded.sh and what it reads
+      # check-superseded.sh and what it reads
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: lite-*
           merge-multiple: true
           path: lite
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: superlite-*
           merge-multiple: true

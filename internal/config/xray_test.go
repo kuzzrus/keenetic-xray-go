@@ -388,6 +388,26 @@ func TestGenerateXrayConfig_ListenHost(t *testing.T) {
 			t.Errorf("listen = %v, want 0.0.0.0", in["listen"])
 		}
 	}
+
+	// Neither inbound asks for a password. With LANPort only the one that is
+	// named leaves loopback -- the one Keenetic's Proxy interface connects to.
+	for _, lan := range []int{1080, 1081} {
+		for _, in := range decode(XrayConfigOptions{SOCKSPort: 1080, HTTPPort: 1081, ListenHost: "0.0.0.0", LANPort: lan, Outbound: validProfile()}) {
+			want := "127.0.0.1"
+			if int(in["port"].(float64)) == lan {
+				want = "0.0.0.0"
+			}
+			if in["listen"] != want {
+				t.Errorf("LANPort %d: the inbound on %v listens on %v, want %s", lan, in["port"], in["listen"], want)
+			}
+		}
+	}
+	// LANPort says which inbound ListenHost is for, not that there is one.
+	for _, in := range decode(XrayConfigOptions{SOCKSPort: 1080, HTTPPort: 1081, LANPort: 1080, Outbound: validProfile()}) {
+		if in["listen"] != "127.0.0.1" {
+			t.Errorf("LANPort without ListenHost: listen = %v, want 127.0.0.1", in["listen"])
+		}
+	}
 }
 
 func TestGenerateXrayConfig_WGInbound(t *testing.T) {

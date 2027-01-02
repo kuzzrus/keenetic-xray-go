@@ -154,7 +154,18 @@ func (s *State) KnownNames(cfg *Config, now time.Time) (names []KnownName) {
 
 // ClrNamed puts the addresses of a known name into the redirect set. There they
 // wait for somebody to connect, and are forgotten if nobody does.
+//
+// Only for a name that a client of the LAN was heard to ask for or to connect
+// to, like every other classification (Config.LANSubnets). The capture sees
+// what leaves by the WAN, and the DNS answers of every segment: a device of the
+// guest network is not redirected by the rule, which goes by the interface, so
+// what it looks up must not decide what is in the set that the home network's
+// connections are matched against. Where nobody knows who asked -- a DNS answer
+// over IPv6 -- it counts as before.
 func ClrNamed(cfg *Config, state *State, h Heard, now time.Time) []Action {
+	if h.Flow.Src != "" && !fromLAN(cfg, h.Flow.Src) {
+		return nil
+	}
 	k, known := state.names[h.Name]
 	if !known || !memorable(cfg, h.Name) || now.Sub(k.Proven) >= life(cfg) {
 		return nil

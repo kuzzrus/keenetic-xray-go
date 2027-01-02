@@ -18,7 +18,9 @@ set -eu
 
 REPO="kuzzrus/keenetic-xray-go"
 # The two overrides are for test-install.sh, which installs from local files.
-RAW="${KEENETIC_XRAY_CS_RAW:-https://raw.githubusercontent.com/${REPO}/main/packaging/server}"
+# Without the first, the units and the update script are those of the release
+# whose binary is installed, fetched by its tag (see below).
+RAW="${KEENETIC_XRAY_CS_RAW:-}"
 BIN_PATH="/usr/local/bin/keenetic-xray-control-server"
 SERVICE="keenetic-xray-control-server"
 UNIT_DIR="/etc/systemd/system"
@@ -90,6 +92,16 @@ CHECKSUMS_URL="$(printf '%s\n' "$RELEASE_JSON" \
     | sed -e 's/.*"\([^"]*\)"/\1/' \
     | head -n 1)"
 [ -n "$CHECKSUMS_URL" ] || die "no checksums.txt asset in the latest release (${API_URL})"
+# The units and the update script come from the commit this release was cut
+# from, not from `main`: that is what was tested with this binary, and a commit
+# gets into `main` with no tag, no draft and none of a release's tests.
+if [ -z "$RAW" ]; then
+    TAG="$(printf '%s\n' "$RELEASE_JSON" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)"
+    case "$TAG" in
+        "" | *[!0-9.v]* | [!v]*) die "no release tag in the answer of ${API_URL}" ;;
+    esac
+    RAW="https://raw.githubusercontent.com/${REPO}/${TAG}/packaging/server"
+fi
 
 echo "server-install: downloading ${ASSET_URL}"
 # Next to $BIN_PATH, not in /tmp: the `mv` onto it below has to be a

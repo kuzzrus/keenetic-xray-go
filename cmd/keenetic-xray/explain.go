@@ -48,6 +48,12 @@ type explainEnv struct {
 	// so the answer is the one its clients get.
 	resolve func(ctx context.Context, name string) ([]string, error)
 
+	// resolve6 returns the IPv6 addresses of a name, and lanIPv6 says whether
+	// the home network has IPv6 at all. Adaptive routing is IPv4 only: where
+	// both hold, the devices have a way to the site that nothing below is about.
+	resolve6 func(ctx context.Context, name string) []string
+	lanIPv6  bool
+
 	// cname returns the canonical name behind a name (the end of its CNAME chain).
 	// The router follows CNAME chains when it matches a DNS-routing list, so a
 	// name whose CDN target is on a list is routed although it is not itself.
@@ -60,6 +66,12 @@ type explainEnv struct {
 	// entry of it got there.
 	members func(ctx context.Context) ([]adaptiveroute.Member, error)
 	notes   func(addr string) (adaptiveroute.Note, bool)
+
+	// redirect reports whether the rule that sends the set's addresses into the
+	// tunnel is installed right now, or why that could not be found out; nil
+	// where there is nobody to ask (not a router). The daemon takes the rule
+	// out while the tunnel is down.
+	redirect func(ctx context.Context) (bool, error)
 
 	// exclusions is the operator's never-route list (nil-safe); ruRange says
 	// whether an address is in a Russian range, the classifier's other veto.
@@ -242,6 +254,7 @@ type explainReport struct {
 	ResolveErr error
 	CNAME      string // the canonical name behind Name, "" when there is none
 	Addrs      []explainAddr
+	IPv6       []string // Name's IPv6 addresses, when the home network has IPv6 to reach them by
 
 	Source    string // where the lists were read from: "роутер" | "конфиг"
 	RoutesErr error  // why the router's lists could not be read (Source is "конфиг" then)
@@ -251,6 +264,8 @@ type explainReport struct {
 	NotApplied []string     // config lists that cover the query but have no group on the router
 
 	AdaptiveOn   bool
+	NoRedirect   bool                     // adaptive routing is on, but its rule is not installed right now
+	RedirectErr  error                    // whether the rule is installed could not be found out
 	AdaptiveErr  error                    // the adaptive set could not be read
 	L7On         bool                     // L7 SNI is on and has adaptive routing to feed
 	ExcludedSite string                   // the entry of the never-route list that Name belongs to
@@ -358,6 +373,19 @@ func buildExplain(ctx context.Context, env explainEnv, query string) (*explainRe
 				r.Remembered = &env.sites[i]
 			}
 		}
+	}
+
+	if r.AdaptiveOn && env.redirect != nil {
+		// Three answers, not two: "could not be found out" is neither "the
+		// site goes direct" nor a rule that was seen.
+		if in, err := env.redirect(ctx); err != nil {
+			r.RedirectErr = err
+		} else {
+			r.NoRedirect = !in
+		}
+	}
+	if name != "" && env.lanIPv6 && env.resolve6 != nil {
+		r.IPv6 = env.resolve6(ctx, name)
 	}
 
 	var ips []net.IP
@@ -487,8 +515,17 @@ func (r *explainReport) pathOf(a explainAddr) (explainPath, string) {
 		return pathDirect, "напрямую: это адрес локальной сети, через туннель такие не ходят"
 	case toUs != nil:
 		return pathList, fmt.Sprintf("в туннель по списку «%s» → %s", toUs.List, toUs.Iface)
+	case adaptive != nil && r.NoRedirect && elsewhere != nil:
+		// Nothing of ours takes the connection first, so the list does.
+		return pathElsewhere, fmt.Sprintf("не в туннель: список «%s» ведёт через %s (адрес есть и в адаптивном наборе, но правила переправки сейчас нет)", elsewhere.List, elsewhere.Iface)
+	case adaptive != nil && r.NoRedirect:
+		// In the set is not in the tunnel: the set is only what the rule goes by.
+		return pathDirect, "напрямую: адрес в адаптивном наборе (" + explainEntryText(*adaptive) + "), но правила переправки сейчас нет — туннель не отвечает, и демон снял правило, или прошивка сбросила его и демон ещё не вернул (до пары минут)"
 	case adaptive != nil:
 		why := "в туннель: адаптивный набор (" + explainEntryText(*adaptive) + ")"
+		if r.RedirectErr != nil {
+			why += fmt.Sprintf(" — если правило переправки на месте: проверить это не удалось (%v)", r.RedirectErr)
+		}
 		if elsewhere != nil {
 			why += fmt.Sprintf(" — хотя список «%s» ведёт через %s; адаптивный REDIRECT, скорее всего, перехватит трафик раньше", elsewhere.List, elsewhere.Iface)
 		}
@@ -504,8 +541,14 @@ func (r *explainReport) pathOf(a explainAddr) (explainPath, string) {
 		return pathDirect, fmt.Sprintf("напрямую: сайт в вашем списке исключений (%s), адаптивка его не заворачивает", r.ExcludedSite)
 	case a.RURange != "":
 		return pathDirect, fmt.Sprintf("напрямую: российский диапазон (%s), адаптивка такие адреса не заворачивает", a.RURange)
+	case r.Remembered != nil && r.NoRedirect:
+		return pathDirect, "напрямую: адаптивка помнит, что сайт заблокирован, но правила переправки сейчас нет — туннель не отвечает или правило ещё не восстановлено"
 	case r.Remembered != nil:
-		return pathAdaptive, "в туннель: адаптивка помнит, что сайт заблокирован, и завернёт этот адрес, как только его узнает кто-нибудь из домашних устройств"
+		why := "в туннель: адаптивка помнит, что сайт заблокирован, и завернёт этот адрес, как только его узнает кто-нибудь из домашних устройств"
+		if r.RedirectErr != nil {
+			why += fmt.Sprintf(" — если правило переправки на месте: проверить это не удалось (%v)", r.RedirectErr)
+		}
+		return pathAdaptive, why
 	case len(a.Adaptive) > 0:
 		return pathDirect, "напрямую: адрес есть в адаптивном наборе, но адаптивная маршрутизация выключена — набор не применяется"
 	case !r.AdaptiveOn:
@@ -584,6 +627,16 @@ func renderExplain(r *explainReport) string {
 		}
 	}
 
+	if len(r.IPv6) > 0 {
+		shown := r.IPv6
+		more := ""
+		if len(shown) > 2 {
+			shown, more = shown[:2], fmt.Sprintf(" и ещё %d", len(r.IPv6)-2)
+		}
+		fmt.Fprintf(&b, "⚠️ У сайта есть и адреса IPv6 (%s%s), а в домашней сети IPv6 включён: устройства могут ходить на сайт по нему. Всё ниже — про IPv4: соединения по IPv6 адаптивная маршрутизация не видит и в туннель не переправляет.\n",
+			strings.Join(shown, ", "), more)
+	}
+
 	if !r.OnRouter {
 		b.WriteString("ℹ️ Это не роутер Keenetic: списки роутера и адаптивный набор недоступны, показаны только списки конфига.\n")
 	} else if r.RoutesErr != nil {
@@ -613,7 +666,17 @@ func renderExplain(r *explainReport) string {
 	case r.ExcludedSite != "":
 		fmt.Fprintf(&b, "\nИсключения: сайт в списке исключений (%s) — адаптивка его не трогает\n", r.ExcludedSite)
 	case r.Remembered != nil:
-		fmt.Fprintf(&b, "\nПамять на сайты: заблокирован, проверено %s назад — новые адреса сайта уходят в туннель сразу\n", adaptiveroute.FormatLeft(time.Since(r.Remembered.Proven)))
+		// What the memory does is put addresses into the set; with no rule
+		// that goes by the set, "into the tunnel at once" is not so, and the
+		// verdict below says "direct".
+		does := "новые адреса сайта уходят в туннель сразу"
+		switch {
+		case r.NoRedirect:
+			does = "новые адреса сайта попадают в набор сразу, но правила переправки сейчас нет, и в туннель они не уходят"
+		case r.RedirectErr != nil:
+			does = "новые адреса сайта попадают в набор сразу; в туннель они уходят, если правило переправки на месте, а проверить это не удалось"
+		}
+		fmt.Fprintf(&b, "\nПамять на сайты: заблокирован, проверено %s назад — %s\n", adaptiveroute.FormatLeft(time.Since(r.Remembered.Proven)), does)
 	}
 
 	// Per address.
@@ -754,6 +817,20 @@ func (r *explainReport) verdictText() string {
 		fmt.Fprintf(&b, "Итог: адреса идут по-разному (%s). Подробности — в строках выше.\n", strings.Join(parts, ", "))
 	}
 
+	// What all of it rests on, where that could not be checked. The verdict
+	// on one address says so itself; a summary of several has no room for it,
+	// and the line about the memory is not a verdict at all.
+	if r.RedirectErr != nil {
+		said := len(groups) == 1 && strings.Contains(groups[0].why, "проверить это не удалось")
+		about := r.Remembered != nil
+		for _, a := range r.Addrs {
+			about = about || len(a.Adaptive) > 0
+		}
+		if about && !said {
+			fmt.Fprintf(&b, "⚠️ На месте ли правило переправки адаптивки, проверить не удалось (%v): сказанное про адаптивный набор верно, если оно на месте.\n", r.RedirectErr)
+		}
+	}
+
 	// Two things worth knowing, said once.
 	allDirect, anyList := true, false
 	for _, g := range groups {
@@ -809,6 +886,27 @@ func explainResolve(ctx context.Context, name string) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// explainResolve6 returns name's IPv6 addresses by the same resolver, none if
+// it has none or cannot be resolved: explainResolve says what went wrong.
+func explainResolve6(ctx context.Context, name string) []string {
+	rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	addrs, err := net.DefaultResolver.LookupIPAddr(rctx, name)
+	if err != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, a := range addrs {
+		if a.IP.To4() == nil && a.IP.IsGlobalUnicast() && !seen[a.IP.String()] {
+			seen[a.IP.String()] = true
+			out = append(out, a.IP.String())
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // explainMaxCNAMEHops bounds the chain followed.
@@ -867,7 +965,7 @@ func explainNow(ctx context.Context, query string) (string, error) {
 		resolve:    explainResolve,
 		cname:      explainCNAME,
 		exclusions: ex,
-		ruRange:    georanges.Lookup,
+		ruRange:    exclusionLookupFor(cfg), // none if the operator has switched that off
 		notes: func(addr string) (adaptiveroute.Note, bool) {
 			if n, ok := adaptiveroute.LookupNote(addr); ok {
 				return n, true
@@ -882,6 +980,28 @@ func explainNow(ctx context.Context, query string) (string, error) {
 		env.sites = snap.Sites
 	}
 	if keenetic.Available() {
+		if iface, err := keenetic.LANInterfaceOSName(ctx); err != nil && cfg.AdaptiveRoute.Enabled {
+			// The rule is on that interface: not knowing which one it is,
+			// there is no saying whether the rule is there. (It used to count
+			// as there.)
+			env.redirect = func(context.Context) (bool, error) {
+				return false, fmt.Errorf("интерфейс домашней сети определить не удалось: %w", err)
+			}
+		} else if cfg.AdaptiveRoute.Enabled {
+			// Where the addresses cannot be read nothing is said about IPv6,
+			// for or against.
+			env.resolve6 = explainResolve6
+			env.lanIPv6, _ = keenetic.InterfaceHasPublicIPv6(iface)
+			env.redirect = func(ctx context.Context) (bool, error) {
+				// The TCP rules, and not the daemon's drift check: see
+				// adaptiveroute.TCPRedirect.
+				return adaptiveroute.TCPRedirect(ctx, adaptiveroute.RedirectOptions{
+					SetName:       adaptiveRouteIPSet,
+					Port:          cfg.AdaptiveRoute.EffectivePort(),
+					LANInterfaces: []string{iface},
+				})
+			}
+		}
 		env.routes = keenetic.AllRoutes
 		env.members = func(ctx context.Context) ([]adaptiveroute.Member, error) {
 			return adaptiveroute.MembersDetailed(ctx, adaptiveRouteIPSet)

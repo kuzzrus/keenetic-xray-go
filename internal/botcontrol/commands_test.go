@@ -2079,7 +2079,7 @@ func TestRouterHandler_SelfUpdate_WithoutCurl(t *testing.T) {
 	if err := os.Mkdir(bin, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, tool := range []string{"sh", "sleep", "rm"} {
+	for _, tool := range []string{"sh", "sleep", "rm", "mkdir"} {
 		p, err := exec.LookPath(tool)
 		if err != nil || os.Symlink(p, filepath.Join(bin, tool)) != nil {
 			t.Skip("cannot build a PATH without curl here:", tool, err)
@@ -2097,7 +2097,7 @@ func TestRouterHandler_SelfUpdate_WithoutCurl(t *testing.T) {
 		SelfUpdateLog: filepath.Join(dir, "self-update.log"),
 		Logf:          func(f string, a ...any) { logged <- fmt.Sprintf(f, a...) },
 	}
-	if _, err := h.selfUpdate(); err != nil {
+	if _, err := h.selfUpdate(context.Background()); err != nil {
 		t.Fatal(err, sh)
 	}
 	select {
@@ -2269,6 +2269,74 @@ func TestCoreVersionLabel(t *testing.T) {
 	} {
 		if got := CoreVersionLabel(tc.line); got != tc.want {
 			t.Errorf("CoreVersionLabel(%q) = %q, want %q", tc.line, got, tc.want)
+		}
+	}
+}
+
+// The chain downloads install.sh into a directory whose name can be worked out
+// ahead of time, in /tmp. A name that is taken is somebody else's: nothing is
+// fetched into it, nothing is run, and it is not removed.
+func TestSelfUpdateChain_ADirectoryThatIsTakenIsLeftAlone(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh on PATH to run the chain")
+	}
+	base := filepath.ToSlash(t.TempDir())
+	dir, ran, after := base+"/work", base+"/ran", base+"/after"
+	chain := selfUpdateChain("'"+dir+"'", ": > '"+dir+"/install.sh'", ": > '"+ran+"'", "; : > '"+after+"'")
+	there := func(path string) bool {
+		_, err := os.Stat(path)
+		return err == nil
+	}
+
+	if out, err := exec.Command("sh", "-c", chain).CombinedOutput(); err != nil {
+		t.Fatalf("with the name free: %v\n%s", err, out)
+	}
+	if !there(ran) || !there(after) || there(dir) {
+		t.Fatalf("with the name free: ran %v, what goes last %v, the directory left %v; want true, true, false", there(ran), there(after), there(dir))
+	}
+
+	for _, path := range []string{ran, after} {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	theirs := filepath.Join(dir, "theirs")
+	if err := os.WriteFile(theirs, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command("sh", "-c", chain).Run(); err == nil {
+		t.Error("the chain reports success with its directory taken")
+	}
+	if there(ran) || there(dir+"/install.sh") {
+		t.Error("the script was fetched or run with the directory taken")
+	}
+	if !there(theirs) {
+		t.Error("what was in the taken directory was removed")
+	}
+	if !there(after) {
+		t.Error("what goes last (the lock is removed there) did not run")
+	}
+}
+
+// A chain that failed and left the program as it was takes its marker back. One
+// that was cut short has not said what it left.
+func TestSelfUpdateChangedNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		cut         error
+		before, now string
+		want        bool
+	}{
+		{"failed before opkg", nil, "100-5", "100-5", true},
+		{"failed after opkg replaced the program", nil, "100-5", "220-9", false},
+		{"no stamp was taken", nil, "", "", false},
+		{"cut short, the program as it was so far", context.DeadlineExceeded, "100-5", "100-5", false},
+	} {
+		if got := selfUpdateChangedNothing(tc.cut, tc.before, tc.now); got != tc.want {
+			t.Errorf("%s: %v, want %v", tc.name, got, tc.want)
 		}
 	}
 }

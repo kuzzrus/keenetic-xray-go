@@ -142,7 +142,7 @@ commands:
   addon {list|show <id>|status <id>|install <id>|remove <id>|configure <id> <k=v>…}
                                                   optional router-side components: unbound (local DNS), nfqws2 (DPI bypass), conntrack, cron
   rci {show|probe [url]|enable [url]|disable|token [<t>|clear]}  read the router config over the local RCI JSON API instead of ndmc (hedge for ndmc-sandboxed firmware); KeeneticOS 5.2+ needs an access token
-  georanges {show|refresh}                        Russian IPv4 list behind adaptive routing's exclusion: cache vs built-in copy; fetch the latest now
+  georanges {show|refresh [--force]}              Russian IPv4 list behind adaptive routing's exclusion: cache vs built-in copy; fetch the latest now
   explain <name|ip>                               does this site go through the tunnel, and why: router and config lists, adaptive set, exclusions, Russian ranges (changes nothing)
   diag                                           one-shot diagnostic bundle to stdout (config with secrets redacted + resolver/addon/rci/keenetic state + log tail)`)
 }
@@ -434,6 +434,7 @@ func startAgent(ctx context.Context, cfg *config.Config, d *failover.Daemon, log
 	)
 	handler := &botcontrol.RouterHandler{
 		Daemon: d, Config: botCfg, ConfigPath: configPath(),
+		AgentToken: opts.Token,
 		XrayBinary: xrayBinaryPath(), OptPath: optPath(),
 		InitScript:             initScript,
 		CronFile:               cronFilePath(),
@@ -443,6 +444,7 @@ func startAgent(ctx context.Context, cfg *config.Config, d *failover.Daemon, log
 		Logf:                   logf,
 		QualityStatePath:       qualityStatePath(),
 		SubRefreshStatePath:    subscriptionRefreshStatePath(),
+		LatestRelease:          latestRelease,
 		SelfUpdateMarker:       selfUpdateMarkerPath(),
 		SelfUpdateLog:          selfUpdateLogPath(),
 		SelfUpdateLock:         selfUpdateLockPath(),

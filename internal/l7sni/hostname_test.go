@@ -57,7 +57,7 @@ func TestExtractHTTPHost_InvalidHostIsRejected(t *testing.T) {
 // leading dot, no "..". ".." would otherwise survive the trailing-dot trim
 // as ".".
 func TestNormalizeHostname_RejectsEmptyLabels(t *testing.T) {
-	for _, in := range []string{"..", "...", ".example.com", "a..b", "example..com", "."} {
+	for _, in := range []string{"..", "...", ".example.com", "a..b", "example..com", ".", "example.com..", "a..", "example.com..."} {
 		if got, ok := NormalizeHostname(in); ok {
 			t.Errorf("NormalizeHostname(%q) = %q, true, want it rejected", in, got)
 		}

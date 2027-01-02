@@ -47,6 +47,15 @@ func failoverSet(args []string) error {
 		return err
 	}
 	fmt.Printf("%s = %s\n", args[0], args[1])
+	if config.TunableNeedsRestart(args[0]) {
+		// The daemon is still told, so that its copy of the config agrees with
+		// the file and its next save does not put the old value back. What a
+		// reload cannot do is apply it, and "applied on the fly" is not the
+		// thing to print.
+		signalDaemonReload()
+		fmt.Printf("сохранено — применится после перезапуска демона:  %s restart\n", initScript)
+		return nil
+	}
 	applyDaemonChange(nil, false)
 	return nil
 }

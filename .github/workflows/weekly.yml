@@ -1,0 +1,68 @@
+name: Weekly checks
+
+# What is worth knowing and is no reason to hold a merge or a release: a
+# vulnerability published yesterday in a module that was fine when it was
+# merged, and inputs a fuzzer needs minutes to find where `go test` gives the
+# seeds a millisecond. A red run here mails the owner of the repository; that
+# is all it does.
+on:
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  govulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The newest patch: a finding in the standard library is answered by a
+      # newer Go, and release.yml asks for the newest too.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+      # Only what the programs can reach is reported, not every advisory of
+      # every module in go.sum.
+      - name: govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          govulncheck ./...
+
+  # Every parser of bytes that somebody else chooses: a share link, a
+  # subscription server's answer, a packet off the wire, a line of the kernel's.
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: link, pkg: ./internal/config, target: FuzzParseProfileURI }
+          - { name: subscription, pkg: ./internal/subscription, target: FuzzParse }
+          - { name: quic-initial, pkg: ./internal/l7sni, target: FuzzParseQUICInitial }
+          - { name: quic-frames, pkg: ./internal/l7sni, target: FuzzCryptoFragments }
+          - { name: client-hello, pkg: ./internal/l7sni, target: FuzzParseClientHello }
+          - { name: packet, pkg: ./internal/l7sni, target: FuzzPacket }
+          - { name: dns-answer, pkg: ./internal/dnswatch, target: FuzzParse }
+          - { name: conntrack, pkg: ./internal/classifier, target: FuzzParseConntrackLine }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+          check-latest: true
+      - name: Fuzz ${{ matrix.target }}
+        env:
+          PKG: ${{ matrix.pkg }}
+          TARGET: ${{ matrix.target }}
+        run: go test -run '^$' -fuzz "^${TARGET}\$" -fuzztime 3m "$PKG"
+      # The input that failed, to be added to the test as a seed with the fix.
+      - name: Keep what it found
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-${{ matrix.name }}
+          path: ${{ matrix.pkg }}/testdata/fuzz
+          if-no-files-found: ignore

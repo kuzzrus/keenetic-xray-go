@@ -50,6 +50,7 @@ type TelegramBot struct {
 	ResultTimeout time.Duration // 0 -> DefaultResultTimeout
 	DiagTimeout   time.Duration // 0 -> DefaultDiagTimeout
 	Logger        *log.Logger   // nil -> log.Default()
+	StopGrace     time.Duration // 0 -> DefaultStopGrace
 
 	// SelfUpdatePath, if set, is the trigger file the "Обновить сервер"
 	// button touches -- a systemd .path unit watches it and runs the
@@ -82,6 +83,8 @@ type TelegramBot struct {
 	wizards    map[int64]*wizState // per-chat multi-step dialog state (e.g. /add_router)
 
 	notices notices
+	answers answering       // what is answering a chat right now, see finish
+	work    context.Context // what answers a chat works on, see answerContext; nil before Run
 	laneMu  sync.Mutex
 	lanes   map[int64][]waitingMessage // per chat: messages that wait for the one before, see inTurn
 	screens screenSeq                  // which tap each message is on, so a late answer cannot redraw a screen the operator has left
@@ -204,7 +207,8 @@ type inlineButton struct {
 }
 
 // Run long-polls Telegram for updates and handles each until ctx is
-// cancelled, at which point it returns ctx.Err().
+// cancelled, at which point it returns ctx.Err() -- once what was answering a
+// chat is through, or StopGrace has passed (see finish).
 func (b *TelegramBot) Run(ctx context.Context) error {
 	b.initClient()
 	b.wizards = make(map[int64]*wizState)
@@ -216,6 +220,9 @@ func (b *TelegramBot) Run(ctx context.Context) error {
 
 	var offset int64
 	defer func() { b.confirm(offset) }()
+	work, stopWork := b.answerContext(ctx)
+	b.work = work
+	defer b.finish(stopWork)
 	for {
 		select {
 		case <-ctx.Done():
@@ -245,7 +252,7 @@ func (b *TelegramBot) Run(ctx context.Context) error {
 			if u.UpdateID >= offset {
 				offset = u.UpdateID + 1
 			}
-			b.handleUpdate(ctx, u)
+			b.handleUpdate(work, u)
 		}
 	}
 }
@@ -281,7 +288,9 @@ func (b *TelegramBot) handleUpdate(ctx context.Context, u tgUpdate) {
 // inBackground runs fn on a goroutine of its own, for a chat that waits for what
 // comes of it.
 func (b *TelegramBot) inBackground(chatID int64, fn func()) {
+	b.answers.begin()
 	go func() {
+		defer b.answers.end()
 		defer b.survive(chatID)
 		fn()
 	}()

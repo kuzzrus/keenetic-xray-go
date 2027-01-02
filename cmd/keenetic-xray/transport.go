@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
-	"github.com/kuzzrus/keenetic-xray-go/internal/knownranges"
 )
 
 // cmdTransport tweaks how the VLESS tunnel's transport behaves.
@@ -113,7 +112,7 @@ func printTransport(cfg *config.Config) {
 
 	if cfg.AdaptiveRoute.Enabled {
 		fmt.Printf("адаптивная маршрутизация: вкл — порт :%d, TTL подтверждённых адресов %s, известных диапазонов %d\n",
-			cfg.AdaptiveRoute.EffectivePort(), cfg.AdaptiveRoute.EffectiveOKTTL(), knownranges.CurrentLen())
+			cfg.AdaptiveRoute.EffectivePort(), cfg.AdaptiveRoute.EffectiveOKTTL(), knownRangesCount())
 		fmt.Println("  " + cfg.AdaptiveRoute.DirectCheckRU())
 		fmt.Println("  " + cfg.AdaptiveRoute.NamesRU())
 		if tuned := cfg.AdaptiveTunedRU(); len(tuned) > 0 {

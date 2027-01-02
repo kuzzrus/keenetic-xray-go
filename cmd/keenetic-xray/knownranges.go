@@ -15,6 +15,21 @@ const knownRangesRefreshInterval = 24 * time.Hour
 // up) before the first pull, same reasoning as presetRefreshDelay.
 const knownRangesRefreshDelay = 90 * time.Second
 
+// knownRangesCount is how many ranges the daemon has to go by, as far as this
+// process can tell. The table itself is the daemon's: a CLI command has none
+// and used to report 0 whatever there was, so it counts the copy on disk that
+// the daemon starts from.
+func knownRangesCount() int {
+	if n := knownranges.CurrentLen(); n > 0 {
+		return n
+	}
+	raw, err := knownranges.LoadCacheRaw(knownRangesCachePath())
+	if err != nil {
+		return 0
+	}
+	return knownranges.Parse(raw).Len()
+}
+
 // knownRangesRefreshLoop keeps internal/knownranges' process-wide table
 // in step with lord-alfred/ipranges, same shape as presetRefreshLoop:
 // load the last cached copy immediately so ClrBlockPromote has real data
@@ -50,7 +65,12 @@ func runKnownRangesRefresh(ctx context.Context, logf func(string, ...any)) {
 	}
 	table := knownranges.Parse(raw)
 	if table.Len() == 0 {
+		knownRangesShrink.reset()
 		logf("known-ranges: refresh returned no usable ranges -- keeping the previous copy")
+		return
+	}
+	if prev := knownranges.CurrentLen(); knownRangesShrink.refuses(prev, table.Len()) {
+		logf("known-ranges: refresh returned %d ranges where there are %d -- keeping the previous copy; taken once %d refreshes in a row bring a list that small", table.Len(), prev, shrinkSightings)
 		return
 	}
 	if err := knownranges.SaveCacheRaw(knownRangesCachePath(), raw); err != nil {

@@ -53,8 +53,22 @@ func waiting(f Flow) bool {
 // request. At least two replies: with one -- the SYN-ACK -- the reset came from
 // the client, which is how every program that races several connections drops
 // the losers, and says nothing about the address.
+//
+// And replies that add up to a multiple of four, as TCP headers do whatever
+// their options, timestamps or none, a reset included. A server that will not
+// have the client answers its hello with a TLS alert, seven bytes, and hangs
+// up; when a reset follows, that weighs less than bare packets "would" -- the
+// reset has no timestamps, and on a connection without them (Windows asks for
+// none) no packet has -- and silent takes it for nothing at all. A server that
+// works was promoted as one cut off by a filter.
+//
+// The other way it errs on the side of leaving the address alone: replies
+// that are not all TCP headers, an ICMP error counted into the same entry for
+// one, may make an odd weight of a reset that a filter did send. Only here:
+// everywhere else silent is also what sorts a connection into one pass or
+// another, and narrowing it there moves connections between them.
 func resetUnanswered(f Flow) bool {
-	return f.TCPState == "CLOSE" && f.RP >= 2 && asked(f) && silent(f)
+	return f.TCPState == "CLOSE" && f.RP >= 2 && asked(f) && silent(f) && received(f)%4 == 0
 }
 
 // viaTunnel reports whether f went through the tunnel: our REDIRECT sends it to
@@ -66,8 +80,9 @@ func viaTunnel(cfg *Config, f Flow) bool {
 }
 
 // maxLookGap caps how much waiting one look can add: the loop shares its
-// goroutine with health probes that can hold it for many seconds, and stands
-// still while the redirect is failed open.
+// goroutine with the changes of rules that a fail-open and the way back from
+// it take, which can hold it for many seconds, and stands still while the
+// redirect is failed open.
 const maxLookGap = time.Second
 
 // look compares the web connections from the LAN with what conntrack showed of
@@ -320,6 +335,7 @@ type doubt struct {
 	proven bool      // a check has found the direct path useless, see ClrChecked: no doubt left
 	again  bool      // the tunnel had answered in the last probation, too
 	helped time.Time // when it last answered through the tunnel without getting confirmed
+	answer time.Time // when it first did, in the latest probation that it answered in
 
 	name   string // the site, to be remembered if it is confirmed; "" unless there is no doubt about that
 	byName bool   // here for that name alone (ClrNamed), nobody has complained about the address
@@ -391,6 +407,9 @@ func (s *State) doubted(dst string, now time.Time) bool {
 // that is not enough yet.
 func (s *State) helped(dst string, now time.Time) {
 	d := s.doubts[dst]
+	if !d.answered() {
+		d.answer = now
+	}
 	d.helped = now
 	s.doubts[dst] = d
 	delete(s.tunnel.waits, dst)

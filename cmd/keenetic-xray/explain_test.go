@@ -13,6 +13,7 @@ import (
 	"github.com/kuzzrus/keenetic-xray-go/internal/adaptiveroute"
 	"github.com/kuzzrus/keenetic-xray-go/internal/classifier"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
+	"github.com/kuzzrus/keenetic-xray-go/internal/georanges"
 	"github.com/kuzzrus/keenetic-xray-go/internal/keenetic"
 )
 
@@ -535,4 +536,148 @@ func TestExplain_UnroutedGroupIsNotReportedAsNotApplied(t *testing.T) {
 		return []keenetic.LiveRoute{{Group: keenetic.RouteGroupPrefix + "tg", Iface: "", Entries: []string{"x.com"}}}, nil
 	}
 	mustNotHave(t, explainText(t, env, "x.com"), "не применён")
+}
+
+// With the Russian exclusion switched off such addresses are classified like any
+// other, and explain went on saying that adaptive routing never takes them.
+func TestExplainNow_RussianRangeCountsOnlyWhileExcluded(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.json")
+	t.Setenv("KEENETIC_XRAY_CONFIG", path)
+	t.Setenv("KEENETIC_XRAY_ADAPTIVE_SNAPSHOT", filepath.Join(t.TempDir(), "none.json"))
+	georanges.SetCurrent(georanges.Parse("5.8.0.0/16\n"))
+	t.Cleanup(func() { georanges.SetCurrent(nil) })
+
+	for _, off := range []bool{false, true} {
+		cfg := config.Default()
+		cfg.AdaptiveRoute.Enabled = true
+		cfg.AdaptiveRoute.DisableRussianExclusion = off
+		if err := cfg.Save(path); err != nil {
+			t.Fatal(err)
+		}
+		out, err := explainNow(context.Background(), "5.8.1.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if off {
+			mustNotHave(t, out, "российский диапазон")
+		} else {
+			mustHave(t, out, "Итог: напрямую: российский диапазон (5.8.0.0/16)")
+		}
+	}
+}
+
+// Adaptive routing is IPv4 only. Where the home network has IPv6 and the site
+// does too, a device may be going there by a way that the rest of the answer
+// says nothing about -- and "напрямую" was read as "not blocked".
+func TestExplain_ASiteThatIsAlsoReachedByIPv6(t *testing.T) {
+	const warning = "У сайта есть и адреса IPv6"
+	six := func(addrs ...string) func(context.Context, string) []string {
+		return func(context.Context, string) []string { return addrs }
+	}
+	env := explainTestEnv()
+	env.resolve = resolvesTo("198.51.100.1")
+	env.resolve6, env.lanIPv6 = six("2001:db8::1", "2001:db8::2", "2001:db8::3"), true
+	out := explainText(t, env, "example.com")
+	mustHave(t, out, warning, "2001:db8::1, 2001:db8::2 и ещё 1", "Всё ниже — про IPv4")
+
+	mustNotHave(t, explainText(t, env, "198.51.100.1"), warning) // asked about an address, not a site
+
+	env.lanIPv6 = false // the site has them, the devices have no way there
+	mustNotHave(t, explainText(t, env, "example.com"), warning)
+
+	env.resolve6, env.lanIPv6 = six(), true // IPv4 only
+	mustNotHave(t, explainText(t, env, "example.com"), warning)
+
+	env.resolve6 = nil // not a router, or adaptive routing is off: nobody asked
+	mustNotHave(t, explainText(t, env, "example.com"), warning)
+}
+
+// An address in the set goes through the tunnel only while the rule that goes
+// by the set is there. The daemon takes it out when the tunnel stops answering:
+// "в туннель" was the answer then, for a site that was going out directly.
+func TestExplain_InTheSetWithoutTheRule(t *testing.T) {
+	env := explainTestEnv()
+	env.resolve = resolvesTo("203.0.113.9")
+	env.members = func(context.Context) ([]adaptiveroute.Member, error) {
+		return []adaptiveroute.Member{{Addr: "203.0.113.9", Left: 5 * time.Hour, HasTimeout: true}}, nil
+	}
+	mustHave(t, explainText(t, env, "blocked.example"), "Итог: в туннель: адаптивный набор") // nobody to ask: as before
+
+	there := func(context.Context) (bool, error) { return true, nil }
+	gone := func(context.Context) (bool, error) { return false, nil }
+	unknown := func(context.Context) (bool, error) { return false, errors.New("iptables: not found") }
+
+	env.redirect = there
+	out := explainText(t, env, "blocked.example")
+	mustHave(t, out, "Итог: в туннель: адаптивный набор")
+	mustNotHave(t, out, "проверить это не удалось")
+
+	env.redirect = gone
+	out = explainText(t, env, "blocked.example")
+	mustHave(t, out, "Итог: напрямую: адрес в адаптивном наборе", "правила переправки сейчас нет")
+	mustNotHave(t, out, "Итог: в туннель")
+
+	// Could not be found out is neither: the verdict is what the set says,
+	// and it says what it rests on. (It used to pass for a rule that is there.)
+	env.redirect = unknown
+	out = explainText(t, env, "blocked.example")
+	mustHave(t, out, "Итог: в туннель: адаптивный набор", "проверить это не удалось (iptables: not found)")
+	mustNotHave(t, out, "правила переправки сейчас нет")
+
+	// With no rule of ours to take the connection first, a list that leads
+	// elsewhere is where it goes: not "direct".
+	env.routes = func(context.Context) ([]keenetic.LiveRoute, error) {
+		return []keenetic.LiveRoute{{Group: "domain-list9", Iface: "UsbLte0", Entries: []string{"blocked.example"}}}, nil
+	}
+	env.redirect = gone
+	out = explainText(t, env, "blocked.example")
+	mustHave(t, out, "Итог: не в туннель: список «domain-list9» ведёт через UsbLte0", "правила переправки сейчас нет")
+	mustNotHave(t, out, "Итог: напрямую", "Итог: в туннель")
+	env.routes = func(context.Context) ([]keenetic.LiveRoute, error) { return nil, nil }
+
+	// A site that is only remembered gets nothing redirected either, and the
+	// line about the memory does not say otherwise.
+	env.members = func(context.Context) ([]adaptiveroute.Member, error) { return nil, nil }
+	env.sites = []adaptiveroute.KnownSite{{Name: "blocked.example", Proven: time.Now().Add(-time.Hour)}}
+	out = explainText(t, env, "blocked.example")
+	mustHave(t, out, "Итог: напрямую: адаптивка помнит", "правила переправки сейчас нет", "в туннель они не уходят")
+	mustNotHave(t, out, "уходят в туннель сразу")
+	env.redirect = unknown
+	out = explainText(t, env, "blocked.example")
+	mustHave(t, out, "Итог: в туннель: адаптивка помнит", "проверить это не удалось", "в туннель они уходят, если правило переправки на месте")
+	mustNotHave(t, out, "уходят в туннель сразу", "⚠️ На месте ли правило") // the verdict has said it
+	env.redirect = there
+	mustHave(t, explainText(t, env, "blocked.example"), "Итог: в туннель: адаптивка помнит", "уходят в туннель сразу")
+
+	// A list that leads into the tunnel does not need the rule.
+	env.cfg.AdaptiveRoute.Enabled = false
+	asked := false
+	env.redirect = func(context.Context) (bool, error) { asked = true; return false, nil }
+	explainText(t, env, "blocked.example")
+	if asked {
+		t.Error("the rule was asked about with adaptive routing off")
+	}
+}
+
+// Where the rule could not be looked at, the report says so whatever shape the
+// verdict takes: a summary of addresses that go different ways has no room for
+// what each one's line rests on.
+func TestExplain_SaysThatTheRuleCouldNotBeCheckedForSeveralAddresses(t *testing.T) {
+	const warning = "⚠️ На месте ли правило переправки адаптивки, проверить не удалось (iptables: not found)"
+	env := explainTestEnv()
+	env.resolve = resolvesTo("203.0.113.9", "203.0.113.10")
+	env.members = func(context.Context) ([]adaptiveroute.Member, error) {
+		return []adaptiveroute.Member{{Addr: "203.0.113.9", Left: 5 * time.Hour, HasTimeout: true}}, nil
+	}
+	env.redirect = func(context.Context) (bool, error) { return false, errors.New("iptables: not found") }
+	out := explainText(t, env, "blocked.example")
+	mustHave(t, out, "Итог: адреса идут по-разному", warning)
+
+	// Seen to be there, or with nothing in the report that goes by the set:
+	// nothing to warn of.
+	env.redirect = func(context.Context) (bool, error) { return true, nil }
+	mustNotHave(t, explainText(t, env, "blocked.example"), "⚠️ На месте ли правило")
+	env.redirect = func(context.Context) (bool, error) { return false, errors.New("iptables: not found") }
+	env.members = func(context.Context) ([]adaptiveroute.Member, error) { return nil, nil }
+	mustNotHave(t, explainText(t, env, "blocked.example"), "⚠️ На месте ли правило")
 }

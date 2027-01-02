@@ -401,6 +401,31 @@ func TestClrNamed_TheConnectionIsOnItsWay(t *testing.T) {
 	s.wantNothing(ClrNamed(s.cfg, s.state, heard, s.now), "this address works, so the connection does")
 }
 
+// The capture sees the connections of the guest network as well, and the DNS
+// answers given there, but the redirect is for the LAN interface. What a device
+// from there asks for or connects to changes nothing: not its own connection,
+// which would go the same way again, and not the set that the home network's
+// connections are matched against.
+func TestClrNamed_ADeviceThatTheRedirectDoesNotServe(t *testing.T) {
+	s := newNamesSim(t)
+	s.known(site1)
+	const guest = "10.1.30.7"
+	if fromLAN(s.cfg, guest) {
+		t.Fatalf("setup: %s is in the LAN of this test", guest)
+	}
+	connects := Heard{Name: site1, Addrs: []string{newAddr}, Flow: Flow{L4Proto: 6, Proto: "tcp", Src: guest, Dst: newAddr, SPort: 43000, DPort: 443}}
+	s.wantNothing(ClrNamed(s.cfg, s.state, connects, s.now), "a connection from the guest network")
+	asks := Heard{Name: site1, Addrs: []string{newAddr}, Flow: Flow{Src: guest}}
+	s.wantNothing(ClrNamed(s.cfg, s.state, asks, s.now), "a DNS answer given to the guest network")
+	if _, tier := s.state.tierOf(newAddr, s.now); tier != "" {
+		t.Fatalf("the address is in the redirect set (%s) for what a guest did", tier)
+	}
+
+	// An answer that nobody knows the asker of (over IPv6) counts, as before.
+	unknown := Heard{Name: site1, Addrs: []string{newAddr}}
+	wantKinds(t, "asked by nobody knows who", ClrNamed(s.cfg, s.state, unknown, s.now), "+"+newAddr+" named/known-name")
+}
+
 // --- the operator's list ---
 
 func TestExcludedNames(t *testing.T) {

@@ -18,6 +18,10 @@ func leftovers(paths Paths, cfg *config.Config) []xrayctl.Leftover {
 		{Name: "the production xray", Binary: paths.XrayBinary, Args: xrayctl.RunArgs(paths.ProductionConfig)},
 		{Name: "the pretest xray", Binary: paths.XrayBinary, Args: xrayctl.RunArgs(paths.PretestConfig)},
 		{Name: "the quality sweep's xray", Binary: paths.XrayBinary, Args: xrayctl.RunArgs(paths.SweepConfig)},
+		{Name: "the production naive", Binary: paths.NaiveBinary, Args: []string{naiveSettingsPath(paths, naiveProdName)}},
+		{Name: "the pretest naive", Binary: paths.NaiveBinary, Args: []string{naiveSettingsPath(paths, naivePretestName)}},
+		// Those of a daemon from before the settings went into a file: an
+		// update leaves them running, with the password in their arguments.
 		{Name: "the production naive", Binary: paths.NaiveBinary, Args: []string{naiveListenArg(naiveProdPort(cfg))}},
 		{Name: "the pretest naive", Binary: paths.NaiveBinary, Args: []string{naiveListenArg(naivePretestPort(cfg))}},
 	}

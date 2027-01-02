@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -139,6 +140,38 @@ func TestResolveSourcePinned_FallsBackToSelectorWhenAnchorGone(t *testing.T) {
 	}
 	if key == "" || key == "deadbeefdeadbeef" {
 		t.Errorf("fallback should return the freshly-picked profile's real key, got %q", key)
+	}
+}
+
+// nodeAh2 is nodeA's endpoint over a transport that Xray has removed: the link
+// reads, the profile is turned down.
+const nodeAh2 = "vless://11111111-1111-1111-1111-111111111111@a.example.com:443?type=h2&security=tls&sni=a.example.com#Alpha"
+
+// The server a slot is pinned to is still in the list, and cannot be used. That
+// is not "the provider took it away": the selector must not move the slot to
+// whatever now stands first.
+func TestResolveSourcePinned_AnUnusablePinIsNotAGonePin(t *testing.T) {
+	pinned, err := config.ParseProfileURI(nodeAh2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pinned.Validate() == nil {
+		t.Fatal("the test needs a link that reads and a profile that does not pass")
+	}
+	url, _ := mutableSubServer(t, nodeAh2+"\n"+nodeB)
+
+	p, key, err := ResolveSourcePinned(context.Background(), url, "first", pinned.ImportKey())
+	if err == nil {
+		t.Fatalf("the slot was moved to %q (key %q)", p.Address, key)
+	}
+	if !strings.Contains(err.Error(), "Alpha") || !strings.Contains(err.Error(), "unsupported network") {
+		t.Errorf("err = %v, want the server and the reason named", err)
+	}
+
+	// With no pin there is nothing to keep: the selector picks among the
+	// servers that can be used.
+	if p, _, err := ResolveSourcePinned(context.Background(), url, "first", ""); err != nil || p.Address != "b.example.com" {
+		t.Errorf("unpinned = %q, %v; want b.example.com", p.Address, err)
 	}
 }
 

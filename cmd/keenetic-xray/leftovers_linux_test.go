@@ -35,6 +35,17 @@ func TestCmdDaemon_OnlyOne(t *testing.T) {
 	defer func() { _ = service.Process.Kill(); _ = service.Wait() }()
 	pid := service.Process.Pid
 	pidFile := writePIDFileLines(t, strconv.Itoa(pid), procStartToken(pid))
+	// Start returns once the child's exec has closed our end of a pipe, and
+	// that is before the new program's name and command line are in place: for
+	// that moment /proc shows a process with no `daemon` to it, and the second
+	// daemon found nobody to give way to -- a few runs in a hundred on a busy
+	// machine. A real daemon writes its pidfile itself, long after.
+	for i := 0; otherDaemonPID() != pid; i++ {
+		if i == 500 {
+			t.Fatalf("the stand-in (pid %d) never showed as a daemon", pid)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 
 	if err := cmdDaemon(nil); err == nil || !strings.Contains(err.Error(), "(pid "+strconv.Itoa(pid)+")") {
 		t.Errorf("a second daemon: %v, want a refusal that names pid %d", err, pid)

@@ -260,7 +260,7 @@ func (h *RouterHandler) routesSetIface(ctx context.Context, args []string) (stri
 // full route set to the router. Best-effort on the router side, reported
 // inline -- the config change already took.
 func (h *RouterHandler) applyRoutes(ctx context.Context, okMsg string) (string, error) {
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	if !keenetic.Available() {

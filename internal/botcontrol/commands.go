@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -25,6 +27,7 @@ import (
 	"github.com/kuzzrus/keenetic-xray-go/internal/selfupdate"
 	"github.com/kuzzrus/keenetic-xray-go/internal/subscription"
 	"github.com/kuzzrus/keenetic-xray-go/internal/tungate"
+	"github.com/kuzzrus/keenetic-xray-go/internal/updatecheck"
 	"github.com/kuzzrus/keenetic-xray-go/internal/version"
 	"github.com/kuzzrus/keenetic-xray-go/internal/xraycore"
 	"github.com/kuzzrus/keenetic-xray-go/internal/xrayctl"
@@ -57,6 +60,10 @@ type RouterHandler struct {
 	Config     *config.Config
 	ConfigPath string
 
+	// AgentToken is what this agent signs in to the control server with. It
+	// is here only to be kept out of what Handle returns (scrubSecrets).
+	AgentToken string
+
 	// ConfigReload delivers an independently-loaded *config.Config
 	// whenever cmd/keenetic-xray's SIGHUP handler applies a config change
 	// this handler didn't originate itself (a setup/subscription/proxy0/
@@ -70,9 +77,9 @@ type RouterHandler struct {
 	// handler's adopted copy sharing sub-object memory (the same
 	// Profiles backing array, the same *Subscription) -- a narrower
 	// version of the exact race de-aliasing Config was meant to remove.
-	// Zero value is a no-op: never Store()d -> the bot simply never
-	// learns of a CLI-only change until its own next handler-triggered
-	// Save overwrites the file anyway.
+	// Zero value is a no-op: never Store()d -> the bot learns of a change
+	// to the file the way it learns of those nobody signals, see
+	// adoptReloadedConfig.
 	ConfigReload atomic.Pointer[config.Config]
 
 	// XrayBinary and OptPath enrich status/doctor with the xray-core
@@ -105,8 +112,16 @@ type RouterHandler struct {
 	InitScript string
 
 	// InstallURL is the install.sh the self_update action re-runs.
-	// Empty -> defaultInstallURL.
+	// Empty -> that of the latest release, fetched by its tag (LatestRelease).
 	InstallURL string
+
+	// LatestRelease names the release an update installs: its tag, "v0.32.140".
+	// The install.sh that runs as root is then the one that release was cut
+	// from, and it installs that release -- not whatever `main` holds when the
+	// button is pressed, which a commit reaches with no tag, no draft and none
+	// of a release's tests. nil with no InstallURL -> self_update returns an
+	// error.
+	LatestRelease func(ctx context.Context) (string, error)
 
 	// CronFile, WatchdogScript and WatchdogLog back the watchdog_*
 	// actions -- same path helpers cmd/keenetic-xray uses
@@ -209,7 +224,10 @@ type RouterHandler struct {
 	SelfUpdateEvents chan<- Event
 }
 
-const defaultInstallURL = "https://raw.githubusercontent.com/kuzzrus/keenetic-xray-go/main/install.sh"
+// installURL is the install.sh of one release.
+func installURL(tag string) string {
+	return "https://raw.githubusercontent.com/" + selfupdate.Repo + "/" + tag + "/install.sh"
+}
 
 // Handle implements Handler. It scrubs known secrets out of both the
 // output and any error before they leave the router for the control
@@ -217,11 +235,127 @@ const defaultInstallURL = "https://raw.githubusercontent.com/kuzzrus/keenetic-xr
 func (h *RouterHandler) Handle(ctx context.Context, cmd Command) (string, error) {
 	h.adoptReloadedConfig()
 	out, err := h.handle(ctx, cmd)
-	out = h.scrubSecrets(out)
+	// A source that comes with this very command is in no config yet -- not
+	// when the command fails, which is when the answer quotes it: a fetch that
+	// was refused names the URL it asked, token and all. Only of the commands
+	// that take a source: a DoH server's URL, say, is what its command is to
+	// show.
+	//
+	// And what these commands fetch may answer with an address that is nowhere
+	// at all: the one a provider redirects to, or the source in a spelling
+	// nobody thought of. So their answers go the way the automatic refresh's
+	// do before a chat sees them (subscription.RedactURLs): no address keeps
+	// its path.
+	scrub := func(s string) string {
+		var given []string
+		switch cmd.Action {
+		case ActionSubSetURL, ActionSetPrimarySource, ActionSetBackupSource:
+			given = cmd.Args
+		}
+		s = h.scrubSecrets(s, given...)
+		switch cmd.Action {
+		case ActionSubSetURL, ActionSubRefresh, ActionSubSetPrimary, ActionSubSetBackup, ActionSetPrimarySource, ActionSetBackupSource:
+			s = subscription.RedactURLs(s)
+		}
+		return s
+	}
+	out = scrub(out)
 	if err != nil {
-		err = errors.New(h.scrubSecrets(err.Error()))
+		err = errors.New(scrub(err.Error()))
 	}
 	return out, err
+}
+
+// selfUpdateChain is the shell command that downloads install.sh into dir with
+// fetch and runs it with run; after goes last, whatever became of the rest.
+//
+// dir is made for root alone, and mkdir fails on a name that is taken. Then
+// nothing is run and nothing is removed: what is there is not this run's. It
+// used to be removed first, by a name anybody could have worked out, and once
+// more at the end.
+func selfUpdateChain(dir, fetch, run, after string) string {
+	return "if (umask 077; mkdir " + dir + "); then " + fetch + " && " + run +
+		"; rc=$?; rm -rf " + dir + "; else rc=1; fi" + after + "; exit $rc"
+}
+
+// selfUpdateChangedNothing reports whether an update chain that has failed
+// left the program as it was, so that the marker written for it says nothing
+// true: it is not "an update that did not come up" then, and a restart of the
+// daemon for any other reason must not report a reinstall. before and now are
+// the program's stamps (selfupdate.ProgramStamp).
+//
+// cut is the error of the chain's context. Cut short by
+// selfUpdateOverallTimeout, the shell is gone and what it had started is not:
+// an installer that is still at it may replace the program yet, and the daemon
+// after that has to find the marker. One that got as far as replacing it
+// leaves the marker to that daemon as well, which watches what it became.
+func selfUpdateChangedNothing(cut error, before, now string) bool {
+	return cut == nil && before != "" && before == now
+}
+
+// sourceLabel stands in what a chat is sent where a source was.
+const sourceLabel = "<источник-URL>"
+
+// span is a stretch of a text that is to go, and what is to stand there.
+type span struct {
+	from, to int
+	label    string
+}
+
+// cutSpans puts its label where each span was. Spans that overlap are one,
+// under the label of the one that begins first.
+func cutSpans(s string, spans []span) string {
+	if len(spans) == 0 {
+		return s
+	}
+	slices.SortStableFunc(spans, func(a, b span) int { return a.from - b.from })
+	var b strings.Builder
+	at := 0
+	for i := 0; i < len(spans); {
+		cut := spans[i]
+		for i++; i < len(spans) && spans[i].from < cut.to; i++ {
+			cut.to = max(cut.to, spans[i].to)
+		}
+		b.WriteString(s[at:cut.from])
+		b.WriteString(cut.label)
+		at = cut.to
+	}
+	b.WriteString(s[at:])
+	return b.String()
+}
+
+// urlForms is the link u as it was given; as net/url writes it out again, which
+// is how a failed request names it, with whatever it escapes differently; and
+// with the password hidden, both ways there are: URL.Redacted's `user:xxxxx@`
+// and net/http's `user:***@`, which is the one in the error of a request that
+// failed. No forms for what is not a link.
+func urlForms(u string) []string {
+	if !strings.Contains(u, "://") {
+		return nil
+	}
+	forms := []string{u}
+	p, err := url.Parse(u)
+	if err != nil {
+		return forms
+	}
+	forms = append(forms, p.String(), p.Redacted())
+	if _, has := p.User.Password(); has {
+		forms = append(forms, strings.Replace(p.String(), p.User.String()+"@", p.User.Username()+":***@", 1))
+	}
+	return forms
+}
+
+// addressEnd is where the address ends that s[:end] is the beginning of: at a
+// blank, a quote or an angle bracket, less what a sentence puts after it.
+func addressEnd(s string, end int) int {
+	stop := end
+	for stop < len(s) && !strings.ContainsRune(" \t\r\n\"'`<>", rune(s[stop])) {
+		stop++
+	}
+	for stop > end && strings.ContainsRune(":;,.)", rune(s[stop-1])) {
+		stop--
+	}
+	return stop
 }
 
 // adoptReloadedConfig picks up a config change from the CLI/SIGHUP path
@@ -230,47 +364,167 @@ func (h *RouterHandler) Handle(ctx context.Context, cmd Command) (string, error)
 // reloads are rare -- an operator running a CLI command over SSH while
 // the bot is also live), so an unconditional Swap on every Handle call is
 // cheap enough not to need a fast-path check first.
+//
+// And one from anybody who has written config.json since Config last agreed
+// with it, SIGHUP or none: the file is read again before the command gets to
+// change and save what would otherwise be an old copy. Not every change to the
+// file comes with a SIGHUP -- `profile add`, `profile remove` and the `agent`
+// commands save it and tell nobody, and so do the daemon's own background
+// refreshes -- and Config was then saved over it whole by the next button
+// pressed in the bot: the profile just added over SSH was gone.
+//
+// Whether they agree is asked of the config itself (config.IsFile), which
+// knows the file it was read from or last saved to. The bot used to keep a
+// note of its own, taken by looking at the file after each save -- and a save
+// by somebody else that fell between the two was noted as the bot's. Every
+// command after that found the file "as we left it", did not read it, and had
+// its save refused (config.ErrChangedMeanwhile) until the daemon was restarted.
 func (h *RouterHandler) adoptReloadedConfig() {
 	if fresh := h.ConfigReload.Swap(nil); fresh != nil {
+		// The copy was read when the signal came, and a command of ours may
+		// have saved since. Then it is not what the file holds any more, and
+		// the file gets read below; the copy is for when there is none to read.
 		h.Config = fresh
 	}
+	if h.ConfigPath == "" {
+		return
+	}
+	if _, err := os.Stat(h.ConfigPath); err != nil || (h.Config != nil && h.Config.IsFile(h.ConfigPath)) {
+		return // not there yet (a fresh install), or as we left it
+	}
+	fresh, err := config.Load(h.ConfigPath)
+	if err != nil {
+		return // what is in memory is the better copy then, and the next save puts it back
+	}
+	h.Config = fresh
 }
 
-// scrubSecrets removes values that must never reach the chat: right now
-// the subscription URL, since many providers carry an access token in
-// its path or query and a failed refresh surfaces the URL verbatim in a
-// *url.Error. The router is the only place the raw value is known, so
-// this happens here at the boundary, not in the bot.
-func (h *RouterHandler) scrubSecrets(s string) string {
-	if s == "" || h.Config == nil {
+// saveConfig writes Config to config.json.
+func (h *RouterHandler) saveConfig() error {
+	if err := h.Config.Save(h.ConfigPath); err != nil {
+		if errors.Is(err, config.ErrChangedMeanwhile) {
+			// Somebody saved between the start of this command and now. The
+			// next command reads the file again (adoptReloadedConfig), and
+			// what this one changed in memory goes with the old copy.
+			return fmt.Errorf("настройки только что изменила другая команда (по SSH или сам демон) — эта ничего не записала, повторите её: %w", err)
+		}
+		return err
+	}
+	return nil
+}
+
+// scrubSecrets removes values that must never reach the chat. A
+// subscription URL, since many providers carry an access token in its path
+// or query and a failed refresh surfaces the URL verbatim in a *url.Error;
+// and every secret the config and the agent hold -- a profile's UUID or
+// password, a WireGuard key, the RCI token, the agent's own token -- since a
+// command that fails tends to echo what it was run with: an xray that
+// rejects its config, an ndmc line, a request that was refused. The router
+// is the only place the raw values are known, so this happens here at the
+// boundary, not in the bot.
+//
+// given are the sources a command came with, which are in no config yet.
+//
+// A source is a link or a URL in every spelling it is quoted in (urlForms),
+// and it goes to the end of the address it stands in (addressEnd): what
+// follows a source in the same address is as much a secret as the source is.
+// With `https://h/sub` in the config, `https://h/sub/TOKEN` would keep its
+// token otherwise.
+//
+// Everything is looked for in the text as it came, and only then is anything
+// taken out (cutSpans). Taken out one after another, the cut of one took the
+// beginning of the next with it -- a source run on to the end of its address
+// in `https://a/s?next=https://b/o'neil/TOKEN`, or over a password in
+// `https://a/s?key=abc'SECRET` -- and what was left of that one was no secret
+// anybody knew; which it was went by the order they were cut in.
+func (h *RouterHandler) scrubSecrets(s string, given ...string) string {
+	if s == "" {
 		return s
 	}
-	redact := func(u string) {
-		if u != "" {
-			s = strings.ReplaceAll(s, u, "<источник-URL>")
+	var spans []span
+	mark := func(form, label string, toAddressEnd bool) {
+		for at := 0; form != ""; {
+			i := strings.Index(s[at:], form)
+			if i < 0 {
+				return
+			}
+			from := at + i
+			to := from + len(form)
+			if toAddressEnd {
+				to = addressEnd(s, to)
+			}
+			spans = append(spans, span{from, to, label})
+			at = from + 1
 		}
 	}
-	if h.Config.Subscription != nil {
-		redact(h.Config.Subscription.URL)
-	}
-	if h.Config.PrimarySource != nil {
-		redact(h.Config.PrimarySource.URL)
-	}
-	if h.Config.BackupSource != nil {
-		redact(h.Config.BackupSource.URL)
-	}
-	// The WG-transport pre-shared / secret keys can land in a failed
-	// ndmc command echoed back in an error.
-	for _, k := range []string{h.Config.WGTransport.PSK, h.Config.WGTransport.XraySecretKey} {
-		if k != "" {
-			s = strings.ReplaceAll(s, k, "<wg-ключ>")
+	// secret is a secret as it is and as a URL carries it (secretForms).
+	secret := func(v, label string) {
+		for _, form := range secretForms(v) {
+			mark(form, label, false)
 		}
 	}
-	// The RCI token carries administrator rights on the router.
-	if t := h.Config.RCI.Token; t != "" {
-		s = strings.ReplaceAll(s, t, "<rci-токен>")
+
+	var kept []string
+	if c := h.Config; c != nil {
+		if c.Subscription != nil {
+			kept = append(kept, c.Subscription.URL)
+		}
+		if c.PrimarySource != nil {
+			kept = append(kept, c.PrimarySource.URL)
+		}
+		if c.BackupSource != nil {
+			kept = append(kept, c.BackupSource.URL)
+		}
 	}
-	return s
+	for _, u := range append(slices.Clone(given), kept...) {
+		for _, form := range urlForms(strings.TrimSpace(u)) {
+			mark(form, sourceLabel, true)
+		}
+	}
+	for _, u := range kept {
+		// As it is written there, too, where it is no link. Not what came
+		// with a command: its other arguments are words.
+		mark(u, sourceLabel, false)
+	}
+	// The token this agent signs in to the control server with: whoever has it
+	// is this router, as far as the server can tell.
+	secret(h.AgentToken, "<токен-агента>")
+	if c := h.Config; c != nil {
+		// The WG-transport pre-shared / secret keys can land in a failed
+		// ndmc command echoed back in an error.
+		for _, k := range []string{c.WGTransport.PSK, c.WGTransport.XraySecretKey} {
+			secret(k, "<wg-ключ>")
+		}
+		// The RCI token carries administrator rights on the router.
+		secret(c.RCI.Token, "<rci-токен>")
+		// What is left of config.Secrets after the two above, which have
+		// names of their own: what a profile connects with.
+		for _, v := range c.Secrets() {
+			secret(v, "<секрет-профиля>")
+		}
+	}
+	return cutSpans(s, spans)
+}
+
+// secretForms is a secret as it is, and as it stands in a URL: what fails is
+// often a request, and the error then has the address it was made to -- a
+// naive proxy's `https://user:p%40ss@host`, a key in a query. A password with
+// an @ or a slash in it, or a base64 key with its + and =, went to the chat
+// in that spelling, which the plain one does not match. The longer forms come
+// first, so that nothing of one is left by the cut of a shorter.
+func secretForms(secret string) []string {
+	if secret == "" {
+		return nil
+	}
+	userinfo := strings.TrimPrefix(url.UserPassword("", secret).String(), ":")
+	forms := []string{secret}
+	for _, form := range []string{url.QueryEscape(secret), url.PathEscape(secret), userinfo} {
+		if !slices.Contains(forms, form) {
+			forms = append(forms, form)
+		}
+	}
+	slices.SortStableFunc(forms, func(a, b string) int { return len(b) - len(a) })
+	return forms
 }
 
 func (h *RouterHandler) handle(ctx context.Context, cmd Command) (string, error) {
@@ -378,7 +632,7 @@ func (h *RouterHandler) handle(ctx context.Context, cmd Command) (string, error)
 	case ActionUpdateCore:
 		return h.updateCore(ctx, cmd.Args)
 	case ActionSelfUpdate:
-		return h.selfUpdate()
+		return h.selfUpdate(ctx)
 	case ActionFailoverShow:
 		return h.Config.Failover.TunablesText(), nil
 	case ActionFailoverSet:
@@ -918,7 +1172,13 @@ func describeTransition(t failover.Transition) string {
 }
 
 func (h *RouterHandler) switchTo(ctx context.Context, role failover.Role) (string, error) {
-	if err := h.Daemon.ForceSwitch(ctx, role); err != nil {
+	err := h.Daemon.ForceSwitch(ctx, role)
+	if errors.Is(err, failover.ErrPending) {
+		// Not a failure, and saying so had people send the command again: the
+		// daemon was busy with a probe, took the switch after it, and is at it.
+		return fmt.Sprintf("switching to %s: the daemon has taken the command and is still at it", role), nil
+	}
+	if err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("switched to %s", role), nil
@@ -962,8 +1222,12 @@ func (h *RouterHandler) rebindXray(ctx context.Context) bool {
 	// (setFailoverTunable used to skip this and restart the whole
 	// daemon instead) -- either would otherwise leave realActions.socks
 	// stale, so future health-check probes would dial the *old* port.
-	if _, ok := h.Daemon.Snapshot(ctx); ok {
-		return h.Daemon.ReloadConfig(ctx, h.Config)
+	//
+	// Asked once. A Snapshot used to go first, to see that the daemon is
+	// there, and one that the daemon took and had not answered in time sent
+	// a daemon that was only busy into a restart.
+	if h.Daemon.ReloadConfig(ctx, h.Config) {
+		return true
 	}
 	if h.Config.Primary() != nil {
 		return h.restartDaemonDetached() == nil
@@ -1036,7 +1300,7 @@ func (h *RouterHandler) proxy0Set(ctx context.Context) (string, error) {
 		return "", err
 	}
 	h.Config.Proxy0.Enabled = true
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx)
@@ -1050,7 +1314,7 @@ func (h *RouterHandler) proxy0Off(ctx context.Context) (string, error) {
 		}
 	}
 	h.Config.Proxy0.Enabled = false
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx)
@@ -1089,7 +1353,7 @@ func (h *RouterHandler) proxy0Config(ctx context.Context, args []string) (string
 	if iface != "" {
 		h.Config.Proxy0.Interface = iface
 	}
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 
@@ -1124,7 +1388,7 @@ func (h *RouterHandler) setMSS(ctx context.Context, args []string) (string, erro
 		return "", err
 	}
 	h.Config.Proxy0.MSSClamp = v
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	summary := "MSS-клампинг (Proxy0): " + h.Config.Proxy0.MSSClampText()
@@ -1217,7 +1481,7 @@ func (h *RouterHandler) wgTransportOn(ctx context.Context) (string, error) {
 	}
 	h.Config.WGTransport.Enabled = true
 	h.Config.WGTransport.KeeneticPublicKey = kpub
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx)
@@ -1235,7 +1499,7 @@ func (h *RouterHandler) wgTransportOff(ctx context.Context) (string, error) {
 		}
 	}
 	h.Config.WGTransport.Enabled = false
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx)
@@ -1299,7 +1563,7 @@ func (h *RouterHandler) tunTransportOn(ctx context.Context) (string, error) {
 		return "", err
 	}
 	h.Config.TunTransport.Enabled = true
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx)
@@ -1317,7 +1581,7 @@ func (h *RouterHandler) tunTransportOff(ctx context.Context) (string, error) {
 	iface := h.Config.TunTransport.Iface
 	h.Config.TunTransport.Enabled = false
 	h.Config.TunTransport.Iface = ""
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx)
@@ -1359,11 +1623,15 @@ func (h *RouterHandler) setFailoverTunable(ctx context.Context, args []string) (
 	if err := h.Config.Failover.SetTunable(args[0], args[1]); err != nil {
 		return "", err
 	}
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx)
-	return fmt.Sprintf("%s = %s.", args[0], args[1]), nil
+	out := fmt.Sprintf("%s = %s.", args[0], args[1])
+	if config.TunableNeedsRestart(args[0]) {
+		out += "\n⚠️ сохранено, но применится после перезапуска демона: ♻️ Рестарт демона"
+	}
+	return out, nil
 }
 
 // watchdogShow reports both halves of "is this actually working": the
@@ -1508,7 +1776,7 @@ func (h *RouterHandler) setPorts(ctx context.Context, args []string) (string, er
 	// in memory here, even though they were never written to disk, would
 	// leave this handler's own subsequent reads (e.g. a later status
 	// command) showing ports that were never actually accepted.
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		h.Config.Failover.SOCKSPort, h.Config.Failover.HTTPPort = prevSOCKS, prevHTTP
 		return "", err
 	}
@@ -1529,9 +1797,9 @@ func (h *RouterHandler) setPorts(ctx context.Context, args []string) (string, er
 // so this process can post the result before opkg replaces the binary
 // under it.
 //
-// First it drops a rollback marker (the version being left + the exact
-// .ipk URL to get back to it) so the restarted daemon can watch itself
-// come up and, if it doesn't, hand the operator a one-line
+// First it drops a rollback marker (where to go back to: the last version
+// seen working here, and the exact .ipk of it) so the restarted daemon can
+// watch itself come up and, if it doesn't, hand the operator a one-line
 // `keenetic-xray internal self-rollback`.
 // selfUpdateOverallTimeout bounds the detached self-update chain as a
 // WHOLE (curl, install.sh's own fetches, opkg install, postinst --
@@ -1554,7 +1822,7 @@ func (h *RouterHandler) setPorts(ctx context.Context, args []string) (string, er
 // gets logged instead of hanging indefinitely.
 const selfUpdateOverallTimeout = 15 * time.Minute
 
-func (h *RouterHandler) selfUpdate() (string, error) {
+func (h *RouterHandler) selfUpdate(ctx context.Context) (string, error) {
 	// A second click while one run is already in flight used to just
 	// race it -- two overlapping opkg installs, two prerm/postinst
 	// cycles. Lock freshness (not mere existence) so a run that crashed
@@ -1567,20 +1835,52 @@ func (h *RouterHandler) selfUpdate() (string, error) {
 		_ = os.WriteFile(h.SelfUpdateLock, nil, 0o644) // best-effort -- a write failure just means no lock, not a blocked update
 	}
 
-	url := h.InstallURL
-	if url == "" {
-		url = defaultInstallURL
+	unlock := func() {
+		if h.SelfUpdateLock != "" {
+			_ = os.Remove(h.SelfUpdateLock)
+		}
 	}
 
+	url, tag := h.InstallURL, ""
+	if url == "" {
+		var err error
+		if tag, err = h.latestRelease(ctx); err != nil {
+			unlock()
+			return "", fmt.Errorf("не узнал, какой релиз последний (%w) — обновление не начато, попробуйте позже", err)
+		}
+		url = installURL(tag)
+	}
+
+	// The marker is one attempt; the way back it names is not this version
+	// unless this version has been seen working (selfupdate.WayBack). Pressed
+	// a second time after an update that did not come up, "update" used to
+	// write the version that did not come up over the one that had worked.
 	rollbackNote := ""
+	var marker selfupdate.Marker
 	wroteMarker := false
+	before, hadMarker := selfupdate.Marker{}, false
 	if h.SelfUpdateMarker != "" {
-		if m, err := selfupdate.NewMarker(version.Version, nil); err != nil {
+		before, hadMarker = selfupdate.ReadMarker(h.SelfUpdateMarker)
+		program, _ := selfExe()
+		m, err := selfupdate.NewMarker(version.Version, program, selfupdate.WayBack(h.SelfUpdateMarker, version.Version), nil)
+		if err != nil {
 			rollbackNote = " (без точки отката: " + err.Error() + ")"
 		} else if err := selfupdate.WriteMarker(h.SelfUpdateMarker, m); err != nil {
 			rollbackNote = " (маркер отката не записан: " + err.Error() + ")"
 		} else {
-			wroteMarker = true
+			marker, wroteMarker = m, true
+		}
+	}
+	// unmark takes this attempt's marker back, when the attempt installed
+	// nothing: what was there before it is the operator's rollback point.
+	// Unless it is somebody else's by now (ReplaceMarkerOf).
+	unmark := func() {
+		switch {
+		case !wroteMarker:
+		case hadMarker:
+			_ = selfupdate.ReplaceMarkerOf(h.SelfUpdateMarker, marker, &before)
+		default:
+			_ = selfupdate.ClearMarkerOf(h.SelfUpdateMarker, marker)
 		}
 	}
 
@@ -1606,7 +1906,14 @@ func (h *RouterHandler) selfUpdate() (string, error) {
 	// The lock (if any) is cleared here, by the detached chain itself,
 	// not by this Go process after c.Wait() -- see the SIGPIPE reasoning
 	// below for why this process can't be relied on to still be around.
-	const tmpScript = "/tmp/keenetic-xray-selfupdate.$$.sh"
+	//
+	// In a directory of its own, made for root alone: /tmp is for everybody
+	// to write to, and a script with a name that can be worked out ahead of
+	// time could be put there first -- as a link, which the download then
+	// follows. mkdir fails on a name that is taken, and then nothing is run
+	// and nothing removed: what is there is not this run's.
+	const tmpDir = "/tmp/keenetic-xray-selfupdate.$$"
+	const tmpScript = tmpDir + "/install.sh"
 	rmLock := ""
 	if h.SelfUpdateLock != "" {
 		// Single-quoted: this path is project-controlled (logDir(), or an
@@ -1622,13 +1929,20 @@ func (h *RouterHandler) selfUpdate() (string, error) {
 		self, _ = selfExe()
 	}
 	fetch, fetchEnv := selfUpdateFetch(url, tmpScript, h.Config.Failover.SOCKSPort, self)
-	cmd := "sleep 2; " + fetch + " && " + fetchEnv + "sh " + tmpScript + "; rc=$?; rm -f " + tmpScript + rmLock + "; exit $rc"
+	if tag != "" {
+		// The release this install.sh is of is the one it installs.
+		fetchEnv += "KEENETIC_XRAY_RELEASE_TAG=" + tag + " "
+	}
+	cmd := "sleep 2; " + selfUpdateChain(tmpDir, fetch, fetchEnv+"sh "+tmpScript, rmLock)
 	// See selfUpdateOverallTimeout's own doc comment for why this needs
 	// its own fresh, independent deadline rather than reusing whatever
 	// ctx Handle was called with (this detached child is meant to
 	// outlive the request that started it).
 	octx, cancel := context.WithTimeout(context.Background(), selfUpdateOverallTimeout)
 	c := exec.CommandContext(octx, "sh", "-c", cmd)
+	// An update that the agent runs checks its package, whatever the shell
+	// that started this daemon had been told about an install of its own.
+	c.Env = envWithout(os.Environ(), "KEENETIC_XRAY_NO_VERIFY")
 	// Its own session: packaging/ipk/prerm stops *this* process -- the
 	// daemon -- partway through this exact chain (curl -> install.sh ->
 	// opkg install -> [prerm runs here] -> postinst -> S99 start); the
@@ -1662,16 +1976,19 @@ func (h *RouterHandler) selfUpdate() (string, error) {
 		// selfUpdateOverallTimeout, and the marker had the next daemon
 		// start announce a reinstall that never happened. Only a marker
 		// this call wrote: one kept from an earlier update that didn't
-		// come up is the operator's rollback point.
-		if h.SelfUpdateLock != "" {
-			_ = os.Remove(h.SelfUpdateLock)
-		}
-		if wroteMarker {
-			_ = selfupdate.ClearMarker(h.SelfUpdateMarker)
-		}
+		// come up is the operator's rollback point, and it goes back.
+		unlock()
+		unmark()
 		return "", fmt.Errorf("запуск обновления: %w", err)
 	}
-	go h.logSelfUpdateOutcome(c, cancel)
+	// Asked here and not when the chain is through: that is in another
+	// goroutine and long after this call has returned.
+	program, _ := selfExe()
+	go h.logSelfUpdateOutcome(c, cancel, func() {
+		if wroteMarker && selfUpdateChangedNothing(octx.Err(), marker.Program, selfupdate.ProgramStamp(program)) {
+			unmark()
+		}
+	})
 	// "~2с" used to describe the whole update here -- it's actually only
 	// the pause before the download even starts (c's own leading `sleep
 	// 2`), not the full cycle (fetch, opkg install/postinst, daemon
@@ -1684,6 +2001,24 @@ func (h *RouterHandler) selfUpdate() (string, error) {
 	// window (still unexplained) makes either a short or a long number
 	// equally likely to read as wrong.
 	return "обновление агента запущено — результат появится в этом же сообщении" + rollbackNote, nil
+}
+
+// latestRelease is LatestRelease, bounded, with its answer checked: the tag
+// goes into a URL and a shell command.
+func (h *RouterHandler) latestRelease(ctx context.Context) (string, error) {
+	if h.LatestRelease == nil {
+		return "", errors.New("этому агенту не сказали, где смотреть релизы")
+	}
+	lctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	tag, err := h.LatestRelease(lctx)
+	if err != nil {
+		return "", err
+	}
+	if !updatecheck.IsVersion(tag) {
+		return "", fmt.Errorf("неожиданное имя релиза %q", tag)
+	}
+	return tag, nil
 }
 
 // selfUpdateFetch is the self-update chain's download of install.sh, as
@@ -1711,6 +2046,13 @@ func selfUpdateFetch(url, dest string, socksPort int, self string) (fetch, env s
 	return "{ " + strings.Join(steps, " || ") + "; }", env
 }
 
+// envWithout is env without the variable name.
+func envWithout(env []string, name string) []string {
+	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
+		return strings.HasPrefix(kv, name+"=")
+	})
+}
+
 // logSelfUpdateOutcome waits for the detached install.sh run and logs
 // what happened. Without this, a curl/opkg failure was previously
 // indistinguishable from an update that never ran at all: the bot already
@@ -1725,9 +2067,14 @@ func selfUpdateFetch(url, dest string, socksPort int, self string) (fetch, env s
 // to see the child finish -- if prerm kills it first, that's fine: the
 // child now keeps going regardless (see selfUpdate's own doc comment),
 // and the *next* process's watchPostUpdate takes over the reporting job.
-func (h *RouterHandler) logSelfUpdateOutcome(c *exec.Cmd, cancel context.CancelFunc) {
+//
+// failed is called when install.sh did not succeed, before anything is said.
+func (h *RouterHandler) logSelfUpdateOutcome(c *exec.Cmd, cancel context.CancelFunc, failed func()) {
 	defer cancel() // releases selfUpdateOverallTimeout's context once c.Wait() returns, one way or another
 	err := c.Wait()
+	if err != nil {
+		failed()
+	}
 	if h.Logf == nil {
 		return
 	}
@@ -1903,7 +2250,7 @@ func (h *RouterHandler) updateCore(ctx context.Context, args []string) (string, 
 
 	if want != h.Config.XrayCoreTag || wantFlavor != h.Config.XrayCoreFlavor {
 		h.Config.XrayCoreTag, h.Config.XrayCoreFlavor = want, wantFlavor
-		if err := h.Config.Save(h.ConfigPath); err != nil {
+		if err := h.saveConfig(); err != nil {
 			return "", err
 		}
 	}
@@ -1985,7 +2332,7 @@ func (h *RouterHandler) setSlotSource(ctx context.Context, primary bool, args []
 		h.Config.BackupIndex = idx
 		h.Config.BackupSource = slot
 	}
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx)
@@ -2036,7 +2383,7 @@ func (h *RouterHandler) subSetURL(args []string) (string, error) {
 		return "", fmt.Errorf("usage: sub_seturl <url>")
 	}
 	h.Config.Subscription = &config.Subscription{URL: args[0]}
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	return "subscription URL set; run sub_refresh to fetch it", nil
@@ -2070,7 +2417,7 @@ func (h *RouterHandler) subRefresh(ctx context.Context) (string, error) {
 		fmt.Fprintf(&b, "источник (%s) ← %s\n", slot, s.Remark)
 	}
 
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx) // profiles may have changed -- restart xray on them now
@@ -2096,7 +2443,7 @@ func (h *RouterHandler) subAuto(args []string) (string, error) {
 		if err := h.Config.SetSubscriptionAutoRefresh(args[0]); err != nil {
 			return "", err
 		}
-		if err := h.Config.Save(h.ConfigPath); err != nil {
+		if err := h.saveConfig(); err != nil {
 			return "", err
 		}
 		head = "сохранено; демон подхватит это в течение 10 минут\n"
@@ -2135,7 +2482,7 @@ func (h *RouterHandler) subSetRole(ctx context.Context, args []string, primary b
 		}
 	}
 
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	h.rebindXray(ctx) // the live slot may now point at a different profile

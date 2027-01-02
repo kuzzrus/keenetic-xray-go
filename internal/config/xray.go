@@ -16,6 +16,7 @@ type XrayConfigOptions struct {
 	SOCKSPort  int     // local SOCKS5 inbound port; 0 disables it
 	HTTPPort   int     // local HTTP inbound port; 0 disables it
 	ListenHost string  // inbound bind address; "" -> "127.0.0.1". Set to "0.0.0.0" so Keenetic's Proxy0 can reach the inbound over the LAN.
+	LANPort    int     // the one of SOCKSPort and HTTPPort that ListenHost is for, the other staying on loopback; 0 -> both (see listenFor)
 	Outbound   Profile // the profile to route all traffic through
 	XHTTPMode  string  // "" -> keep the profile's own mode; otherwise force this xhttp mode (Config.XHTTPMode)
 
@@ -107,8 +108,13 @@ type TunInboundOptions struct {
 	MTU  int    // 0 -> omit (xray default)
 }
 
-func (o XrayConfigOptions) listenHost() string {
-	if o.ListenHost != "" {
+// listenFor is where the socks or http inbound on port listens. Neither asks
+// for a password, so whatever can connect to one has the tunnel -- and
+// Keenetic's Proxy interface connects to one of them only. That one goes on
+// ListenHost; the other stays where the router alone reaches it. Both of them
+// on all interfaces is what it used to be, and what LANPort 0 still gives.
+func (o XrayConfigOptions) listenFor(port int) string {
+	if o.ListenHost != "" && (o.LANPort == 0 || o.LANPort == port) {
 		return o.ListenHost
 	}
 	return "127.0.0.1"
@@ -133,7 +139,7 @@ func GenerateXrayConfig(opts XrayConfigOptions) ([]byte, error) {
 	var inbounds []xrayInbound
 	if opts.SOCKSPort != 0 {
 		inbounds = append(inbounds, xrayInbound{
-			Listen:   opts.listenHost(),
+			Listen:   opts.listenFor(opts.SOCKSPort),
 			Port:     opts.SOCKSPort,
 			Protocol: "socks",
 			Settings: map[string]any{"udp": true},
@@ -142,7 +148,7 @@ func GenerateXrayConfig(opts XrayConfigOptions) ([]byte, error) {
 	}
 	if opts.HTTPPort != 0 {
 		inbounds = append(inbounds, xrayInbound{
-			Listen:   opts.listenHost(),
+			Listen:   opts.listenFor(opts.HTTPPort),
 			Port:     opts.HTTPPort,
 			Protocol: "http",
 			Settings: map[string]any{},

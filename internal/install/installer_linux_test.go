@@ -3,6 +3,8 @@
 package install
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"os/exec"
@@ -54,6 +56,12 @@ func runScript(t *testing.T, dir, path string, env []string, args ...string) (ou
 		t.Fatal(err)
 	}
 	return string(data), cmd.ProcessState.ExitCode()
+}
+
+// sumOf is the sha256 of text, as checksums.txt has it.
+func sumOf(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
 }
 
 func readLines(t *testing.T, path string) []string {
@@ -112,8 +120,10 @@ while [ $# -gt 0 ]; do
 	shift
 done
 case $url in
-*/releases/latest) body='{"browser_download_url": "https://example.invalid/keenetic-xray_1.0_mipsel-3.4.ipk"}' ;;
+*/releases/latest) body='{"browser_download_url": "https://example.invalid/keenetic-xray_1.0_mipsel-3.4.ipk"}
+{"browser_download_url": "https://example.invalid/checksums.txt"}' ;;
 *.ipk) body='the .ipk' ;;
+*/checksums.txt) body='`+sumOf("the .ipk\n")+`  keenetic-xray_1.0_mipsel-3.4.ipk' ;;
 *) exit 22 ;;
 esac
 if [ -n "$out" ]; then echo "$body" > "$out"; else echo "$body"; fi
@@ -125,7 +135,7 @@ if [ -n "$out" ]; then echo "$body" > "$out"; else echo "$body"; fi
 			if got := readLines(t, filepath.Join(dir, "told"))[1:]; !slices.Equal(got, tc.want) {
 				t.Errorf("the package is told %q, want %q\n%s", got, tc.want, out)
 			}
-			if left, _ := filepath.Glob(filepath.Join(dir, "*.ipk")); len(left) > 0 {
+			if left, _ := filepath.Glob(filepath.Join(dir, "keenetic-xray-install.*")); len(left) > 0 {
 				t.Errorf("left behind: %q", left)
 			}
 		})

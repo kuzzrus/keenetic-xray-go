@@ -23,9 +23,20 @@ var failoverTunableKeys = []string{
 	"quality_sweep_minutes",
 }
 
+// TunableNeedsRestart reports whether a change of key waits for the daemon to
+// start anew. Most do not: a reload hands them to the Machine and the probes
+// (failover.Daemon.ReloadConfig). These two belong to background tasks that
+// are set up once, when the daemon starts -- the quality sweep and its
+// interval, the warning about a primary that stays down -- and a reload does
+// not reach them. Whoever saves one of them has to say so: "applied on the
+// fly" was what the CLI said of all of them, and the bot said nothing.
+func TunableNeedsRestart(key string) bool {
+	return key == "primary_stuck_warn_hours" || key == "quality_sweep_minutes"
+}
+
 // SetTunable adjusts one failover knob by its JSON field name, validating
-// the value. Changing these only takes effect once the daemon restarts --
-// its Machine reads Config once at construction, there is no live reload.
+// the value. A running daemon takes most of them from a reload; see
+// TunableNeedsRestart for those it does not.
 func (f *FailoverConfig) SetTunable(key, val string) error {
 	switch key {
 	case "check_interval_seconds":

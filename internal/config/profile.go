@@ -7,12 +7,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -452,7 +455,11 @@ type FailoverConfig struct {
 	// without primary recovering, the daemon pushes ONE advisory to the
 	// bot (the operator otherwise only learns it by opening /doctor).
 	// Re-armed once primary is live again. 0 disables.
-	PrimaryStuckWarnHours int `json:"primary_stuck_warn_hours,omitempty"`
+	//
+	// Written out at zero too: left out, as it used to be, it came back from
+	// the next load as the default three hours, and "off" lasted until the
+	// daemon restarted.
+	PrimaryStuckWarnHours int `json:"primary_stuck_warn_hours"`
 	// QualitySweepMinutes: how often the daemon probes *every* saved
 	// profile (not just the live one) through a throwaway isolated xray,
 	// so `status` can show which backups are actually reachable before a
@@ -704,11 +711,10 @@ type AdaptiveRouteConfig struct {
 	Port    int  `json:"port,omitempty"` // xray dokodemo-door inbound port; 0 -> DefaultAdaptiveRoutePort
 
 	// LANSubnet overrides the auto-detected LAN client subnet (CIDR,
-	// e.g. "192.168.1.0/24"). "" -> derive a /24 around the router's own
-	// detected LAN IP (keenetic.LANIP) -- right for the overwhelming
-	// majority of Keenetic home-router setups, but a real assumption,
-	// not a guarantee; set this explicitly when it's wrong for a given
-	// router.
+	// e.g. "192.168.1.0/24"). "" -> the network of the router's own
+	// detected LAN IP (keenetic.LANIP) with the mask the kernel has for
+	// it (keenetic.LANSubnet; a /24 where that cannot be found). Set this
+	// explicitly when the clients to watch are not that network.
 	LANSubnet string `json:"lan_subnet,omitempty"`
 
 	// OKTTLHours overrides how long a destination the classifier has
@@ -1157,6 +1163,11 @@ const CurrentSchemaVersion = 1
 
 // Config is the full persisted /opt/etc/keenetic-xray/config.json shape.
 type Config struct {
+	// loaded is what the file looked like when Load read this config from
+	// it, or Save last wrote it: how Save tells that somebody else has
+	// changed the file meanwhile. No part of the config, and not in its JSON.
+	loaded loadedFile
+
 	// SchemaVersion is 0 in any file written before this field existed;
 	// migrateConfig treats 0 as "the pre-versioning shape".
 	SchemaVersion int           `json:"schema_version,omitempty"`
@@ -1575,15 +1586,18 @@ func Default() *Config {
 // treat "not configured yet" as ordinary state instead of special-casing
 // os.IsNotExist everywhere.
 func Load(path string) (*Config, error) {
-	data, err := os.ReadFile(path)
+	data, info, err := readWithInfo(path)
 	if os.IsNotExist(err) {
-		return Default(), nil
+		cfg := Default()
+		cfg.loaded = loadedFile{path: absPath(path)}
+		return cfg, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("reading %s: %w", path, err)
 	}
 
 	cfg := Default()
+	cfg.loaded = sawFile(path, info)
 	cfg.SchemaVersion = 0 // Default() sets nothing; a file without the field is v0
 	if err := json.Unmarshal(data, cfg); err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", path, err)
@@ -1605,11 +1619,111 @@ func migrateConfig(c *Config) {
 	c.SchemaVersion = CurrentSchemaVersion
 }
 
+// loadedFile is a config file as one reader saw it: which file it was, and
+// what was in it as far as that shows from outside. Plain values, so that two
+// configs read from one file that nobody touched in between are still equal.
+type loadedFile struct {
+	path     string // absolute; "" for a config that was not read from a file
+	exists   bool   // false: there was no file at path
+	dev, ino uint64 // which file; 0 where the system does not say (see fileID)
+	size     int64
+	modNano  int64
+}
+
+func sawFile(path string, info os.FileInfo) loadedFile {
+	dev, ino := fileID(info)
+	return loadedFile{path: absPath(path), exists: true, dev: dev, ino: ino, size: info.Size(), modNano: info.ModTime().UnixNano()}
+}
+
+// ErrChangedMeanwhile is Save's refusal to replace a config file that another
+// command has changed since this one read it.
+var ErrChangedMeanwhile = errors.New("config.json was changed by another command after this one read it: nothing is written, run the command again")
+
+// LockPath is a lock that a change of several files is made under, so that two
+// of the same command do not take turns at them: the lock Save itself takes,
+// on a name of its own (path + ".lock"). Not for path == the config's: Save
+// takes that one, and would wait for the caller.
+//
+// Unlike Save, it does not go on without the lock where the lock file cannot
+// be made: Save still has its look at the file to go by, and a caller of this
+// has the lock alone.
+func LockPath(path string) (unlock func(), err error) { return lockPath(path) }
+
+// errLockBusy: somebody has held the lock for all of lockWait.
+var errLockBusy = errors.New("config.json is being written by another command")
+
+// How long Save waits for another save to be through, and how often it looks.
+// A save holds the lock for the time of one write.
+const (
+	lockWait = 5 * time.Second
+	lockPoll = 20 * time.Millisecond
+)
+
+func absPath(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return filepath.Clean(path)
+}
+
+// readWithInfo reads the file at path, and says what that very file looks
+// like: both from one descriptor, so that a save in between cannot give the
+// contents of one file and the looks of another.
+func readWithInfo(path string) ([]byte, os.FileInfo, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	data, err := io.ReadAll(f)
+	return data, info, err
+}
+
+// changedSince reports whether the file at seen.path is another one than seen,
+// or has been written to since: Save replaces the file, and an editor may
+// write into it.
+func changedSince(seen loadedFile) bool {
+	info, err := os.Stat(seen.path)
+	switch {
+	case os.IsNotExist(err):
+		// Gone is not "saved by somebody else": there is nothing there for a
+		// save to undo, and the copy in memory is the only one left. A program
+		// that keeps its config (the bot) had every save refused from then on.
+		return false
+	case err != nil:
+		return false // cannot tell; the write below will say what is wrong
+	}
+	return sawFile(seen.path, info) != seen
+}
+
+// IsFile reports whether c is what the file at path holds as far as Save can
+// tell: read from it or saved to it, and the file neither replaced nor written
+// to since. A program that keeps a config for longer than one command asks
+// this before it changes its copy, and reads the file again when it is not.
+func (c *Config) IsFile(path string) bool {
+	return c.loaded.path == absPath(path) && !changedSince(c.loaded)
+}
+
 // Save writes the config as indented JSON to path with 0600 permissions
 // (it may hold a subscription URL and WG keys). The write is atomic:
 // data goes to a temp file in the same directory, then os.Rename swaps it
 // in -- so a power loss on a router mid-write leaves the old config
 // intact instead of a truncated one the daemon can't parse.
+//
+// Every command that changes the config reads it, changes its copy and saves
+// the copy whole; the CLI, the bot's handler and the daemon's own jobs each
+// have one. Two of them at once used to mean that the later save undid the
+// earlier one without a word: a profile added over SSH was gone after the
+// next tap in the bot. So a config that Load read from path is only written
+// back over the file it was read from: if the file has been replaced or
+// written to since, Save returns ErrChangedMeanwhile and leaves it alone.
+// The look and the replacement happen under a lock, so that two saves cannot
+// both find the file as they left it. A config that was not read from path --
+// a new one, or one read elsewhere -- is written as before.
 func (c *Config) Save(path string) error {
 	if err := c.Validate(); err != nil {
 		return fmt.Errorf("refusing to save invalid config: %w", err)
@@ -1626,6 +1740,16 @@ func (c *Config) Save(path string) error {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return fmt.Errorf("creating config directory: %w", err)
 		}
+	}
+
+	unlock, err := lockFile(path)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	abs := absPath(path)
+	if c.loaded.path == abs && changedSince(c.loaded) {
+		return ErrChangedMeanwhile
 	}
 
 	tmp, err := os.CreateTemp(dir, ".config-*.json.tmp")
@@ -1652,6 +1776,11 @@ func (c *Config) Save(path string) error {
 	}
 	if err := os.Rename(tmpName, path); err != nil {
 		return fmt.Errorf("replacing config: %w", err)
+	}
+	// What this config is the contents of now, for its next save. Still under
+	// the lock: nobody has replaced the file since the rename.
+	if info, err := os.Stat(path); err == nil {
+		c.loaded = sawFile(path, info)
 	}
 	return nil
 }
@@ -1905,6 +2034,28 @@ func (s IndependentSlots) Restore(c *Config) {
 	}
 }
 
+// Clone returns a copy of c that shares no memory with it. `*dst = *src` does:
+// the two then have one Profiles array between them, and the same Subscription
+// and slot sources behind their pointers, so that a write to either config --
+// UpsertProfile replacing a profile in place, for one -- is a write to both.
+//
+// Through JSON, like Redacted: a Config is what its file says, and this way a
+// field added later is copied without anyone having to think of it.
+func (c *Config) Clone() *Config {
+	var d Config
+	b, err := json.Marshal(c)
+	if err == nil {
+		err = json.Unmarshal(b, &d)
+	}
+	if err != nil {
+		d = *c // a Config always makes it to JSON and back; if not, what callers did before
+	}
+	// A copy of what was read from the file is still that: saved, it must not
+	// go over somebody else's change any more than the original would.
+	d.loaded = c.loaded
+	return &d
+}
+
 // Redacted returns a deep copy of c with every credential / token /
 // secret-carrying URL masked -- safe to drop into a diagnostic bundle
 // or paste into a chat. Kept: server addresses, ports, SNI, transport
@@ -1962,6 +2113,41 @@ func (c *Config) Redacted() *Config {
 	return &d
 }
 
+// Secrets lists the values of c that give access to something: a server, the
+// router's own API, the WireGuard link. Whatever carries text off the router
+// -- a command's answer to the chat, an error -- takes them out of it, since a
+// failed command tends to echo its arguments. Longest first, so that one secret
+// that is part of another does not leave the rest of that one behind.
+//
+// Not every field Redacted masks is here: a public key, a short id and a user
+// name are hidden there to keep a bundle anonymous, but open no door, and a
+// short one of them cut out of every answer would only garble it. For the same
+// reason a secret under minSecretLen characters is left alone.
+func (c *Config) Secrets() []string {
+	var out []string
+	add := func(vals ...string) {
+		for _, v := range vals {
+			if len(v) >= minSecretLen && !slices.Contains(out, v) {
+				out = append(out, v)
+			}
+		}
+	}
+	for i := range c.Profiles {
+		p := &c.Profiles[i]
+		add(p.UUID, p.Password)
+		if p.AWG != nil {
+			add(p.AWG.PrivateKey, p.AWG.PresharedKey, p.AWG.HeaderProtectionKey)
+		}
+	}
+	add(c.WGTransport.XraySecretKey, c.WGTransport.PSK, c.RCI.Token)
+	slices.SortStableFunc(out, func(a, b string) int { return len(b) - len(a) })
+	return out
+}
+
+// minSecretLen is the shortest value Secrets reports: anything shorter is
+// found in ordinary words, and to cut it out of a text is to cut the text up.
+const minSecretLen = 4
+
 // RedactURL is redactURLPath for callers outside this package: it keeps
 // scheme://host and hides the path and query, where a subscription or DoH
 // URL carries its token.
@@ -1969,7 +2155,9 @@ func RedactURL(u string) string { return redactURLPath(u) }
 
 // redactURLPath keeps scheme://host of a URL but replaces the path and
 // query with "/<redacted>" -- a DoH URL's path segment is often a
-// per-client token.
+// per-client token. A name and a password before the host go as well:
+// `https://user:pass@host/sub` used to keep both. Where there is no host to
+// keep, nothing of what follows the scheme is.
 func redactURLPath(u string) string {
 	scheme := ""
 	rest := u
@@ -1978,11 +2166,17 @@ func redactURLPath(u string) string {
 		rest = rest[i+3:]
 	}
 	host := rest
-	if i := strings.IndexAny(rest, "/?"); i >= 0 {
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
 		host = rest[:i]
 	}
+	if i := strings.LastIndex(host, "@"); i >= 0 {
+		host = host[i+1:]
+	}
 	if host == "" {
-		return u
+		if rest == "" {
+			return u
+		}
+		return scheme + "<redacted>"
 	}
 	return scheme + host + "/<redacted>"
 }

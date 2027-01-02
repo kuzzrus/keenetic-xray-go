@@ -84,6 +84,43 @@ func TestRefreshConfig_IndependentSlotsAreRefetchedAndAnchored(t *testing.T) {
 	}
 }
 
+// A slot whose server is still in the list but can no longer be used stays
+// where it is, with the reason in the report: it is not handed to the server
+// that stands first now.
+func TestRefreshConfig_ASlotIsNotMovedOffAServerThatWasTurnedDown(t *testing.T) {
+	url, set := mutableSubServer(t, nodeA+"\n"+nodeB+"\n")
+	cfg := config.Default()
+	cfg.PrimarySource = &config.SlotSource{URL: url, Selector: "first"}
+	if _, err := RefreshConfig(context.Background(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if p := cfg.Primary(); p == nil || p.Address != "a.example.com" {
+		t.Fatalf("primary = %v, want a.example.com", p)
+	}
+	// The provider's list now has the same endpoint with what the profile
+	// check does not pass; the endpoint is the same, so is its key.
+	bad, err := config.ParseProfileURI(nodeAh2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.PrimarySource.ImportKey = bad.ImportKey()
+	set(nodeAh2 + "\n" + nodeB + "\n")
+
+	rep, err := RefreshConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep.Sources) != 1 || rep.Sources[0].Err == nil {
+		t.Fatalf("report %+v, want the slot's refresh to have failed", rep.Sources)
+	}
+	if p := cfg.Primary(); p == nil || p.Address != "a.example.com" {
+		t.Errorf("primary = %v, want it left on a.example.com", p)
+	}
+	if cfg.PrimarySource.ImportKey != bad.ImportKey() {
+		t.Errorf("the pin was moved to %q", cfg.PrimarySource.ImportKey)
+	}
+}
+
 // One dead slot source does not stop the other, nor the shared subscription.
 func TestRefreshConfig_ASlotSourceFailingDoesNotAbortTheRest(t *testing.T) {
 	url, _ := mutableSubServer(t, nodeA+"\n"+nodeB+"\n")
@@ -169,6 +206,7 @@ func TestRedactURLs(t *testing.T) {
 		`fetching https://panel.example.com/sub/SECRETTOKEN: unexpected status 403 Forbidden`: `fetching https://panel.example.com/<redacted>: unexpected status 403 Forbidden`,
 		`Get "https://panel.example.com/sub/SECRETTOKEN?x=1": dial tcp: i/o timeout`:          `Get "https://panel.example.com/<redacted>": dial tcp: i/o timeout`,
 		`redirected to http://cdn.example.net/a/b (SECRET).`:                                  `redirected to http://cdn.example.net/<redacted> (SECRET).`,
+		`Get "https://user:***@panel.example.com/sub/SECRETTOKEN": EOF`:                       `Get "https://panel.example.com/<redacted>": EOF`,
 		`no URLs here`: `no URLs here`,
 	} {
 		got := RedactURLs(in)

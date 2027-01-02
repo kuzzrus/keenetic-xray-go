@@ -47,6 +47,16 @@ func ResolveSourcePinned(ctx context.Context, src, selector, importKey string) (
 					return p, importKey, nil
 				}
 			}
+			// Gone from the list, and the selector picks anew. Still in the
+			// list but turned down is another thing: the selector would then
+			// hand the slot to whichever server stands where this one stood,
+			// and nobody would have chosen that. The slot stays as it is, and
+			// the reason is said.
+			for _, u := range res.Unusable {
+				if u.Key == importKey {
+					return config.Profile{}, "", fmt.Errorf("сервер слота «%s» в подписке есть, но использовать его нельзя (%w) — слот оставлен как был; выберите другой сервер или дождитесь, когда подписку исправят", u.Remark, u.Why)
+				}
+			}
 		}
 		p, err := Pick(res.Profiles, selector)
 		if err != nil {

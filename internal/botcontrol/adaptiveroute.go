@@ -32,6 +32,10 @@ import (
 // than faking a full addons.Addon and mutating the real, shared,
 // process-global addons registry just to exercise adaptiveRouteOn's
 // refusal path.
+// SusaninConfigured is susaninConfiguredFn for the CLI's own `transport
+// adaptive on`, which used to print a warning where the bot refuses.
+func SusaninConfigured(ctx context.Context) bool { return susaninConfiguredFn(ctx) }
+
 var susaninConfiguredFn = func(ctx context.Context) bool {
 	a, ok := addons.Find("susanin")
 	if !ok {
@@ -44,8 +48,8 @@ var susaninConfiguredFn = func(ctx context.Context) bool {
 // adaptiveRouteLAN mirrors cmd/keenetic-xray/adaptiveroute.go's own
 // unexported helper of the same name: resolves the LAN interface (real
 // kernel device name) and client subnet (cfg.AdaptiveRoute.LANSubnet
-// verbatim if set, else a /24 derived from the router's own detected LAN
-// IP). Duplicated rather than shared -- that command lives in package
+// verbatim if set, else the network of the router's own detected LAN IP,
+// keenetic.LANSubnet). Duplicated rather than shared -- that command lives in package
 // main, so its helpers aren't importable from here. Keep the two in
 // sync if the derivation logic ever changes.
 func adaptiveRouteLAN(ctx context.Context, cfg *config.Config) (iface string, subnet *net.IPNet, err error) {
@@ -68,8 +72,7 @@ func adaptiveRouteLAN(ctx context.Context, cfg *config.Config) (iface string, su
 	if v4 == nil {
 		return "", nil, fmt.Errorf("LAN IP %q: не IPv4", ip)
 	}
-	mask := net.CIDRMask(24, 32)
-	return iface, &net.IPNet{IP: v4.Mask(mask), Mask: mask}, nil
+	return iface, keenetic.LANSubnet(v4), nil
 }
 
 // The parts of the adrt_show answer that the bot's screen looks for
@@ -340,7 +343,7 @@ func (h *RouterHandler) adaptiveRouteOff(ctx context.Context) (string, error) {
 	// read it from disk, and would put back what is taken out below.
 	adaptive, names := h.Config.AdaptiveRoute.Enabled, h.Config.L7SNI.Enabled
 	h.Config.AdaptiveRoute.Enabled, h.Config.L7SNI.Enabled = false, false
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		h.Config.AdaptiveRoute.Enabled, h.Config.L7SNI.Enabled = adaptive, names
 		return "", err
 	}
@@ -431,7 +434,7 @@ func (h *RouterHandler) adaptiveRouteSetTTL(args []string) (string, error) {
 		return "", fmt.Errorf("часы должны быть положительным целым числом, получено %q", args[0])
 	}
 	h.Config.AdaptiveRoute.OKTTLHours = hours
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("TTL подтверждённых адресов: %dч", hours), nil
@@ -468,11 +471,12 @@ func (h *RouterHandler) adaptiveRouteSetBlockThreshold(args []string) (string, e
 		n = -1
 	}
 	h.Config.AdaptiveRoute.BlockThreshold = n
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	if n < 0 {
-		return "укрупнение блоков отключено — в туннель будут попадать только точные подтверждённые адреса", nil
+		return "укрупнение блоков отключено — в туннель будут попадать только точные подтверждённые адреса. " +
+			"Сети, которые уже добавлены, остаются до конца своего срока (до получаса); убрать их сразу — «🧹 Очистить список»", nil
 	}
 	return fmt.Sprintf("порог укрупнения блока: %d адресов", n), nil
 }
@@ -484,7 +488,7 @@ func (h *RouterHandler) adaptiveRouteSetCheck(args []string) (string, error) {
 		return "", fmt.Errorf("usage: adrt_check <on|off>")
 	}
 	h.Config.AdaptiveRoute.DisableDirectCheck = args[0] == "off"
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	return h.Config.AdaptiveRoute.DirectCheckRU(), nil
@@ -504,7 +508,7 @@ func (h *RouterHandler) adaptiveRouteNames(args []string) (string, error) {
 		return "", fmt.Errorf("usage: adrt_names [on|off]")
 	}
 	h.Config.AdaptiveRoute.DisableNames = args[0] == "off"
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	return h.Config.AdaptiveRoute.NamesRU(), nil
@@ -553,7 +557,7 @@ func (h *RouterHandler) adaptiveRouteSetKnownRangeWidth(args []string) (string, 
 		return "", fmt.Errorf("ширина должна быть числом от 1 до 32 (длина префикса сети), получено %q", args[0])
 	}
 	h.Config.AdaptiveRoute.KnownRangeMaxWidthBits = n
-	if err := h.Config.Save(h.ConfigPath); err != nil {
+	if err := h.saveConfig(); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("потолок расширения блока: /%d (шире не расширит, даже если сработает укрупнение)", n), nil

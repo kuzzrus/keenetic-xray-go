@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,6 +65,39 @@ func TestWatchPostUpdate_Healthy(t *testing.T) {
 	}
 	if _, present := selfupdate.ReadMarker(path); present {
 		t.Error("marker should be cleared once the daemon is confirmed up")
+	}
+}
+
+// "Update" pressed again while the version that has just come up is being
+// noted -- that asks the network, and may take a while: the marker of the new
+// update is not cleared away with the old one's.
+func TestWatchPostUpdate_LeavesTheMarkerOfAnUpdateBegunMeanwhile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "self-update.json")
+	first := selfupdate.Marker{PrevVersion: "0.26.6", IPKURL: "https://h/x.ipk", Arch: "aarch64-3.10", StartedAt: time.Now().Add(-time.Minute).Truncate(time.Second)}
+	second := selfupdate.Marker{PrevVersion: "0.26.7", IPKURL: "https://h/y.ipk", Arch: "aarch64-3.10", StartedAt: time.Now().Truncate(time.Second)}
+	writeMarker := func(m selfupdate.Marker) {
+		t.Helper()
+		if err := selfupdate.WriteMarker(path, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeMarker(first)
+
+	origArch, origSums := packageArch, releaseChecksums
+	packageArch = func() (string, error) { return "aarch64-3.10", nil }
+	releaseChecksums = func(context.Context, string) ([]byte, error) {
+		writeMarker(second) // the second press, while the sums are on their way
+		return nil, errors.New("no network")
+	}
+	t.Cleanup(func() { packageArch, releaseChecksums = origArch, origSums })
+
+	out := make(chan botcontrol.Event, 1)
+	watchPostUpdate(context.Background(), fixedState(failover.StateActivePrimary), probeOK, path, out, func(string, ...any) {})
+	if ev, ok := drainOne(t, out); !ok || !strings.Contains(ev.Text, "✅") {
+		t.Errorf("want a ✅ confirmation event, got %+v ok=%v", ev, ok)
+	}
+	if got, present := selfupdate.ReadMarker(path); !present || got.PrevVersion != "0.26.7" {
+		t.Errorf("the marker = %+v (there: %v), want the second update's left where it is", got, present)
 	}
 }
 
@@ -234,6 +268,39 @@ func TestWatchPostUpdate_StaleMarkerTidiedSilently(t *testing.T) {
 	}
 }
 
+// The marker of an update is the only note of the version before it on a router
+// whose version before kept no other. Too old to be watched, it is tidied away,
+// but not what it says about the way back: the version that runs now has not
+// been seen working.
+func TestWatchPostUpdate_StaleMarkerLeavesTheWayBack(t *testing.T) {
+	origArch := packageArch
+	packageArch = func() (string, error) { return "", errors.New("not a router") } // so that nothing is noted of this build
+	t.Cleanup(func() { packageArch = origArch })
+
+	path := filepath.Join(t.TempDir(), "self-update.json")
+	began := time.Now().Add(-30 * time.Minute).Truncate(time.Second)
+	stale := selfupdate.Marker{PrevVersion: "0.26.6", IPKURL: "https://h/x.ipk", Arch: "aarch64-3.10", SHA256: "feed", StartedAt: began}
+	_ = selfupdate.WriteMarker(path, stale)
+	out := make(chan botcontrol.Event, 1)
+	watchPostUpdate(context.Background(), fixedState(failover.StateCooldown), probeFail, path, out, func(string, ...any) {})
+
+	if _, present := selfupdate.ReadMarker(path); present {
+		t.Error("stale marker should be cleared")
+	}
+	g, ok := selfupdate.ReadGood(selfupdate.GoodPath(path))
+	if !ok || g.Version != "0.26.6" || g.IPKURL != stale.IPKURL || g.Arch != stale.Arch || g.SHA256 != "feed" {
+		t.Fatalf("the way back = %+v ok=%v, want what the marker was leaving", g, ok)
+	}
+
+	// One that is noted already is not replaced by what an old marker says.
+	_ = selfupdate.WriteMarker(path, selfupdate.Marker{PrevVersion: "0.1.0", IPKURL: "https://h/older.ipk", Arch: "aarch64-3.10", StartedAt: began})
+	out = make(chan botcontrol.Event, 1)
+	watchPostUpdate(context.Background(), fixedState(failover.StateCooldown), probeFail, path, out, func(string, ...any) {})
+	if g, _ := selfupdate.ReadGood(selfupdate.GoodPath(path)); g.Version != "0.26.6" {
+		t.Errorf("the way back = %+v, want the one that was noted left alone", g)
+	}
+}
+
 // stubWatchdog replaces decideWatchdog's view of the system: alive and
 // busy answer successive calls from the given sequences (the last value
 // repeats), and the confirmation pause is recorded instead of slept.
@@ -323,5 +390,35 @@ func TestDecideWatchdog(t *testing.T) {
 				t.Errorf("paused to confirm = %v, want %v", *slept, c.wantPaused)
 			}
 		})
+	}
+}
+
+// The way back that an old marker was leaving is written down before the
+// marker is tidied away. Where it cannot be -- a flash that is full -- the
+// marker is the only note of it, and stays for the next start.
+func TestWatchPostUpdate_StaleMarkerStaysWhenTheWayBackCannotBeNoted(t *testing.T) {
+	origArch := packageArch
+	packageArch = func() (string, error) { return "", errors.New("not a router") }
+	t.Cleanup(func() { packageArch = origArch })
+
+	path := filepath.Join(t.TempDir(), "self-update.json")
+	// A directory where the note would go: it can be neither read nor written.
+	if err := os.Mkdir(selfupdate.GoodPath(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	began := time.Now().Add(-30 * time.Minute).Truncate(time.Second)
+	stale := selfupdate.Marker{PrevVersion: "0.26.6", IPKURL: "https://h/x.ipk", Arch: "aarch64-3.10", SHA256: "feed", StartedAt: began}
+	_ = selfupdate.WriteMarker(path, stale)
+
+	var logged []string
+	out := make(chan botcontrol.Event, 1)
+	watchPostUpdate(context.Background(), fixedState(failover.StateCooldown), probeFail, path, out, func(format string, a ...any) {
+		logged = append(logged, fmt.Sprintf(format, a...))
+	})
+	if m, present := selfupdate.ReadMarker(path); !present || m.PrevVersion != "0.26.6" {
+		t.Errorf("the marker: %+v, there %v; want it kept, it is the only way back", m, present)
+	}
+	if !strings.Contains(strings.Join(logged, "\n"), "путь отката на 0.26.6") {
+		t.Errorf("nothing said about it: %q", logged)
 	}
 }

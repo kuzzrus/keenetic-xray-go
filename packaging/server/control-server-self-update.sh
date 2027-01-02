@@ -15,8 +15,10 @@
 set -u
 
 REQ=/var/lib/keenetic-xray-control-server/update.request
-# The override is for test-install.sh.
-INSTALLER="${KEENETIC_XRAY_CS_INSTALLER:-https://raw.githubusercontent.com/kuzzrus/keenetic-xray-go/main/server-install.sh}"
+REPO="kuzzrus/keenetic-xray-go"
+# The two overrides are for test-install.sh.
+INSTALLER="${KEENETIC_XRAY_CS_INSTALLER:-}"
+RELEASE="${KEENETIC_XRAY_CS_RELEASE:-https://api.github.com/repos/${REPO}/releases/latest}"
 CONFIG=/etc/keenetic-xray-control-server/config.json
 
 # Clear the trigger first so the .path unit re-arms and a later button
@@ -36,12 +38,33 @@ else
     fetch() { wget -q -T 180 -O "$2" "$1"; }
 fi
 
+# The installer that runs here as root is the one the latest release was cut
+# from, fetched by that release's tag, and it is told to install that release.
+# It used to come from `main`, which a commit reaches with no tag, no draft
+# and none of a release's tests -- and brought units that could be of another
+# version than the binary they start.
+#
+# release_installer <file> -- the address of that installer into $INSTALLER,
+# its release into the installer's own KEENETIC_XRAY_CS_RELEASE.
+release_installer() {
+    fetch "$RELEASE" "$1" || return 1
+    tag="$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "$1" | head -n 1)"
+    case "$tag" in
+        "" | *[!0-9.v]* | [!v]*)
+            echo "control-server-self-update: no release tag in the answer of $RELEASE" >&2
+            return 1
+            ;;
+    esac
+    INSTALLER="https://raw.githubusercontent.com/${REPO}/${tag}/server-install.sh"
+    export KEENETIC_XRAY_CS_RELEASE="https://api.github.com/repos/${REPO}/releases/tags/${tag}"
+}
+
 # Download-then-run, not `fetch ... | sh`: a pipeline's exit status is the
 # *last* command's -- a fetch failure that produces no output would leave
 # `sh` running an empty script and exiting 0, masking the real failure
 # just as it did on the router agent's own self-update before the same
 # fix there (internal/botcontrol/commands.go's selfUpdate).
-if TMP="$(mktemp)" && fetch "$INSTALLER" "$TMP"; then
+if TMP="$(mktemp)" && { [ -n "$INSTALLER" ] || release_installer "$TMP"; } && fetch "$INSTALLER" "$TMP"; then
     sh "$TMP"
     rc=$?
 else

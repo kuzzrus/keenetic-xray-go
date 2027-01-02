@@ -101,4 +101,23 @@ func TestRedactURL(t *testing.T) {
 	if got := RedactURL("https://panel.example.com/sub/TOKEN?a=b"); got != "https://panel.example.com/<redacted>" {
 		t.Errorf("got %q", got)
 	}
+	// Who signs in is as much a secret as the path: as it was typed, and as
+	// net/http writes it into the error of a request.
+	for _, u := range []string{"https://user:pa55@panel.example.com/sub/TOKEN", "https://user:***@panel.example.com/sub/TOKEN", "https://user:pa55@panel.example.com#TOKEN"} {
+		if got := RedactURL(u); got != "https://panel.example.com/<redacted>" {
+			t.Errorf("RedactURL(%q) = %q", u, got)
+		}
+	}
+	// With no host there is nothing to keep: what follows is what is hidden,
+	// and it used to be given back whole.
+	for u, want := range map[string]string{
+		"https://user:pa55@/sub/TOKEN": "https://<redacted>",
+		"https:///sub/TOKEN":           "https://<redacted>",
+		"https://":                     "https://",
+		"":                             "",
+	} {
+		if got := RedactURL(u); got != want {
+			t.Errorf("RedactURL(%q) = %q, want %q", u, got, want)
+		}
+	}
 }

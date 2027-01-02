@@ -111,10 +111,19 @@ func promoteTest(cfg *Config, state *State, f directConn, now time.Time, reason 
 	i := protoIndex(f.L4Proto == 17)
 	state.Test[i].add(f.Dst, now, cfg.TestTTL)
 	state.Watch[i].remove(f.Dst)
-	helped := state.doubts[f.Dst].helped
-	// Two lost SYNs are no better than one, see ClrFast.
-	again := !helped.IsZero() && reason != ReasonFirstSYN
-	d := doubt{begun: now, unsure: !sure, helped: helped, again: again}
+	last := state.doubts[f.Dst]
+	// Two lost SYNs are no better than one, see ClrFast. And a connection that
+	// was there before the tunnel answered is not the client trying again: its
+	// conntrack entry could not be deleted (State.tear), or it is another one
+	// caught in the same stall, and it goes on asking into the same silence
+	// when the probation is over. That is the first time still.
+	//
+	// "Before the tunnel answered" is before its first answer of that
+	// probation, not its last: what was opened through the tunnel then may go
+	// on answering for as long as a download takes (stillHelps), and every
+	// connection the client tried directly meanwhile would be older than that.
+	again := !last.helped.IsZero() && reason != ReasonFirstSYN && f.first.After(last.answer)
+	d := doubt{begun: now, unsure: !sure, helped: last.helped, answer: last.answer, again: again}
 	if cfg.WANAddr != "" && f.RDst == cfg.WANAddr { // or it says nothing about the direct path
 		d.name = sureName(cfg, f)
 	}
@@ -295,7 +304,17 @@ func lateStall(cfg *Config, state *State, c directConn, now time.Time) []Action 
 	if c.due(cfg, now).Before(ends.Add(-cfg.WatchRetryBelow)) || c.abandoned(cfg, now) || excludedSite(cfg, c) {
 		return nil
 	}
-	return promoteTest(cfg, state, c, now, ReasonLateStall, state.witnessed(cfg, c))
+	// A QUIC connection that falls silent is the weakest of all this: servers
+	// drop such a connection whenever they like, and the one check that could
+	// clear the address cannot, because a TCP connection of ours that works
+	// says nothing about QUIC (check.disproved). A site that nothing was wrong
+	// with, whose QUIC kept quiet for five seconds once, stayed in the tunnel
+	// for the six hours of a confirmation. So it is never sure, witness or
+	// none: the tunnel has to help on two probations in a row (State.doubted),
+	// as after an outage. A filter that really drops the QUIC of a site does
+	// it again the next time the browser tries.
+	sure := state.witnessed(cfg, c) && c.L4Proto == 6
+	return promoteTest(cfg, state, c, now, ReasonLateStall, sure)
 }
 
 // ClrJudge decides what became of the addresses in the redirect set: whether
@@ -522,7 +541,10 @@ func ClrBlockPromote(cfg *Config, state *State, now time.Time) []Action {
 				continue
 			}
 			counts[block]++
-			if _, seen := sample[block]; !seen {
+			// The same one every time: a map hands them out in no order, and
+			// where a known range ends inside the block, which range it got
+			// widened to used to be a matter of chance.
+			if first, seen := sample[block]; !seen || addr < first {
 				sample[block] = addr
 			}
 		}

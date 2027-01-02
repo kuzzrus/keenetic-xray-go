@@ -12,6 +12,10 @@ type FlowKey struct {
 	SPort, DPort uint16
 }
 
+// maxPending is how many unfinished ClientHellos a Reassembler holds, the same
+// as there may be QUIC first flights waiting: 4 MiB of 16 KiB records at most.
+const maxPending = 256
+
 type reassembly struct {
 	buf      []byte // buf[:filled] is the contiguous prefix received so far
 	filled   int
@@ -61,12 +65,20 @@ func NewReassembler(maxAge time.Duration, maxSize int) *Reassembler {
 // full record length from TLSRecordLen. Replaces any prior incomplete
 // buffer for the same key -- a fresh ClientHello attempt (e.g. after a
 // retransmit-triggered reconnect) supersedes whatever was there.
+//
+// No more than maxPending of them are held at a time: each is up to maxSize
+// bytes, kept for up to maxAge, and any LAN client can open as many flows as
+// it likes and never finish the hello. A flow that finds no room is not
+// recognized by SNI, like one that fails to reassemble.
 func (r *Reassembler) Start(key FlowKey, seq uint32, data []byte, want int) {
 	if want <= 0 || want > r.maxSize || len(data) > want {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if _, again := r.flows[key]; !again && len(r.flows) >= maxPending {
+		return
+	}
 	buf := make([]byte, want)
 	n := copy(buf, data)
 	r.flows[key] = &reassembly{buf: buf, filled: n, want: want, startSeq: seq, lastSeen: time.Now()}

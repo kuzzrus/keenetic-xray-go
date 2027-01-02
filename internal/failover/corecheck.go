@@ -21,13 +21,15 @@ var smallRAM = meminfo.Small
 var validateCore = xrayctl.ValidateConfigData
 
 // productionConfig renders the config the production instance runs profile
-// with. listen is the host of the socks/http inbounds ("" = loopback) and
-// sidecarSOCKS the naive sidecar's port, 0 when profile needs none.
+// with. listen is the host of the inbound that Keenetic's Proxy interface
+// connects to ("" = loopback, like the other one always) and sidecarSOCKS the
+// naive sidecar's port, 0 when profile needs none.
 func productionConfig(cfg *config.Config, profile config.Profile, listen string, tun *config.TunInboundOptions, sidecarSOCKS int) ([]byte, error) {
 	return config.GenerateXrayConfig(config.XrayConfigOptions{
 		SOCKSPort:    cfg.Failover.SOCKSPort,
 		HTTPPort:     cfg.Failover.HTTPPort,
 		ListenHost:   listen,
+		LANPort:      cfg.Proxy0Port(),
 		Outbound:     profile,
 		XHTTPMode:    cfg.XHTTPMode,
 		WG:           wgInboundOpts(cfg),

@@ -137,11 +137,16 @@ switch to primary, or another server as primary, ends it.
 
 ## What this project deliberately does not do
 
-- **No geoip/geosite routing data.** Outbound selection is just
-  primary-vs-backup; there's no domain/IP-based split-tunneling. Routing
-  all LAN traffic through the local proxy port is Keenetic's own
-  Policy-Based Routing feature, configured separately in the router's
-  web UI -- this project never touches `iptables`/TPROXY.
+- **No geoip/geosite routing data in xray.** Outbound selection there is
+  just primary-vs-backup. Which traffic reaches the local proxy port at
+  all is decided outside xray: by Keenetic's own Policy-Based Routing and
+  route lists (`internal/keenetic`), and, when adaptive routing is on, by
+  this project's own rules -- an `ipset` of addresses that did not work
+  directly and the `iptables` nat/filter rules that redirect TCP to them
+  into the transparent inbound and refuse QUIC (`internal/adaptiveroute`;
+  the MSS clamp in `internal/keenetic/mss.go` is one more rule of ours).
+  So the project does split traffic by address and does write `iptables`
+  rules; it does not use TPROXY.
 - **No query IPC.** `status`/`doctor` read `config.json` directly; they
   report saved configuration, not live daemon state (uptime, current
   role, transition history). The bot-control agent doesn't need this

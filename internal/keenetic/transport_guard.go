@@ -156,42 +156,59 @@ func CheckInterfaceUnused(ctx context.Context, iface string, lists []DesiredRout
 	return checkRouting(rc, iface)
 }
 
-// ClearUnusedWGTransport is the guarded off command. Explicit package
-// removal has its own cleanup path. Never remove an unmarked interface.
-func ClearUnusedWGTransport(ctx context.Context, configured string, lists []DesiredRoute, susanin string) error {
+// A failed save or a restored config can leave a marked interface on
+// the router even when the transport is disabled. In that case callers
+// pass an empty configured name. Only a live marker authorizes removal.
+func unusedManagedInterface(ctx context.Context, prefix, marker, configured string, lists []DesiredRoute) (string, error) {
 	rc, err := transportConfig(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
-	used, ours := parseIfaces(rc, "Wireguard", WGIfaceMarker)
+	used, ours := parseIfaces(rc, prefix, marker)
 	if configured != "" && (ours != "" && configured != ours || used[configured] && ours == "") {
-		return fmt.Errorf("не удалось подтвердить, что %s принадлежит keenetic-xray. Отключение отменено", configured)
+		return "", fmt.Errorf("не удалось подтвердить, что %s принадлежит keenetic-xray. Отключение отменено", configured)
 	}
 	iface := ours
 	if iface == "" {
 		iface = configured
 	}
 	if iface == "" {
-		return nil
+		return "", nil
 	}
-	if !wgIfaceNameOK(iface) {
-		return fmt.Errorf("неверное имя интерфейса WG")
+	if !strings.HasPrefix(iface, prefix) || !(wgIfaceNameOK(iface) || tunIfaceNameOK(iface)) {
+		return "", fmt.Errorf("неверное имя интерфейса %s", prefix)
 	}
 	if err := checkLists(iface, lists); err != nil {
-		return err
+		return "", err
 	}
 	if err := checkRouting(rc, iface); err != nil {
-		return err
+		return "", err
 	}
-	egress := iface
-	if susanin != "" && susanin != iface {
-		egress, err = InterfaceOSName(ctx, iface)
-		if err != nil {
-			return fmt.Errorf("не удалось проверить, использует ли Susanin %s. Отключение отменено", iface)
-		}
+	return ours, nil
+}
+
+// ClearUnusedWGTransport removes only the interface inspected above.
+func ClearUnusedWGTransport(ctx context.Context, configured string, lists []DesiredRoute) (string, error) {
+	iface, err := unusedManagedInterface(ctx, "Wireguard", WGIfaceMarker, configured, lists)
+	if err != nil || iface == "" {
+		return "", err
 	}
-	if susanin != "" && susanin == egress {
-		return fmt.Errorf("%s используется Susanin. Сначала смените выходной интерфейс", iface)
+	return iface, removeWGInterface(ctx, iface)
+}
+
+// ClearUnusedTunTransport rechecks the marker and routes after the wait
+// for Xray. A held device is not an orphan, even if the config says off.
+func ClearUnusedTunTransport(ctx context.Context, configured string, lists []DesiredRoute) (string, error) {
+	iface, err := unusedManagedInterface(ctx, "OpkgTun", TunIfaceMarker, configured, lists)
+	if err != nil || iface == "" {
+		return "", err
 	}
-	return removeWGInterface(ctx, ours)
+	link, err := TunLinkState(ctx, iface)
+	if err != nil || link.Link == "" {
+		return "", fmt.Errorf("не удалось проверить состояние %s. Интерфейс сохранён", iface)
+	}
+	if link.CarrierUp() {
+		return "", fmt.Errorf("%s ещё используется. Повторите отключение после остановки входа TUN", iface)
+	}
+	return iface, removeTunInterface(ctx, iface)
 }

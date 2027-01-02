@@ -227,12 +227,12 @@ func TestTelegramBot_AdaptiveScreenOneButton(t *testing.T) {
 func TestTelegramBot_AdaptiveScreenAfterARefusal(t *testing.T) {
 	fake, store, msgID := adaptiveBot(t, 3*time.Second)
 	seen := answerCommands(t, store, "home", []Result{
-		{Err: "аддон susanin настроен"},
+		{Err: "не удалось установить ipset"},
 		{Output: adaptiveShowOff},
 	})
 	fake.pushCallback(1, msgID, "act:adrt_on:home")
 	text := fake.waitForEditContaining(t, 3*time.Second, "⛔ Выключена.")
-	if !strings.HasPrefix(text, "⚠️ аддон susanin настроен") {
+	if !strings.HasPrefix(text, "⚠️ не удалось установить ipset") {
 		t.Errorf("the reason should head the screen:\n%s", text)
 	}
 	if !fake.lastEdit(t).hasButton("act:adrt_on:home") {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"time"
 
-	"github.com/kuzzrus/keenetic-xray-go/internal/addons"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/failover"
 	"github.com/kuzzrus/keenetic-xray-go/internal/install"
@@ -74,7 +73,6 @@ func reconcileOnce(ctx context.Context, d *failover.Daemon, logf func(string, ..
 	reconcileWGTransport(ctx, d, cfg, logf)
 	reconcileTunTransport(ctx, d, cfg, logf)
 	reconcileDNS(ctx, cfg, logf)
-	reconcileSusanin(ctx, logf)
 	reconcileWatchdog(logf)
 }
 
@@ -112,27 +110,6 @@ func reconcileWatchdog(logf func(string, ...any)) {
 		return
 	}
 	logf("watchdog: cron reinstalled and running again")
-}
-
-// reconcileSusanin gets susanin running again if the operator has it
-// installed but it's currently either stopped or never got its first
-// egress configure (see addons.EnsureSusaninRunning) -- unlike the other
-// reconcile steps this needs no cfg: susanin's own state lives entirely in
-// its own susanin.conf, addons deliberately have no *config.Config access
-// (see internal/addons/susanin.go), so addons.EnsureSusaninRunning reads
-// that state itself and no-ops when susanin isn't installed or is already
-// up and running.
-func reconcileSusanin(ctx context.Context, logf func(string, ...any)) {
-	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	acted, err := addons.EnsureSusaninRunning(cctx)
-	if err != nil {
-		logf("susanin: reconcile failed: %v", err)
-		return
-	}
-	if acted {
-		logf("susanin: was unconfigured or stopped, self-healed")
-	}
 }
 
 // reconcileProxy0 keeps the Proxy interface's two router-side pieces in

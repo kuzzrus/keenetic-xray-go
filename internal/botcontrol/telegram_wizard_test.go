@@ -361,7 +361,7 @@ func TestTelegramBot_TransportScreen_ProtocolAndInterface(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	// "✏️ Интерфейс Keenetic" -> one-step wizard -> proxy0_config with ["", "Proxy1"].
+	// An interface move must reach only an agent with the dependency guard.
 	fake.pushCallback(1, msgID, "ptif:r1")
 	waitSent(t, fake, 3*time.Second, "Интерфейс Keenetic")
 	fake.push(1, "proxy 1") // not a valid single token
@@ -370,8 +370,8 @@ func TestTelegramBot_TransportScreen_ProtocolAndInterface(t *testing.T) {
 	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if cmd, _ := store.Dequeue("r1"); cmd != nil {
-			if cmd.Action != ActionProxy0Config || len(cmd.Args) != 2 || cmd.Args[0] != "" || cmd.Args[1] != "Proxy1" {
-				t.Errorf("dequeued = %q %v, want proxy0_config [ Proxy1]", cmd.Action, cmd.Args)
+			if cmd.Action != ActionProxy0Move || len(cmd.Args) != 2 || cmd.Args[0] != "" || cmd.Args[1] != "Proxy1" {
+				t.Errorf("dequeued = %q %v, want proxy0_config_checked [ Proxy1]", cmd.Action, cmd.Args)
 			}
 			store.RecordResult("r1", Result{CommandID: cmd.ID, Output: "proxy0: socks5 через Proxy1"})
 			break

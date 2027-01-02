@@ -213,7 +213,7 @@ func wgTransportScreenText(id string) string {
 		"Интерфейс берётся первый свободный (Wireguard4…), метка `keenetic-xray-wg` — " +
 		"твои ручные WG-туннели не трогаются. У интерфейса свой MTU 1280 и встроенный клампинг MSS, " +
 		"так что видео здесь не залипает.\n\n" +
-		"Сначала сними с WG маршруты и политики и проверь выход Susanin. Состояние — 📊 Показать."
+		"Сначала сними с WG маршруты и политики. Состояние — 📊 Показать."
 }
 
 func wgTransportScreenKB(id string) inlineKeyboard {

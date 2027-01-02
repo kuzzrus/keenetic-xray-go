@@ -15,7 +15,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/kuzzrus/keenetic-xray-go/internal/addons"
 	"github.com/kuzzrus/keenetic-xray-go/internal/applog"
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
 	"github.com/kuzzrus/keenetic-xray-go/internal/depscan"
@@ -560,7 +559,7 @@ func (h *RouterHandler) handle(ctx context.Context, cmd Command) (string, error)
 		return h.proxy0Set(ctx)
 	case ActionProxy0Off, "proxy0_off":
 		return h.proxy0Off(ctx)
-	case ActionProxy0Config:
+	case ActionProxy0Config, ActionProxy0Move:
 		return h.proxy0Config(ctx, cmd.Args)
 	case ActionSetMSS:
 		return h.setMSS(ctx, cmd.Args)
@@ -1364,12 +1363,20 @@ func (h *RouterHandler) proxy0Config(ctx context.Context, args []string) (string
 	}
 
 	old := h.Config.Proxy0
+	next := old
 	if proto != "" {
-		h.Config.Proxy0.Protocol = proto
+		next.Protocol = proto
 	}
 	if iface != "" {
-		h.Config.Proxy0.Interface = iface
+		next.Interface = iface
 	}
+	moving := old.Enabled && old.IfaceName() != next.IfaceName()
+	if moving {
+		if err := keenetic.CheckInterfaceUnused(ctx, old.IfaceName(), botDesiredRoutes(h.Config.Routing)); err != nil {
+			return "", err
+		}
+	}
+	h.Config.Proxy0 = next
 	if h.Config.Proxy0Port() == 0 {
 		name := h.Config.Proxy0.ProtoName()
 		h.Config.Proxy0 = old
@@ -1386,7 +1393,7 @@ func (h *RouterHandler) proxy0Config(ctx context.Context, args []string) (string
 		return summary + "\nсохранено — применится при включении proxy0", nil
 	}
 
-	if h.Config.Proxy0.Interface != old.Interface && keenetic.Available() {
+	if moving && keenetic.Available() {
 		if err := keenetic.DisableProxy0(ctx, old.Interface); err != nil {
 			summary += fmt.Sprintf("\n⚠️ прежний интерфейс %s не опущен: %v", old.IfaceName(), err)
 		}
@@ -1517,11 +1524,19 @@ func (h *RouterHandler) wgTransportOn(ctx context.Context) (string, error) {
 // xray without the inbound. Keys stay in config for a fast re-enable.
 func (h *RouterHandler) wgTransportOff(ctx context.Context) (string, error) {
 	w := &h.Config.WGTransport
-	if !w.Enabled {
-		return "WG-транспорт уже выключен", nil
+	configured := ""
+	if w.Enabled {
+		configured = w.Iface
 	}
-	if err := keenetic.ClearUnusedWGTransport(ctx, w.Iface, botDesiredRoutes(h.Config.Routing), addons.SusaninEgress()); err != nil {
+	removed, err := keenetic.ClearUnusedWGTransport(ctx, configured, botDesiredRoutes(h.Config.Routing))
+	if err != nil {
 		return "", err
+	}
+	if !w.Enabled {
+		if removed != "" {
+			return "WG-транспорт выключен. Удалён оставшийся интерфейс " + removed, nil
+		}
+		return "WG-транспорт уже выключен", nil
 	}
 	w.Enabled = false
 	if err := h.saveConfig(); err != nil {
@@ -1607,11 +1622,19 @@ func (h *RouterHandler) tunTransportOn(ctx context.Context) (string, error) {
 // is released so the next `on` picks the lowest free one again.
 func (h *RouterHandler) tunTransportOff(ctx context.Context) (string, error) {
 	prev := h.Config.TunTransport
+	lists := botDesiredRoutes(h.Config.Routing)
 	if !prev.Enabled {
+		removed, err := keenetic.ClearUnusedTunTransport(ctx, "", lists)
+		if err != nil {
+			return "", err
+		}
+		if removed != "" {
+			return "TUN-транспорт выключен. Удалён оставшийся интерфейс " + removed, nil
+		}
 		return "TUN-транспорт уже выключен", nil
 	}
 	iface := prev.Iface
-	if err := keenetic.CheckInterfaceUnused(ctx, iface, botDesiredRoutes(h.Config.Routing)); err != nil {
+	if err := keenetic.CheckInterfaceUnused(ctx, iface, lists); err != nil {
 		return "", err
 	}
 	h.Config.TunTransport.Enabled = false
@@ -1621,13 +1644,9 @@ func (h *RouterHandler) tunTransportOff(ctx context.Context) (string, error) {
 		return "", err
 	}
 	h.rebindXray(ctx)
-	if keenetic.Available() {
-		if iface != "" {
-			keenetic.WaitTunCarrierGone(ctx, iface, 20*time.Second)
-		}
-		if err := keenetic.ClearTunTransport(ctx); err != nil {
-			return "", err
-		}
+	keenetic.WaitTunCarrierGone(ctx, iface, 20*time.Second)
+	if _, err := keenetic.ClearUnusedTunTransport(ctx, iface, lists); err != nil {
+		return "", fmt.Errorf("TUN выключен, но интерфейс не снят. %w", err)
 	}
 	return "TUN-транспорт выключен", nil
 }

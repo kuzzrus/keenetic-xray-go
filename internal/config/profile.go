@@ -813,12 +813,8 @@ func ValidRCIToken(s string) bool {
 	return true
 }
 
-// AdaptiveRouteConfig is Susanin Phase 2: native per-IP adaptive routing
-// (internal/classifier's conntrack-based detector feeding an iptables
-// REDIRECT rule, internal/adaptiveroute) riding whatever vless/naive
-// profile is already the live egress -- no second daemon, no DNS-routing
-// conflict, unlike the Phase 1 `susanin` addon this replaces for anyone
-// who turns it on. See docs/HANDOFF-susanin.md.
+// AdaptiveRouteConfig controls native per-IP routing through the live
+// outbound. The conntrack classifier feeds the REDIRECT rule.
 type AdaptiveRouteConfig struct {
 	Enabled bool `json:"enabled"`
 	Port    int  `json:"port,omitempty"` // xray dokodemo-door inbound port; 0 -> DefaultAdaptiveRoutePort
@@ -1326,11 +1322,7 @@ type Config struct {
 	// from ndmc; writes and other reads still use ndmc. Off by default.
 	RCI RCIConfig `json:"rci,omitempty"`
 
-	// AdaptiveRoute is Susanin Phase 2 -- see AdaptiveRouteConfig's own
-	// doc comment. Off by default; mutually exclusive with the Phase 1
-	// `susanin` addon (internal/addons), not enforced here (that addon
-	// is opkg-managed, outside this package's reach) but documented at
-	// both surfaces.
+	// AdaptiveRoute enables the built-in classifier. Off by default.
 	AdaptiveRoute AdaptiveRouteConfig `json:"adaptive_route,omitempty"`
 
 	// L7SNI is L7 hostname detection -- see L7SNIConfig's own doc

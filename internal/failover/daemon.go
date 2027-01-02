@@ -601,7 +601,7 @@ func wgInboundOpts(cfg *config.Config) *config.WGInboundOptions {
 }
 
 // transparentInboundOpts returns the dokodemo-door inbound opts when
-// Susanin Phase 2 adaptive routing (cfg.AdaptiveRoute) is on, nil
+// native adaptive routing (cfg.AdaptiveRoute) is on, nil
 // otherwise. Never set for the isolated pretest instance, same as WG.
 func transparentInboundOpts(cfg *config.Config) *config.TransparentOptions {
 	if !cfg.AdaptiveRoute.Enabled {

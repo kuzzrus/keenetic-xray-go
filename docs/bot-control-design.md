@@ -378,17 +378,22 @@ also `/watchdog <router> show|enable|disable|log` as text commands.
 - The WG buttons also appear directly on this screen. The server sends
   `wg_off_checked` so an older agent cannot perform an unchecked removal.
   New agents check both this command and legacy `wg_off` against configured
-  lists, the router's routes and policies, and Susanin's egress.
+  lists, the router's routes and connection policies.
   The same version check protects explicit Proxy and TUN shutdowns
   (`proxy0_off_checked`, `tun_off_checked`). Their route and policy checks
-  run before changing the router or the saved config.
+  run before changing the router or the saved config. A repeated WG or
+  TUN shutdown checks for a leftover marked interface even when disabled.
+  It removes only an unused interface owned by this application. If an
+  agent does not recognize a protected command, the bot asks the operator
+  to update it and does not send an unchecked command.
 - `Proxy → SOCKS5` / `Proxy → HTTP` (`ptpr:<id>:<proto>`) select an enabled
   inbound for the Keenetic Proxy interface. Applied via `proxy0_config`
   (`args = [proto, ""]`).
 - `✏️ Интерфейс Keenetic` (`ptif:`) -- a one-step wizard (`wizProxyIface`)
   for the interface name (`Proxy0` default, or `Proxy1`, `Proxy2`, …),
-  validated by `config.ValidProxyIface`. Applied via `proxy0_config`
-  (`args = ["", iface]`).
+  validated by `config.ValidProxyIface`. Applied via `proxy0_config_checked`
+  (`args = ["", iface]`). Moving an active Proxy first checks that the
+  old interface can safely be brought down.
 
 `proxy0_config` saves the change and, if Proxy0 is already on, re-points
 it immediately -- bringing the previous interface down first when that

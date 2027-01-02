@@ -159,6 +159,71 @@ func TestRouterHandler_TransportDependencyGuard(t *testing.T) {
 	}
 }
 
+func TestRouterHandler_Proxy0MoveGuard(t *testing.T) {
+	for _, tc := range []struct{ name, rc, want string }{
+		{"default list", "interface Proxy0\n    up\n", "work"},
+		{"policy", "interface Proxy0\n    up\nip policy Policy1\n    permit global Proxy0 order 0\n", "политике"},
+		{"unknown", "", "отменено"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transportRouter(t, tc.rc)
+			cfg := config.Default()
+			cfg.Proxy0.Enabled, cfg.Proxy0.Interface = true, ""
+			if tc.name == "default list" {
+				cfg.Routing.Lists = []config.RouteList{{Name: "work", Entries: []string{"example.org"}}}
+			}
+			h := RouterHandler{Config: cfg, ConfigPath: filepath.Join(t.TempDir(), "c.json")}
+			before := cfg.Proxy0
+			for _, action := range []string{ActionProxy0Move, ActionProxy0Config} {
+				_, err := h.Handle(t.Context(), Command{Action: action, Args: []string{"http", "Proxy1"}})
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("%s: %v", action, err)
+				}
+				if _, err := os.Stat(h.ConfigPath); !os.IsNotExist(err) || cfg.Proxy0 != before {
+					t.Fatal("blocked move changed the config")
+				}
+			}
+		})
+	}
+}
+
+func TestRouterHandler_OrphanTransport(t *testing.T) {
+	for _, tc := range []struct{ action, iface, marker string }{
+		{ActionTunTransportOff, "OpkgTun3", keenetic.TunIfaceMarker},
+		{ActionWGTransportOff, "Wireguard3", keenetic.WGIfaceMarker},
+	} {
+		t.Run(tc.action, func(t *testing.T) {
+			transportRouter(t, "interface "+tc.iface+"\n    description "+tc.marker+"\n")
+			cfg := config.Default()
+			cfg.Routing.Lists = []config.RouteList{{Name: "work", Interface: tc.iface, Entries: []string{"example.org"}}}
+			h := RouterHandler{Config: cfg, ConfigPath: filepath.Join(t.TempDir(), "c.json")}
+			if _, err := h.Handle(t.Context(), Command{Action: tc.action}); err == nil || !strings.Contains(err.Error(), "work") {
+				t.Fatalf("orphaned interface in use: %v", err)
+			}
+			if _, err := os.Stat(h.ConfigPath); !os.IsNotExist(err) {
+				t.Fatal("orphan check rewrote config")
+			}
+		})
+	}
+}
+
+func TestTransportAnswer(t *testing.T) {
+	raw := &Result{Err: "unknown action \"wg_off_checked\""}
+	for _, action := range []string{ActionSetInbound, ActionProxy0Off, ActionProxy0Move, ActionWGTransportOff, ActionTunTransportOff} {
+		cmd := sentCommand{action: action}
+		if got := transportAnswer(cmd, raw); got == raw || !strings.Contains(got.Err, "Обновите агент") || strings.Contains(got.Err, "unknown action") {
+			t.Errorf("%s: %v", action, got)
+		}
+		refused := &Result{Err: "используется списком"}
+		if transportAnswer(cmd, refused) != refused {
+			t.Fatal("changed the router's refusal")
+		}
+	}
+	if transportAnswer(sentCommand{action: ActionStatus}, raw) != raw || !strings.Contains(raw.Err, "unknown action") {
+		t.Fatal("unrelated result changed")
+	}
+}
+
 func TestRouterHandler_UnreadableConfigProtectsTransports(t *testing.T) {
 	availableRouter(t) // returns no running-config
 	cfg := config.Default()

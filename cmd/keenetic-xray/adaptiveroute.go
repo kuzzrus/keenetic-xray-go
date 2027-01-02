@@ -166,7 +166,7 @@ var adaptiveRouteFailedOpen atomic.Bool
 const adaptiveRouteOpTimeout = 5 * time.Second
 
 // transportAdaptive is `keenetic-xray transport adaptive {show|on|off|flush|
-// list|excluded|exclude|include|check|names}` -- Susanin Phase 2's native per-IP
+// list|excluded|exclude|include|check|names}` -- native per-IP
 // adaptive routing (see docs/HANDOFF-susanin.md): a conntrack classifier
 // (internal/classifier) feeding an iptables REDIRECT rule
 // (internal/adaptiveroute) into xray's dokodemo-door inbound, riding
@@ -207,11 +207,6 @@ func transportAdaptive(cfg *config.Config, args []string) error {
 }
 
 func adaptiveRouteOn(cfg *config.Config) error {
-	// The bot has always refused this; here it was a line of warning after the
-	// fact. Two redirects of the same connections into two places.
-	if botcontrol.SusaninConfigured(context.Background()) {
-		return errors.New("аддон susanin настроен — сначала отключите его (keenetic-xray addon remove susanin): оба делают одно и то же разными правилами и мешают друг другу")
-	}
 	if !keenetic.Available() {
 		return fmt.Errorf("ndmc не найден — адаптивная маршрутизация работает только на роутере Keenetic")
 	}
@@ -274,7 +269,6 @@ func switchAdaptiveOn(cfg *config.Config, lan string, in *bufio.Reader) error {
 		return err
 	}
 	fmt.Printf("адаптивная маршрутизация включена: %s, xray слушает :%d%s\n", lan, cfg.AdaptiveRoute.EffectivePort(), notes)
-	fmt.Println("⚠️ параллельно с аддоном susanin не запускать — тот же смысл, конфликтующий дата-плейн")
 	if restart {
 		fmt.Println("узнавать сайты по имени (L7 SNI) роутер начнёт после перезапуска демона")
 		if !offerDaemonRestart(in) && signalDaemonReload() {
@@ -471,7 +465,7 @@ func (l *lanSeen) String() string {
 	return strings.Join(names, ", ")
 }
 
-// applyAdaptiveRouteAtStartup brings up Susanin Phase 2's dataplane
+// applyAdaptiveRouteAtStartup brings up the adaptive dataplane
 // (ipset + REDIRECT) when the daemon starts, same best-effort pattern as
 // applyProxy0AtStartup/applyWGTransportAtStartup. The classifier itself
 // starts separately (adaptiveRouteClassifyLoop) -- this is only the
@@ -512,7 +506,7 @@ func applyAdaptiveRouteAtStartup(cfg *config.Config, logf func(string, ...any)) 
 	logf("adaptive-route: %s -> xray :%d", iface, cfg.AdaptiveRoute.EffectivePort())
 }
 
-// adaptiveRouteClassifyLoop runs Susanin Phase 2's classifier
+// adaptiveRouteClassifyLoop runs the adaptive classifier
 // continuously while cfg.AdaptiveRoute.Enabled: scans conntrack, runs
 // FAST/SOFT/JUDGE plus block-promotion (internal/classifier -- pure
 // logic), and carries out whatever Actions come back via

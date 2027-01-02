@@ -14,7 +14,7 @@ import (
 
 // The router's own tunnel -- the production xray's active local proxy --
 // is internal/netfetch's last way out for this binary's downloads:
-// xray-core, naive and susanin updates, presets, the RU range list,
+// xray-core and naive updates, presets, the RU range list,
 // subscriptions, the rollback .ipk. The port is read from the config on
 // every use, since a bot action can change it; on a first install no
 // xray runs yet, and that step just fails fast. cmdDaemon points Logf at

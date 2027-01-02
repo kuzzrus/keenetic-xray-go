@@ -545,12 +545,12 @@ func TestRouterHandler_WGTransport_WithoutNdmc(t *testing.T) {
 		t.Errorf("wg_show output = %q", out)
 	}
 
-	// Already off is harmless. Active WG requires a successful dependency check.
+	// Even a disabled transport may have left a marked interface.
 	if _, err := h.Handle(context.Background(), Command{Action: ActionWGTransportOn}); err == nil {
 		t.Error("wg_on should error without ndmc")
 	}
-	if _, err := h.Handle(context.Background(), Command{Action: ActionWGTransportOff}); err != nil {
-		t.Fatalf("wg_off: %v", err)
+	if _, err := h.Handle(context.Background(), Command{Action: ActionWGTransportOff}); err == nil {
+		t.Fatal("wg_off skipped the check for an orphaned interface")
 	}
 	h.Config.WGTransport.Enabled = true
 	for _, action := range []string{ActionWGTransportOff, "wg_off"} {
@@ -812,24 +812,6 @@ func TestRouterHandler_AdaptiveRouteSetCheck(t *testing.T) {
 		if _, err := h.Handle(context.Background(), Command{Action: ActionAdaptiveRouteSetCheck, Args: args}); err == nil {
 			t.Errorf("adrt_check with args=%v should have errored", args)
 		}
-	}
-}
-
-func TestRouterHandler_AdaptiveRouteOn_RefusesWhenSusaninConfigured(t *testing.T) {
-	orig := susaninConfiguredFn
-	t.Cleanup(func() { susaninConfiguredFn = orig })
-	susaninConfiguredFn = func(context.Context) bool { return true }
-
-	h := &RouterHandler{Config: config.Default(), ConfigPath: filepath.Join(t.TempDir(), "c.json")}
-	_, err := h.Handle(context.Background(), Command{Action: ActionAdaptiveRouteOn})
-	if err == nil {
-		t.Fatal("adrt_on should refuse when susanin is configured")
-	}
-	if !strings.Contains(err.Error(), "susanin") {
-		t.Errorf("error = %v, want it to mention susanin", err)
-	}
-	if h.Config.AdaptiveRoute.Enabled {
-		t.Error("adrt_on must not have enabled adaptive routing")
 	}
 }
 

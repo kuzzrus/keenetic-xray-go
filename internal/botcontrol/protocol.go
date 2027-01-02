@@ -40,6 +40,9 @@ const (
 	// and, if Proxy0 is already on, re-points it (bringing the old
 	// interface down first when that changed).
 	ActionProxy0Config = "proxy0_config"
+	// A move lowers the old interface. Never send it to an agent that
+	// does not check the old interface's routes and policies.
+	ActionProxy0Move = "proxy0_config_checked"
 	// ActionSetMSS: args[0] = "auto" | "off" | a 1200..1452 decimal. Sets
 	// Proxy0.MSSClamp and, while Proxy0 is on, (re)installs the
 	// forwarded-TCP MSS-clamp rule -- the PMTU black-hole fix that keeps
@@ -97,12 +100,12 @@ const (
 	ActionTunTransportShow = "tun_show"        // no args
 	ActionTunTransportOn   = "tun_on"          // no args -- checks the xray core, creates/reconciles the interface
 	ActionTunTransportOff  = "tun_off_checked" // check routes before releasing the interface
-	// Adaptive routing (Susanin Phase 2): a conntrack classifier feeding
+	// Adaptive routing: a conntrack classifier feeding
 	// an iptables REDIRECT rule into xray's dokodemo-door inbound, riding
 	// whatever profile is already the live egress. See
 	// cmd/keenetic-xray/adaptiveroute.go and internal/adaptiveroute.
 	ActionAdaptiveRouteShow   = "adrt_show"  // no args
-	ActionAdaptiveRouteOn     = "adrt_on"    // no args -- checks/installs ipset+conntrack, refuses if susanin (Phase 1) is configured; turns L7 SNI on too where the firmware can do it (agents before v0.32.136: adaptive routing alone) and sets everything as recommended (since v0.32.138)
+	ActionAdaptiveRouteOn     = "adrt_on"    // no args -- checks/installs ipset+conntrack; turns L7 SNI on too where the firmware can do it (agents before v0.32.136: adaptive routing alone) and sets everything as recommended (since v0.32.138)
 	ActionAdaptiveRouteOff    = "adrt_off"   // no args -- clears the REDIRECT rule and the redirect ipset, turns L7 SNI off too (same note)
 	ActionAdaptiveRouteFlush  = "adrt_flush" // no args -- clears the ipset + classifier's persisted state, restarts the daemon (see that method's own doc comment for why a bare ipset flush alone made things worse, not better)
 	ActionAdaptiveRouteSetTTL = "adrt_ttl"   // args[0] = whole hours (e.g. "12") -- applies live within one classify tick, no restart

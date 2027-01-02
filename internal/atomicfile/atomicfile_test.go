@@ -1,6 +1,7 @@
 package atomicfile
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -76,5 +77,58 @@ func TestWrite_AFailureLeavesNothingBehind(t *testing.T) {
 	}
 	if err := Write(filepath.Join(dir, "no", "such", "dir", "f"), []byte("x"), 0o600); err == nil {
 		t.Error("a directory that is not there: no error")
+	}
+}
+
+// A file that is only renamed has its name on the disk before its data. Replace
+// syncs the data while the old file is still the one under the name.
+func TestReplace_SyncsTheFileBeforeItTakesTheName(t *testing.T) {
+	dir := t.TempDir()
+	path, tmp := filepath.Join(dir, "xray"), filepath.Join(dir, "xray.1.tmp")
+	for name, data := range map[string]string{path: "old", tmp: "the new core"} {
+		if err := os.WriteFile(name, []byte(data), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orig := fsync
+	defer func() { fsync = orig }()
+	var synced []string
+	fsync = func(f *os.File) error {
+		data, _ := os.ReadFile(f.Name())
+		under, _ := os.ReadFile(path)
+		synced = append(synced, filepath.Base(f.Name())+" = "+string(data)+", the name holds "+string(under))
+		return orig(f)
+	}
+	if err := Replace(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+	if want := "xray.1.tmp = the new core, the name holds old"; len(synced) != 1 || synced[0] != want {
+		t.Errorf("synced %q, want [%q]", synced, want)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "the new core" {
+		t.Errorf("content %q, %v, want the new file", got, err)
+	}
+	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
+		t.Errorf("the temporary file is still there (stat: %v)", err)
+	}
+}
+
+// What could not be synced is not known to be whole, and does not take the name.
+func TestReplace_AFileThatCannotBeSyncedStaysOut(t *testing.T) {
+	dir := t.TempDir()
+	path, tmp := filepath.Join(dir, "xray"), filepath.Join(dir, "xray.1.tmp")
+	for name, data := range map[string]string{path: "old", tmp: "the new core"} {
+		if err := os.WriteFile(name, []byte(data), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orig := fsync
+	defer func() { fsync = orig }()
+	fsync = func(*os.File) error { return errors.New("input/output error") }
+	if err := Replace(tmp, path); err == nil {
+		t.Error("no error for a file that could not be synced")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "old" {
+		t.Errorf("content %q, %v, want the old file", got, err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 // Write replaces path with data at mode perm the way config.Save replaces
@@ -29,13 +30,47 @@ func Write(path string, data []byte, perm os.FileMode) error {
 		tmp.Close()
 		return fmt.Errorf("chmod %s: %w", tmpName, err)
 	}
-	if err := tmp.Sync(); err != nil {
+	if err := fsync(tmp); err != nil {
 		tmp.Close()
 		return fmt.Errorf("fsync %s: %w", tmpName, err)
 	}
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("closing %s: %w", tmpName, err)
 	}
+	return rename(tmpName, path)
+}
+
+// Replace puts tmp, a file that was written next to path, in its place with the
+// same promise as Write: after a power loss path holds what it held before or
+// all of tmp. A file that is only renamed has its name on the disk before its
+// data, and what the flash then holds under that name is empty or cut short --
+// for a program, one that does not start.
+func Replace(tmp, path string) error {
+	// Read-only is enough to sync a file, and leaves no descriptor that could
+	// write to a program which is about to be run. Windows syncs only what it
+	// could write to.
+	flag := os.O_RDONLY
+	if runtime.GOOS == "windows" {
+		flag = os.O_RDWR
+	}
+	f, err := os.OpenFile(tmp, flag, 0)
+	if err != nil {
+		return err
+	}
+	err = fsync(f)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return fmt.Errorf("fsync %s: %w", tmp, err)
+	}
+	return rename(tmp, path)
+}
+
+// fsync is a variable for the tests.
+var fsync = func(f *os.File) error { return f.Sync() }
+
+func rename(tmpName, path string) error {
 	if err := os.Rename(tmpName, path); err != nil {
 		return fmt.Errorf("replacing %s: %w", path, err)
 	}

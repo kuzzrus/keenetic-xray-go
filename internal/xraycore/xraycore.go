@@ -28,6 +28,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kuzzrus/keenetic-xray-go/internal/atomicfile"
 	"github.com/kuzzrus/keenetic-xray-go/internal/diskspace"
 	"github.com/kuzzrus/keenetic-xray-go/internal/meminfo"
 	"github.com/kuzzrus/keenetic-xray-go/internal/netfetch"
@@ -591,10 +592,7 @@ func installVendored(ctx context.Context, opts Options, dest string, smoke func(
 			return fmt.Errorf("ran out of time before replacing the core, the installed one stays: %w", err)
 		}
 	}
-	if err := os.Rename(tmp, dest); err != nil {
-		return err
-	}
-	return nil
+	return atomicfile.Replace(tmp, dest)
 }
 
 // staleDownload is how long a download next to the core can be somebody's: the

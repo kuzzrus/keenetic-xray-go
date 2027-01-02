@@ -28,9 +28,13 @@ var validateCore = xrayctl.ValidateConfigData
 // connects to ("" = loopback, like the other one always) and sidecarSOCKS the
 // naive sidecar's port, 0 when profile needs none.
 func productionConfig(cfg *config.Config, profile config.Profile, listen string, tun *config.TunInboundOptions, sidecarSOCKS int) ([]byte, error) {
+	// LANPort == 0 otherwise exposes every remaining inbound on ListenHost.
+	if cfg.Proxy0Port() == 0 {
+		listen = ""
+	}
 	return config.GenerateXrayConfig(config.XrayConfigOptions{
-		SOCKSPort:    cfg.Failover.SOCKSPort,
-		HTTPPort:     cfg.Failover.HTTPPort,
+		SOCKSPort:    cfg.Failover.SOCKSInbound(),
+		HTTPPort:     cfg.Failover.HTTPInbound(),
 		ListenHost:   listen,
 		LANPort:      cfg.Proxy0Port(),
 		Outbound:     profile,

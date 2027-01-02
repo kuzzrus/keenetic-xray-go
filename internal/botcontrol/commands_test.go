@@ -196,7 +196,8 @@ func TestRouterHandler_UnknownAction(t *testing.T) {
 
 // newTestDaemon builds a failover.Daemon backed by the re-exec'd test
 // binary as a stand-in xray process (see TestMain), started via Run in a
-// background goroutine. Returns the daemon and a cleanup func.
+// background goroutine. Wait for the child to exit before go test removes
+// the executable. On Windows a running child keeps the test binary locked.
 func newTestDaemon(t *testing.T) *failover.Daemon {
 	t.Helper()
 	dir := t.TempDir()
@@ -215,8 +216,16 @@ func newTestDaemon(t *testing.T) *failover.Daemon {
 	d := failover.NewDaemon(paths, cfg)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go func() { _ = d.Run(ctx) }()
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+			t.Error("test daemon did not stop")
+		}
+	})
+	go func() { defer close(done); _ = d.Run(ctx) }()
 
 	// Give Run a moment to reach its select loop before returning --
 	// State/ForceSwitch would otherwise just block until it does anyway,
@@ -2053,9 +2062,9 @@ func TestRouterHandler_Diag(t *testing.T) {
 // TestSelfUpdateFetch_Ladder: the chain downloads install.sh as is, then
 // over IPv4 with a small TLS ClientHello, then through the router's own
 // tunnel -- and hands install.sh that tunnel for its own fetches. With no
-// SOCKS port, the tunnel step and the env are left out.
+// local proxy, the tunnel step and the env are left out.
 func TestSelfUpdateFetch_Ladder(t *testing.T) {
-	fetch, env := selfUpdateFetch("https://example.invalid/install.sh", "/tmp/x.sh", 1080, "")
+	fetch, env := selfUpdateFetch("https://example.invalid/install.sh", "/tmp/x.sh", config.Default().Failover.LocalProxy(), "")
 	for _, want := range []string{
 		"curl -fsSL --connect-timeout 10 --max-time 60 https://example.invalid/install.sh -o /tmp/x.sh",
 		"-4 --curves X25519 https://example.invalid/install.sh",
@@ -2077,9 +2086,15 @@ func TestSelfUpdateFetch_Ladder(t *testing.T) {
 		}
 	}
 
-	fetch, env = selfUpdateFetch("https://example.invalid/install.sh", "/tmp/x.sh", 0, "")
+	f := config.Default().Failover
+	f.SOCKSDisabled = true
+	fetch, env = selfUpdateFetch("https://example.invalid/install.sh", "/tmp/x.sh", f.LocalProxy(), "")
+	if !strings.Contains(fetch, "--proxy http://127.0.0.1:1081 ") || strings.Contains(fetch, "socks5") || env != "KEENETIC_XRAY_FETCH_PROXY=http://127.0.0.1:1081 " {
+		t.Errorf("HTTP-only: fetch %q, env %q", fetch, env)
+	}
+	fetch, env = selfUpdateFetch("https://example.invalid/install.sh", "/tmp/x.sh", nil, "")
 	if strings.Contains(fetch, "--proxy") || env != "" || strings.Count(fetch, " || ") != 1 {
-		t.Errorf("without a SOCKS port: fetch %q, env %q", fetch, env)
+		t.Errorf("without a proxy: fetch %q, env %q", fetch, env)
 	}
 }
 

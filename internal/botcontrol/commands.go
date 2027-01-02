@@ -649,6 +649,8 @@ func (h *RouterHandler) handle(ctx context.Context, cmd Command) (string, error)
 		return h.daemonLog(cmd.Args)
 	case ActionSetPorts:
 		return h.setPorts(ctx, cmd.Args)
+	case ActionSetInbound:
+		return h.setInbound(ctx, cmd.Args)
 	case ActionRoutesList:
 		return h.routesListText(), nil
 	case ActionRoutesShow:
@@ -756,13 +758,8 @@ func (h *RouterHandler) status(ctx context.Context) string {
 		fmt.Fprintln(&b, warning)
 	}
 
-	// xray listens on both local inbounds at once; show each with its
-	// state so a Proxy0 pointed at the "wrong" one is obvious.
-	fmt.Fprintf(&b, "xray: %s", portState(h.Config.Failover.SOCKSPort, "socks5"))
-	if hp := h.Config.Failover.HTTPPort; hp != 0 {
-		fmt.Fprintf(&b, ", %s", portState(hp, "http"))
-	}
-	b.WriteByte('\n')
+	fmt.Fprintf(&b, "xray: %s, %s\n", portState(h.Config.Failover.SOCKSInbound(), "socks5"),
+		portState(h.Config.Failover.HTTPInbound(), "http"))
 
 	// Router -> xray transports. Proxy0 and the WG transport can both be
 	// on at once, so render whichever are configured.
@@ -945,8 +942,11 @@ func (h *RouterHandler) doctor(ctx context.Context) string {
 		}
 	}
 
-	sp := h.Config.Failover.SOCKSPort
-	check(portListening(sp), fmt.Sprintf("xray слушает :%d", sp))
+	for _, port := range []int{h.Config.Failover.SOCKSInbound(), h.Config.Failover.HTTPInbound()} {
+		if port > 0 {
+			check(portListening(port), fmt.Sprintf("xray слушает :%d", port))
+		}
+	}
 
 	if h.Config.Proxy0.Enabled && keenetic.Available() {
 		host, port, ok, err := keenetic.Proxy0Upstream(ctx, h.Config.Proxy0.Interface)
@@ -1010,6 +1010,9 @@ func (h *RouterHandler) roleRemark(role failover.Role) string {
 // portState renders "слушает :PORT (label)" or "НЕ слушает :PORT (label) ⚠️"
 // for one of xray's local inbounds.
 func portState(port int, label string) string {
+	if port == 0 {
+		return label + " выкл"
+	}
 	if portListening(port) {
 		return fmt.Sprintf("слушает :%d (%s)", port, label)
 	}
@@ -1218,12 +1221,12 @@ func (h *RouterHandler) rebindXray(ctx context.Context) bool {
 	// h.Config is this handler's own independently-loaded copy (CFG-01 --
 	// see its own doc comment), so this is a real field-by-field copy
 	// into the daemon's separate object, refreshing the two fields only
-	// computed at startup (realActions.socks, Machine's tunable counts)
+	// computed at startup (realActions.proxy, Machine's tunable counts)
 	// in addition to re-applying the current live role, unlike a bare
 	// ForceSwitch. Matters here specifically because a bot action can
 	// change the SOCKS/HTTP port (setPorts) or a failover tunable
 	// (setFailoverTunable used to skip this and restart the whole
-	// daemon instead) -- either would otherwise leave realActions.socks
+	// daemon instead) -- either would otherwise leave realActions.proxy
 	// stale, so future health-check probes would dial the *old* port.
 	//
 	// Asked once. A Snapshot used to go first, to see that the daemon is
@@ -1261,7 +1264,7 @@ func (h *RouterHandler) proxy0Show(ctx context.Context) string {
 		on = "вкл"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "proxy0: %s\n", on)
+	fmt.Fprintf(&b, "proxy0: %s (%s, %s)\n%s\n", on, h.Config.Proxy0.IfaceName(), h.Config.Proxy0.ProtoName(), inboundSummary(h.Config.Failover))
 	if !keenetic.Available() {
 		b.WriteString("ndmc недоступен (не роутер Keenetic?)")
 		return b.String()
@@ -1283,6 +1286,9 @@ func (h *RouterHandler) proxy0Show(ctx context.Context) string {
 }
 
 func (h *RouterHandler) proxy0Set(ctx context.Context) (string, error) {
+	if h.Config.Proxy0Port() == 0 {
+		return "", fmt.Errorf("сначала включите вход %s", strings.ToUpper(h.Config.Proxy0.ProtoName()))
+	}
 	if !keenetic.Available() {
 		return "", fmt.Errorf("ndmc не найден -- работает только на роутере Keenetic")
 	}
@@ -1326,8 +1332,7 @@ func (h *RouterHandler) proxy0Off(ctx context.Context) (string, error) {
 
 // proxy0Config changes which local protocol (socks5/http) and which
 // Keenetic Proxy interface (Proxy0, Proxy1, ...) the daemon points at
-// the local inbound. Both xray inbounds always listen regardless -- this
-// only moves the Keenetic side. args[0]=protocol, args[1]=interface;
+// the local inbound. args[0]=protocol, args[1]=interface;
 // an empty string in either position keeps the current value. When
 // Proxy0 is already on the change is applied immediately (the previous
 // interface is brought down first if it changed); otherwise it's just
@@ -1356,7 +1361,13 @@ func (h *RouterHandler) proxy0Config(ctx context.Context, args []string) (string
 	if iface != "" {
 		h.Config.Proxy0.Interface = iface
 	}
+	if h.Config.Proxy0Port() == 0 {
+		name := h.Config.Proxy0.ProtoName()
+		h.Config.Proxy0 = old
+		return "", fmt.Errorf("сначала включите вход %s", strings.ToUpper(name))
+	}
 	if err := h.saveConfig(); err != nil {
+		h.Config.Proxy0 = old
 		return "", err
 	}
 
@@ -1739,13 +1750,70 @@ func (h *RouterHandler) daemonLog(args []string) (string, error) {
 	return out, nil
 }
 
-// setPorts changes the local SOCKS/HTTP inbound ports (config.Failover
-// .SOCKSPort/HTTPPort) and applies live via rebindXray -- which, since
-// ReloadConfig refreshes realActions.socks, is what makes this safe:
-// without that refresh a changed SOCKS port would leave future
-// health-check probes dialing the *old* one. Same validation as the
-// setup wizard's own port prompt (internal/config doesn't enforce this
-// itself, since 0 is a legitimate "inbound disabled" value elsewhere).
+func inboundSummary(f config.FailoverConfig) string {
+	state := func(disabled bool) string {
+		if disabled {
+			return "выкл"
+		}
+		return "вкл"
+	}
+	return fmt.Sprintf("SOCKS5 %s (:%d) · HTTP %s (:%d)", state(f.SOCKSDisabled), f.SOCKSPort, state(f.HTTPDisabled), f.HTTPPort)
+}
+
+// setInbound uses explicit states so that a repeated Telegram callback is safe.
+func (h *RouterHandler) setInbound(ctx context.Context, args []string) (string, error) {
+	if len(args) != 2 || (args[1] != "on" && args[1] != "off") {
+		return "", fmt.Errorf("usage: set_inbound <socks5|http> <on|off>")
+	}
+	f, p := &h.Config.Failover, h.Config.Proxy0
+	disabled, port, other := &f.SOCKSDisabled, f.SOCKSPort, "HTTP"
+	switch args[0] {
+	case "http":
+		disabled, port, other = &f.HTTPDisabled, f.HTTPPort, "SOCKS5"
+	case "socks5":
+	default:
+		return "", fmt.Errorf("укажите socks5 или http")
+	}
+	off := args[1] == "off"
+	if *disabled == off {
+		return inboundSummary(*f), nil
+	}
+	if off {
+		if f.SOCKSDisabled || f.HTTPDisabled {
+			return "", fmt.Errorf("для проверок связи нужен хотя бы один вход. Сначала включите %s", other)
+		}
+		if p.Enabled && p.ProtoName() == args[0] {
+			return "", fmt.Errorf("%s использует этот вход. Сначала выберите «Proxy → %s»", p.IfaceName(), other)
+		}
+		// The router may be wired by hand, or the last change of
+		// protocol may have been saved without reaching Keenetic.
+		if keenetic.Available() {
+			_, upstream, ok, err := keenetic.Proxy0Upstream(ctx, p.Interface)
+			if err != nil {
+				return "", fmt.Errorf("не удалось проверить %s: %w", p.IfaceName(), err)
+			}
+			if ok && upstream == port {
+				layer, err := keenetic.ProxyIPLayer(ctx, p.Interface)
+				if err != nil || layer != "disabled" && layer != "down" {
+					return "", fmt.Errorf("%s настроен на порт %d. Сначала переключите интерфейс на %s", p.IfaceName(), port, other)
+				}
+			}
+		}
+	}
+	*disabled = off
+	if err := h.saveConfig(); err != nil {
+		*disabled = !off
+		return "", err
+	}
+	msg := inboundSummary(*f)
+	if !h.rebindXray(ctx) {
+		msg += "\nНастройки сохранены. Для применения запустите или перезапустите демон."
+	}
+	return msg, nil
+}
+
+// setPorts changes the saved numbers without enabling a disabled inbound.
+// ReloadConfig also refreshes the endpoint used for live probes.
 //
 // If Proxy0 is already enabled, also re-points its Keenetic-side
 // upstream binding (proxy0Set, which recomputes Config.Proxy0Port --
@@ -1786,6 +1854,9 @@ func (h *RouterHandler) setPorts(ctx context.Context, args []string) (string, er
 	h.rebindXray(ctx)
 
 	msg := fmt.Sprintf("SOCKS: %d, HTTP: %d", socksPort, httpPort)
+	if h.Config.Failover.SOCKSDisabled || h.Config.Failover.HTTPDisabled {
+		msg = inboundSummary(h.Config.Failover)
+	}
 	if h.Config.Proxy0.Enabled {
 		if _, err := h.proxy0Set(ctx); err != nil {
 			return msg + fmt.Sprintf(" (⚠️ proxy0 не перенастроен: %v — выполните proxy0 on ещё раз)", err), nil
@@ -1931,7 +2002,7 @@ func (h *RouterHandler) selfUpdate(ctx context.Context) (string, error) {
 	if _, err := exec.LookPath("curl"); err != nil {
 		self, _ = selfExe()
 	}
-	fetch, fetchEnv := selfUpdateFetch(url, tmpScript, h.Config.Failover.SOCKSPort, self)
+	fetch, fetchEnv := selfUpdateFetch(url, tmpScript, h.Config.Failover.LocalProxy(), self)
 	if tag != "" {
 		// The release this install.sh is of is the one it installs.
 		fetchEnv += "KEENETIC_XRAY_RELEASE_TAG=" + tag + " "
@@ -2026,14 +2097,14 @@ func (h *RouterHandler) latestRelease(ctx context.Context) (string, error) {
 
 // selfUpdateFetch is the self-update chain's download of install.sh, as
 // a shell list: as is, then IPv4 with a small TLS ClientHello, then --
-// when the production xray's SOCKS port is known -- through the router's
+// when a production xray inbound is available -- through the router's
 // own tunnel. The same ladder as install.sh's own fetch() and
 // internal/netfetch. env hands install.sh that tunnel for its own
 // downloads (KEENETIC_XRAY_FETCH_PROXY), prefixed to its `sh`.
 //
 // self, when set, is this program, and downloads it all by itself: on a router
 // whose owner has removed curl to save 3 MB of flash. install.sh does the same.
-func selfUpdateFetch(url, dest string, socksPort int, self string) (fetch, env string) {
+func selfUpdateFetch(url, dest string, endpoint *url.URL, self string) (fetch, env string) {
 	if self != "" {
 		return "'" + self + "' internal fetch " + url + " -o " + dest, ""
 	}
@@ -2041,8 +2112,8 @@ func selfUpdateFetch(url, dest string, socksPort int, self string) (fetch, env s
 		return "curl -fsSL --connect-timeout 10 --max-time 60 " + extra + url + " -o " + dest
 	}
 	steps := []string{try(""), try("-4 --curves X25519 ")}
-	if socksPort > 0 {
-		proxy := fmt.Sprintf("socks5h://127.0.0.1:%d", socksPort)
+	if endpoint != nil {
+		proxy := endpoint.String()
 		steps = append(steps, try("--proxy "+proxy+" "))
 		env = "KEENETIC_XRAY_FETCH_PROXY=" + proxy + " "
 	}

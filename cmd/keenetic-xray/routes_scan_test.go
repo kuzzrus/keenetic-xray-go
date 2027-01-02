@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -18,10 +19,10 @@ import (
 func fakeScan(t *testing.T, res *depscan.Result, err error) *[]string {
 	t.Helper()
 	var asked []string
-	oldFn, oldSOCKS, oldRanges := scanManyFn, netfetch.TunnelSOCKS, loadRussianRanges
-	t.Cleanup(func() { scanManyFn, netfetch.TunnelSOCKS, loadRussianRanges = oldFn, oldSOCKS, oldRanges })
+	oldFn, oldSOCKS, oldRanges := scanManyFn, netfetch.TunnelProxy, loadRussianRanges
+	t.Cleanup(func() { scanManyFn, netfetch.TunnelProxy, loadRussianRanges = oldFn, oldSOCKS, oldRanges })
 	loadRussianRanges = func() {} // the global table is not the test's to fill
-	netfetch.TunnelSOCKS = func() string { return "127.0.0.1:1" }
+	netfetch.TunnelProxy = func() *url.URL { return &url.URL{Scheme: "socks5h", Host: "127.0.0.1:1"} }
 	scanManyFn = func(_ context.Context, seeds []string, _ depscan.Options, _ depscan.ScanFunc) (*depscan.Result, error) {
 		asked = append(asked, seeds...)
 		return res, err
@@ -137,7 +138,7 @@ func TestCmdRoutes_Scan_NoTunnelAndScanFailure(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "не открылась") {
 		t.Errorf("scan failure: err = %v", err)
 	}
-	netfetch.TunnelSOCKS = func() string { return "" } // restored by fakeScan's cleanup
+	netfetch.TunnelProxy = func() *url.URL { return nil } // restored by fakeScan's cleanup
 	if err := run([]string{"routes", "scan", "example.com"}); err == nil || !strings.Contains(err.Error(), "туннель не работает") {
 		t.Errorf("no tunnel: err = %v", err)
 	}

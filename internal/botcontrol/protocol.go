@@ -65,6 +65,7 @@ const (
 	ActionWatchdogLog     = "watchdog_log" // restart events only, not routine ticks -- see internal/install.SetWatchdogCron
 	ActionDaemonLog       = "daemon_log"   // args[0] optional line count (default 200) -- tail of the daemon's own log file
 	ActionSetPorts        = "set_ports"    // args[0]=SOCKS port, args[1]=HTTP port (both as decimal strings)
+	ActionSetInbound      = "set_inbound"  // args: socks5|http, on|off
 	// DNS-based routes (KeeneticOS 5.0+): named lists of domains/subnets
 	// routed through Proxy0. See internal/keenetic.ApplyRoutes.
 	ActionRoutesList       = "routes_list"     // no args

@@ -227,6 +227,31 @@ func TestConfigValidate_ProfileIndicesOutOfRange(t *testing.T) {
 	}
 }
 
+func TestConfigValidate_DisabledInbounds(t *testing.T) {
+	c := Default()
+	if err := c.Validate(); err != nil || c.Failover.LocalProxy().String() != "socks5h://127.0.0.1:1080" || c.Failover.HTTPInbound() != 1081 {
+		t.Fatalf("defaults: %+v, %v", c.Failover, err)
+	}
+	c.Failover.SOCKSDisabled = true
+	if c.Proxy0Port() != 0 || c.Validate() == nil {
+		t.Fatal("managed Proxy0 points to disabled SOCKS5")
+	}
+	c.Proxy0.Protocol = "http"
+	if err := c.Validate(); err != nil || c.Proxy0Port() != 1081 {
+		t.Fatalf("HTTP only: %v", err)
+	}
+	c.Failover.HTTPDisabled = true
+	c.Proxy0.Enabled = false
+	if c.Validate() == nil || c.Failover.LocalProxy() != nil {
+		t.Fatal("no local proxy left")
+	}
+	c.Failover.SOCKSDisabled = false
+	c.Proxy0.Enabled = true
+	if c.Validate() == nil {
+		t.Fatal("managed Proxy0 points to disabled HTTP")
+	}
+}
+
 func TestConfigValidate_PortsOutOfRange(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

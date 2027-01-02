@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,13 +22,13 @@ func over(t *testing.T, handler func(way string, w http.ResponseWriter, r *http.
 		handler(r.Header.Get("X-Way"), w, r)
 	}))
 	t.Cleanup(srv.Close)
-	d, s, v, ts, lf, wl, sl := direct, smallHello, viaSOCKS, TunnelSOCKS, Logf, wayLimit, stallLimit
+	d, s, v, ts, lf, wl, sl := direct, smallHello, viaProxy, TunnelProxy, Logf, wayLimit, stallLimit
 	t.Cleanup(func() {
-		direct, smallHello, viaSOCKS, TunnelSOCKS, Logf, wayLimit, stallLimit = d, s, v, ts, lf, wl, sl
+		direct, smallHello, viaProxy, TunnelProxy, Logf, wayLimit, stallLimit = d, s, v, ts, lf, wl, sl
 	})
 	direct, smallHello = named("direct"), named("small")
-	viaSOCKS = func(string) http.RoundTripper { return named("tunnel") }
-	TunnelSOCKS = func() string { return "127.0.0.1:1080" }
+	viaProxy = func(*url.URL) http.RoundTripper { return named("tunnel") }
+	TunnelProxy = func() *url.URL { return &url.URL{Scheme: "socks5h", Host: "127.0.0.1:1080"} }
 	Logf = nil
 	stallLimit = 150 * time.Millisecond
 	return srv.URL + "/file"

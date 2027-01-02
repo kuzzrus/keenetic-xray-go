@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 
@@ -77,7 +76,7 @@ func gateProbeOptions(cfg *config.Config) (xrayctl.ProbeOptions, bool) {
 		return xrayctl.ProbeOptions{}, false
 	}
 	return xrayctl.ProbeOptions{
-		SOCKSAddr:    fmt.Sprintf("127.0.0.1:%d", cfg.Failover.SOCKSPort),
+		Proxy:        cfg.Failover.LocalProxy(),
 		URL:          cfg.Failover.HealthCheckURL,
 		FallbackURLs: cfg.Failover.HealthCheckFallbackURLs,
 		Timeout:      tunGateProbeTimeout,

@@ -761,7 +761,7 @@ func probeEgress(ctx context.Context, cfg *config.Config) egressAnswer {
 	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	err := xrayctl.Probe(pctx, xrayctl.ProbeOptions{
-		SOCKSAddr:    fmt.Sprintf("127.0.0.1:%d", cfg.Failover.SOCKSPort),
+		Proxy:        cfg.Failover.LocalProxy(),
 		URL:          cfg.Failover.HealthCheckURL,
 		FallbackURLs: cfg.Failover.HealthCheckFallbackURLs,
 		Retries:      cfg.Failover.CheckRetries,

@@ -366,15 +366,17 @@ silently writing an entry nothing will read. `📜 Лог` shows
 an empty log means the watchdog has never had to step in. All four are
 also `/watchdog <router> show|enable|disable|log` as text commands.
 
-`⚙️ Порты и транспорт` (`ptm:`) opens a screen, not a dialog straight
-away, since it now covers three things:
+`⚙️ Порты и транспорт` (`ptm:`) opens the ports and transport screen.
 
 - `✏️ Порты SOCKS/HTTP` (`ptwiz:`) -- the one-step wizard (`wizPorts`,
   same shape as the 🔗 Источники dialogs): paste two numbers separated
   by a space, `SOCKS HTTP`. Applied via `set_ports`.
-- `SOCKS5` / `HTTP` (`ptpr:<id>:<proto>`) -- which local inbound the
-  Keenetic Proxy interface is pointed at. xray always listens on both;
-  this only moves the router side. Applied via `proxy0_config`
+- `SOCKS5` / `HTTP` on and off (`ptin:<id>:<proto>:<on|off>`) call
+  `set_inbound`. The router keeps the port number and omits the disabled
+  listener from the live xray config. Both default to enabled. Leave one
+  available for tunnel probes and downloads. With SOCKS5 off these use HTTP.
+- `Proxy → SOCKS5` / `Proxy → HTTP` (`ptpr:<id>:<proto>`) select an enabled
+  inbound for the Keenetic Proxy interface. Applied via `proxy0_config`
   (`args = [proto, ""]`).
 - `✏️ Интерфейс Keenetic` (`ptif:`) -- a one-step wizard (`wizProxyIface`)
   for the interface name (`Proxy0` default, or `Proxy1`, `Proxy2`, …),
@@ -540,7 +542,7 @@ on, via `proxy0Set`), `failover_set` and `set_ports` all call
 already in its Run loop, that calls `failover.Daemon.ReloadConfig`
 -- since `h.Config` is the exact `*config.Config` the Daemon already
 holds (wired once in `cmdDaemon`), this refreshes the two fields only
-computed at startup (`realActions.socks`, `Machine`'s own copy of the
+computed at startup (`realActions.proxy`, `Machine`'s own copy of the
 tunable failure/recovery counts) in addition to re-applying the current
 live role, so it regenerates `xray-production.json` and restarts the
 supervised xray process -- **without a full daemon restart and without
@@ -548,7 +550,7 @@ touching the Proxy0 interface**. `failover_set` used to skip straight to
 a full detached restart instead (the state machine's tunables were fixed
 at construction, so nothing shorter would've picked up a changed
 threshold); `set_ports` is why that got fixed -- a changed SOCKS port
-needs `realActions.socks` refreshed too, or health-check probes would
+needs `realActions.proxy` refreshed too, or health-check probes would
 keep dialing the old one. If the daemon is still idling (it starts idle
 until *both* primary and backup are set) and the config now has both,
 `rebindXray` instead kicks a detached `init.d restart` so a setup done

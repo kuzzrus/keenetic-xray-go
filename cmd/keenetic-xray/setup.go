@@ -492,6 +492,10 @@ func doSetupProxy0(cfg *config.Config) {
 	if !keenetic.Available() {
 		return
 	}
+	if cfg.Proxy0Port() == 0 {
+		fmt.Printf("  Proxy0 setup skipped: %s inbound is disabled\n", cfg.Proxy0.ProtoName())
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 

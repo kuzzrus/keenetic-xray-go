@@ -126,7 +126,7 @@ func TestSweepOnce_DedupAndClassify(t *testing.T) {
 	calls := 0
 	sw, started := newTestSweeper(t, func(_ context.Context, opts xrayctl.ProbeOptions) error {
 		calls++
-		if strings.Contains(opts.SOCKSAddr, "11081") && calls == 2 {
+		if strings.Contains(opts.Proxy.Host, "11081") && calls == 2 {
 			return errors.New("dial tcp: i/o timeout")
 		}
 		return nil

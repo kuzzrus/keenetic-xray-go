@@ -73,6 +73,34 @@ func readLines(t *testing.T, path string) []string {
 	return strings.Split(strings.TrimSpace(string(data)), "\n")
 }
 
+func TestInstaller_TunnelProxy(t *testing.T) {
+	dir := t.TempDir()
+	script := relocated(t, dir, "install.sh")
+	data, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, body, ok := strings.Cut(string(data), "tunnel_proxy() {")
+	if !ok {
+		t.Fatal("missing tunnel_proxy")
+	}
+	body, _, ok = strings.Cut(body, "\n}")
+	if !ok {
+		t.Fatal("unterminated function")
+	}
+	putFile(t, script, "tunnel_proxy() {"+body+"\n}\ntunnel_proxy\n")
+	for config, want := range map[string]string{
+		`{"socks_port": 2080, "http_port": 2081}`:                         "socks5h://127.0.0.1:2080",
+		`{"socks_port": 2080, "http_port": 2081, "socks_disabled": true}`: "http://127.0.0.1:2081",
+		`{"socks_disabled":true,"http_disabled":true,"http_port":2081}`:   "",
+	} {
+		putFile(t, filepath.Join(dir, "etc/keenetic-xray/config.json"), config)
+		if out, code := runScript(t, dir, script, nil); code != 0 || strings.TrimSpace(out) != want {
+			t.Errorf("%s: exit %d %q, want %q", config, code, out, want)
+		}
+	}
+}
+
 // What the package's scripts get to see of install.sh's flags, and of what it
 // inherits: a daemon that an install started hands on the flags of that install
 // when the bot's update button runs this script from inside it.

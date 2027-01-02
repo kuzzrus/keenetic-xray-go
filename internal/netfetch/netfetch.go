@@ -6,7 +6,7 @@
 // first. Only if that fails at the transport level -- no connection, no
 // TLS handshake, no response headers -- is it tried again over IPv4 with
 // a small ClientHello (X25519 only), and then through the router's own
-// tunnel: the production xray's local SOCKS inbound.
+// tunnel: the production xray's local SOCKS5 or HTTP inbound.
 //
 // Why a small ClientHello: since Go 1.24, crypto/tls offers the
 // X25519MLKEM768 post-quantum key exchange by default, which makes the
@@ -30,10 +30,10 @@ import (
 	"time"
 )
 
-// TunnelSOCKS returns host:port of the running production xray's local
-// SOCKS inbound, or "" when there is none. Set by cmd/keenetic-xray; nil
+// TunnelProxy returns the running production xray's local proxy URL,
+// or nil when there is none. Set by cmd/keenetic-xray; nil
 // leaves out the tunnel step.
-var TunnelSOCKS func() string
+var TunnelProxy func() *url.URL
 
 // Logf, when set, is told which way a request got through after the
 // direct way failed. Only the host is logged: a subscription URL's path
@@ -64,21 +64,21 @@ func Transport() http.RoundTripper { return chain{} }
 // how a host looks from the tunnel's side (the route-list dependency
 // scan); a download that merely needs to get through uses Client.
 func TunnelTransport() (http.RoundTripper, bool) {
-	if TunnelSOCKS == nil {
+	if TunnelProxy == nil {
 		return nil, false
 	}
-	addr := TunnelSOCKS()
-	if addr == "" {
+	addr := TunnelProxy()
+	if addr == nil {
 		return nil, false
 	}
-	return viaSOCKS(addr), true
+	return viaProxy(addr), true
 }
 
 // The chain's steps. Vars so tests can stand in for them.
 var (
 	direct     http.RoundTripper = newTransport(false)
 	smallHello http.RoundTripper = newTransport(true)
-	viaSOCKS                     = socksTransport
+	viaProxy                     = proxyTransport
 )
 
 func newTransport(small bool) *http.Transport {
@@ -102,22 +102,23 @@ func newTransport(small bool) *http.Transport {
 }
 
 var (
-	socksMu    sync.Mutex
-	socksCache = map[string]*http.Transport{}
+	proxyMu    sync.Mutex
+	proxyCache = map[string]*http.Transport{}
 )
 
-// socksTransport sends requests through the SOCKS5 proxy at addr, with
+// proxyTransport sends requests through the local proxy, with
 // the target's name resolved on the far side -- past a DNS-level block
 // too.
-func socksTransport(addr string) http.RoundTripper {
-	socksMu.Lock()
-	defer socksMu.Unlock()
-	if t, ok := socksCache[addr]; ok {
+func proxyTransport(proxy *url.URL) http.RoundTripper {
+	addr := proxy.String()
+	proxyMu.Lock()
+	defer proxyMu.Unlock()
+	if t, ok := proxyCache[addr]; ok {
 		return t
 	}
 	t := newTransport(false)
-	t.Proxy = http.ProxyURL(&url.URL{Scheme: "socks5", Host: addr})
-	socksCache[addr] = t
+	t.Proxy = http.ProxyURL(proxy)
+	proxyCache[addr] = t
 	return t
 }
 
@@ -130,9 +131,9 @@ type way struct {
 // ways lists the chain's steps, the direct one first.
 func ways() []way {
 	ws := []way{{"напрямую", direct}, {"IPv4 + X25519", smallHello}}
-	if TunnelSOCKS != nil {
-		if addr := TunnelSOCKS(); addr != "" {
-			ws = append(ws, way{"через туннель " + addr, viaSOCKS(addr)})
+	if TunnelProxy != nil {
+		if addr := TunnelProxy(); addr != nil {
+			ws = append(ws, way{"через туннель " + addr.Host, viaProxy(addr)})
 		}
 	}
 	return ws

@@ -235,9 +235,9 @@ curl_once() {
     printf '%s\n' "$co_body"
 }
 
-# tunnel_proxy prints the SOCKS URL of a running keenetic-xray's tunnel:
+# tunnel_proxy prints the proxy URL of a running keenetic-xray's tunnel:
 # $KEENETIC_XRAY_FETCH_PROXY (the bot's self-update sets it), else the
-# SOCKS port of an existing config. Nothing on a first install.
+# enabled port of an existing config. Nothing on a first install.
 tunnel_proxy() {
     if [ -n "${KEENETIC_XRAY_FETCH_PROXY:-}" ]; then
         echo "$KEENETIC_XRAY_FETCH_PROXY"
@@ -245,9 +245,16 @@ tunnel_proxy() {
     fi
     tp_cfg="/opt/etc/keenetic-xray/config.json"
     [ -r "$tp_cfg" ] || return 0
-    tp_port="$(sed -n 's/.*"socks_port": *\([0-9][0-9]*\).*/\1/p' "$tp_cfg" | head -n 1)"
+    if grep -q '"socks_disabled"[[:space:]]*:[[:space:]]*true' "$tp_cfg"; then
+        grep -q '"http_disabled"[[:space:]]*:[[:space:]]*true' "$tp_cfg" && return 0
+        tp_scheme=http
+        tp_port="$(sed -n 's/.*"http_port": *\([0-9][0-9]*\).*/\1/p' "$tp_cfg" | head -n 1)"
+    else
+        tp_scheme=socks5h
+        tp_port="$(sed -n 's/.*"socks_port": *\([0-9][0-9]*\).*/\1/p' "$tp_cfg" | head -n 1)"
+    fi
     if [ -n "$tp_port" ]; then
-        echo "socks5h://127.0.0.1:$tp_port"
+        echo "$tp_scheme://127.0.0.1:$tp_port"
     fi
     return 0
 }

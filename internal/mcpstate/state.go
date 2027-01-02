@@ -24,17 +24,22 @@ import (
 )
 
 type Settings struct {
-	Enabled bool
-	Port    int
-	Allow   []string
-	Host    string
-	Digest  string
+	Enabled   bool
+	Port      int
+	Allow     []string
+	Host      string
+	LAN       string
+	Published bool
+	Digest    string
 }
 
 func (s Settings) Addr() string { return "127.0.0.1:" + strconv.Itoa(s.Port) }
 func (s Settings) URL() string {
 	if s.Host != "" {
 		return "https://" + s.Host + "/mcp"
+	}
+	if s.LAN != "" {
+		return "https://" + s.LAN + "/mcp"
 	}
 	return "http://" + s.Addr() + "/mcp"
 }
@@ -49,12 +54,36 @@ func Hash(token string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(t
 var hostName = regexp.MustCompile(`^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$`)
 
 func ValidHost(h string) bool { return len(h) <= 253 && hostName.MatchString(h) }
+func ValidLAN(h string) bool {
+	if h == "" {
+		return false
+	}
+	host := h
+	if strings.Contains(h, ":") {
+		x, port, e := net.SplitHostPort(h)
+		n, err := strconv.Atoi(port)
+		if e != nil || err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+			return false
+		}
+		host = x
+	}
+	if ip, e := netip.ParseAddr(host); e == nil {
+		return ip.Is4() && ip.IsPrivate()
+	}
+	return ValidHost(host)
+}
 func (s Settings) Validate() error {
 	if s.Port < 1024 || s.Port > 65535 {
 		return errors.New("порт от 1024 до 65535")
 	}
 	if s.Host != "" && !ValidHost(s.Host) {
 		return errors.New("нужно доменное имя без схемы, пути и порта")
+	}
+	if s.LAN != "" && (!ValidLAN(s.LAN) || s.LAN == s.Host) {
+		return errors.New("нужен отдельный локальный домен или частный IPv4 с необязательным портом")
+	}
+	if s.Published && s.Host == "" {
+		return errors.New("нет домена публикации")
 	}
 	if len(s.Allow) < 1 || len(s.Allow) > 32 {
 		return errors.New("укажите 1–32 адреса IP или сети CIDR")
@@ -140,11 +169,23 @@ func (d Dir) Control(ctx context.Context, args []string) (string, error) {
 		return "", err
 	}
 	op := args[0]
+	if s.Published && (op == "port" || op == "https") {
+		return "", errors.New("сначала снимите публикацию командой unpublish")
+	}
 	val := ""
 	if len(args) > 1 {
 		val = args[1]
 	}
 	switch op {
+	case "publish", "unpublish":
+		return d.publish(ctx, s, op == "publish", ndmc)
+	case "lan":
+		s.LAN = strings.ToLower(val)
+		if val == "off" {
+			s.LAN = ""
+		} else if val == "" {
+			return "", errors.New("нужен локальный HTTPS-адрес")
+		}
 	case "on":
 		s.Enabled = true
 	case "off":
@@ -182,12 +223,10 @@ func (d Dir) Control(ctx context.Context, args []string) (string, error) {
 		if !s.Enabled {
 			return "", errors.New("MCP выключен")
 		}
-		c, e := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp", s.Addr())
-		if e != nil {
-			return "", errors.New("порт MCP недоступен")
+		if err := s.Probe(ctx); err != nil {
+			return "", err
 		}
-		c.Close()
-		return "TCP доступен", nil
+		return "Локальный MCP доступен, требуется Bearer", nil
 	default:
 		return "", errors.New("неизвестная команда MCP")
 	}
@@ -201,6 +240,12 @@ func (d Dir) Control(ctx context.Context, args []string) (string, error) {
 		for _, n := range []string{"request", "approved"} {
 			_ = os.Remove(d.Path(n))
 		}
+		if op == "token" || op == "revoke" {
+			_ = os.Remove(d.Path("local-token"))
+		}
+		if !s.Enabled && s.Published {
+			return d.publish(ctx, s, false, ndmc)
+		}
 	}
 	state := "выключен"
 	if s.Enabled {
@@ -209,6 +254,12 @@ func (d Dir) Control(ctx context.Context, args []string) (string, error) {
 	text := fmt.Sprintf("MCP %s\n%s\nЛокальный порт %d\nРазрешены %s\nТокен задан %t", state, s.URL(), s.Port, strings.Join(s.Allow, ", "), s.Digest != "")
 	if q, ok := d.Pending(); ok && q.Binding == s.Digest {
 		text += fmt.Sprintf("\nЗапрос %s · %s\nSHA-256 %s", q.ID, q.Tool, q.Hash)
+	}
+	if s.LAN != "" && s.Host != "" {
+		text += "\nLAN https://" + s.LAN + "/mcp"
+	}
+	if s.Published {
+		text += "\nПубликация KeenDNS/CrazeDNS настроена"
 	}
 	if _, e := os.Stat(d.Path("pending")); e == nil {
 		text += "\nОжидается подтверждение или откат"

@@ -46,21 +46,31 @@ func permitted(r *http.Request, c mcpstate.Settings) bool {
 	if err != nil || peer.Addr().Unmap().String() != "127.0.0.1" || !c.Enabled {
 		return false
 	}
-	for _, k := range []string{"Origin", "Sec-Fetch-Site", "Forwarded", "X-Forwarded-Host", "X-Forwarded-For", "X-Original-URL"} {
+	for _, k := range []string{"Origin", "Sec-Fetch-Site", "Forwarded", "X-Forwarded-Host", "X-Original-URL"} {
 		if len(r.Header.Values(k)) != 0 {
 			return false
 		}
 	}
 	ip := peer.Addr()
-	if c.Host != "" {
-		if r.Host != c.Host || len(r.Header.Values("X-Real-IP")) != 1 || len(r.Header.Values("X-Forwarded-Proto")) != 1 || r.Header.Get("X-Forwarded-Proto") != "https" {
+	if c.Host != "" || c.LAN != "" {
+		lan := c.LAN != "" && r.Host == c.LAN
+		native := c.Published && r.Host == c.Host
+		proto := r.Header.Values("X-Forwarded-Proto")
+		// Native KeenDNS enforces ssl redirect at ingress. Some versions
+		// set X-Real-IP but do not generate X-Forwarded-Proto.
+		secure := native && len(proto) == 0 || len(proto) == 1 && proto[0] == "https"
+		if (!lan && (c.Host == "" || r.Host != c.Host)) || len(r.Header.Values("X-Real-IP")) != 1 || !secure {
 			return false
 		}
 		ip, err = netip.ParseAddr(r.Header.Get("X-Real-IP"))
-		if err != nil || ip.Zone() != "" || ip.IsLoopback() || ip.IsUnspecified() {
+		if err != nil || ip.Zone() != "" || !ip.IsGlobalUnicast() || lan && !ip.Unmap().IsPrivate() {
 			return false
 		}
-	} else if r.Host != c.Addr() || len(r.Header.Values("X-Real-IP")) != 0 || len(r.Header.Values("X-Forwarded-Proto")) != 0 {
+		// XFF never supplies identity. Accept a redundant single matching address.
+		if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 && (len(xff) != 1 || xff[0] != ip.String()) {
+			return false
+		}
+	} else if r.Host != c.Addr() || len(r.Header.Values("X-Forwarded-For")) != 0 || len(r.Header.Values("X-Real-IP")) != 0 || len(r.Header.Values("X-Forwarded-Proto")) != 0 {
 		return false
 	}
 	return c.Allows(ip)
@@ -84,6 +94,12 @@ func (s *server) protect(next http.Handler) http.Handler {
 			return
 		}
 		c, err := s.dir.Load()
+		if err == nil && c.Enabled && r.RemoteAddr != "" && strings.HasPrefix(r.RemoteAddr, "127.0.0.1:") && r.Host == c.Addr() && r.Header.Get("X-KX-Probe") == "1" && len(r.Header.Values("Origin")) == 0 && r.Header.Get("X-Real-IP") == "" {
+			w.Header().Set("X-KX-Worker", "mcp")
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			w.WriteHeader(401)
+			return
+		}
 		if err != nil || c.Port != s.settings.Port || !permitted(r, c) {
 			w.WriteHeader(403)
 			return

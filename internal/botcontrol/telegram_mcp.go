@@ -39,7 +39,8 @@ func mcpMenu(id string) inlineKeyboard {
 		{btn("Статус", "status"), btn("Тест подключения", "test")},
 		{btn("Включить", "enable"), btn("Выключить", "off")},
 		{btn("Порт", "port"), btn("IP/CIDR", "allow")},
-		{btn("HTTPS · KeenDNS / CrazeDNS", "https")},
+		{btn("HTTPS · KeenDNS / CrazeDNS", "https"), btn("LAN HTTPS", "lan")},
+		{btn("Опубликовать", "expose"), btn("Снять публикацию", "unpublish")},
 		{btn("Создать / заменить токен", "generate"), btn("Отозвать", "revoke")},
 		{btn("Подключить ИИ-агент", "connect")},
 		{btn("Подтверждения", "approval"), {Text: "⬅️ Роутер", CallbackData: "router:" + id}},
@@ -60,18 +61,24 @@ func (b *TelegramBot) mcpCallback(ctx context.Context, cb tgCallbackQuery, op, i
 	case "allow":
 		text = "Укажите IP клиентов через пробел. Пример\n" + prefix + "allow 192.0.2.7 2001:db8::/64"
 	case "https":
-		text = "В KeenDNS или CrazeDNS опубликуйте выделенный HTTPS-домен через локальный прокси. Он должен заменить X-Real-IP и X-Forwarded-Proto, сохранить Host и удалить X-Forwarded-For. Подробности в docs/mcp.md.\n" + prefix + "https mcp.example.org\nЛокальный режим\n" + prefix + "https off"
+		text = "Задайте свободный поддомен зарегистрированного имени KeenDNS/CrazeDNS. Разрешите IP клиента, включите MCP, затем нажмите «Опубликовать».\n" + prefix + "https mcp.home.keenetic.pro\nОтключить после снятия публикации\n" + prefix + "https off"
+	case "lan":
+		text = "Укажите адрес локального HTTPS-прокси на роутере и разрешите частный IP клиента. Настройка сертификата и прокси описана в docs/mcp.md.\n" + prefix + "lan router.home.arpa:8443\nОтключить\n" + prefix + "lan off"
 	case "approval":
 		text = "Нажмите «Статус». Сверьте ID и SHA-256 запроса, команду и откат с клиентом. Для одного повтора в течение трёх минут отправьте\n" + prefix + "approve <ID>"
-	case "enable", "generate":
+	case "enable", "generate", "expose":
 		action := "on"
 		text = "Включить MCP с полными правами на этом роутере?"
+		if op == "expose" {
+			action = "publish"
+			text = "Создать публичный HTTPS-прокси KeenDNS/CrazeDNS к MCP на роутере? Доступ ограничивают Bearer и IP/CIDR. Проверьте поддомен в статусе."
+		}
 		if op == "generate" {
 			action = "rotate"
 			text = "Создать токен? Старый токен перестанет работать."
 		}
 		kb = inlineKeyboard{InlineKeyboard: [][]inlineButton{{{Text: "Подтвердить", CallbackData: "mcp:" + action + ":" + id}, {Text: "Отмена", CallbackData: "mcp:menu:" + id}}}}
-	case "status", "test", "off", "revoke", "rotate", "on", "connect":
+	case "status", "test", "off", "revoke", "rotate", "on", "connect", "publish", "unpublish":
 		b.inBackground(cb.Message.Chat.ID, func() {
 			out := b.mcpExecute(ctx, cb.Message.Chat.ID, id, []string{op})
 			b.editCB(ctx, cb, out, kb)
@@ -89,7 +96,7 @@ func (b *TelegramBot) mcpCommand(ctx context.Context, chat int64, args []string)
 		return
 	}
 	switch args[1] {
-	case "allow", "https", "port", "approve":
+	case "allow", "https", "port", "approve", "lan":
 	default:
 		return
 	}
@@ -98,7 +105,7 @@ func (b *TelegramBot) mcpCommand(ctx context.Context, chat int64, args []string)
 
 // No raw token in settings, command queues, results or registry exports.
 // The connection URL comes from the owner's input, never an agent reply.
-type mcpCredentials struct{ Token, Host string }
+type mcpCredentials struct{ Token, Host, LAN string }
 
 func (b *TelegramBot) mcpExecute(ctx context.Context, chat int64, id string, args []string) string {
 	if !b.mcpMu.TryLock() {
@@ -120,7 +127,7 @@ func (b *TelegramBot) mcpExecute(ctx context.Context, chat int64, id string, arg
 	}
 	op := args[0]
 	if op == "connect" {
-		if cred.Token == "" || !mcpstate.ValidHost(cred.Host) {
+		if cred.Token == "" || !mcpstate.ValidHost(cred.Host) && !mcpstate.ValidLAN(cred.LAN) {
 			return "Сначала настройте HTTPS и создайте токен."
 		}
 		return b.sendMCP(ctx, chat, cred)
@@ -132,6 +139,16 @@ func (b *TelegramBot) mcpExecute(ctx context.Context, chat int64, id string, arg
 	case "rotate":
 		cred.Token = mcpstate.Token()
 		args = []string{"token", mcpstate.Hash(cred.Token)}
+	case "lan":
+		if len(args) != 2 {
+			return "Укажите адрес HTTPS"
+		}
+		cred.LAN = strings.ToLower(args[1])
+		if cred.LAN == "off" {
+			cred.LAN = ""
+		} else if !mcpstate.ValidLAN(cred.LAN) {
+			return "Нужен локальный домен или частный IPv4"
+		}
 	case "https":
 		if len(args) != 2 {
 			return "Укажите одно доменное имя"
@@ -148,7 +165,7 @@ func (b *TelegramBot) mcpExecute(ctx context.Context, chat int64, id string, arg
 		if len(args) != 2 {
 			return "Нужен один аргумент"
 		}
-	case "test", "allow", "on", "off", "status":
+	case "test", "allow", "on", "off", "status", "publish", "unpublish":
 	default:
 		return "Неизвестная команда MCP"
 	}
@@ -168,7 +185,7 @@ func (b *TelegramBot) mcpExecute(ctx context.Context, chat int64, id string, arg
 		return "MCP · " + res.Err
 	}
 	switch op {
-	case "rotate", "revoke", "https":
+	case "rotate", "revoke", "https", "lan":
 		if dir.Save(file, cred) != nil {
 			return "Роутер принял изменение, но сервер не сохранил параметры. Повторите операцию."
 		}
@@ -217,7 +234,14 @@ func clientText(host string) string {
 
 func (b *TelegramBot) sendMCP(ctx context.Context, chat int64, c mcpCredentials) string {
 	// Do not log errors or allow deferred answers to carry the token.
-	payload := map[string]any{"chat_id": chat, "text": clientText(c.Host) + "\n\nBearer-токен\n" + htmlPre(c.Token), "parse_mode": "HTML", "protect_content": true, "disable_web_page_preview": true}
+	var targets []string
+	if mcpstate.ValidHost(c.Host) {
+		targets = append(targets, clientText(c.Host))
+	}
+	if mcpstate.ValidLAN(c.LAN) {
+		targets = append(targets, "LAN · "+clientText(c.LAN))
+	}
+	payload := map[string]any{"chat_id": chat, "text": strings.Join(targets, "\n\n") + "\n\nBearer-токен\n" + htmlPre(c.Token), "parse_mode": "HTML", "protect_content": true, "disable_web_page_preview": true}
 	if _, err := b.apiPost(ctx, "sendMessage", payload); err != nil {
 		return "Не удалось передать параметры в личный чат"
 	}

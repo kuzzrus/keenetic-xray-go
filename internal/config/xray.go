@@ -420,21 +420,7 @@ func buildAmneziaWGOutbound(p Profile) (xrayOutbound, error) {
 	if a.MTU > 0 {
 		settings["mtu"] = a.MTU
 	}
-	for jsonKey, v := range map[string]string{
-		"jc": a.Jc, "jmin": a.Jmin, "jmax": a.Jmax,
-		"s1": a.S1, "s2": a.S2, "s3": a.S3, "s4": a.S4,
-		"h1": a.H1, "h2": a.H2, "h3": a.H3, "h4": a.H4,
-		"i1": a.I1, "i2": a.I2, "i3": a.I3, "i4": a.I4, "i5": a.I5,
-		"headerProtectionKey":    a.HeaderProtectionKey,
-		"contentPaddingAddition": a.ContentPaddingAddition,
-		"rekeyAfterTime":         a.RekeyAfterTime,
-		"rekeyTimeout":           a.RekeyTimeout,
-		"rejectAfterTime":        a.RejectAfterTime,
-		"keepaliveTimeout":       a.KeepaliveTimeout,
-		"maxHandshakeAttempts":   a.MaxHandshakeAttempts,
-		"randomTrailers":         a.RandomTrailers,
-		"disableCookies":         a.DisableCookies,
-	} {
+	for jsonKey, v := range a.tunables() {
 		if v != "" {
 			settings[jsonKey] = v
 		}

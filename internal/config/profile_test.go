@@ -1174,12 +1174,12 @@ func TestProfileValidate_AmneziaWGDNS(t *testing.T) {
 		{"a plain IPv4 is valid", []string{"8.8.8.8"}, false},
 		{"a plain IPv6 is valid", []string{"2606:4700:4700::1111"}, false},
 		{"multiple valid addresses", []string{"8.8.8.8", "8.8.4.4"}, false},
-		{`"local" alone is the one accepted non-address value`, []string{"local"}, false},
+		{`"local" is gone from upstream: every core we install refuses it`, []string{"local"}, true},
 		{"a hostname is not a valid netip.Addr -- the exact AWG-03 crash", []string{"dns.google"}, true},
 		{"an empty string is not a valid address", []string{""}, true},
 		{"a CIDR is not a bare address", []string{"8.8.8.8/32"}, true},
 		{"one bad entry alongside good ones must still fail", []string{"8.8.8.8", "not-an-ip"}, true},
-		{`"local" is only valid alone, not mixed with a real address`, []string{"local", "8.8.8.8"}, true},
+		{`"local" next to a real address`, []string{"local", "8.8.8.8"}, true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1228,6 +1228,14 @@ func TestProfileValidate_AmneziaWGJunk(t *testing.T) {
 		{"jmin non-numeric is invalid", "", "abc", "70", true},
 		{"jmax non-numeric is invalid", "", "40", "abc", true},
 		{"jmin/jmax beyond uint32 range is invalid", "", "99999999999", "99999999999", true},
+		// jmin <= jmax is not all: the fork builds jc packets of up to jmax bytes
+		// in memory before it sends the first, at every handshake.
+		{"the most junk packets the protocol has", "128", "40", "70", false},
+		{"more junk packets than the protocol has", "129", "40", "70", true},
+		{"140 MB of junk ahead of a handshake", "100000", "1400", "1400", true},
+		{"a junk packet as long as a UDP datagram can be", "4", "65507", "65507", false},
+		{"a junk packet no datagram can carry", "4", "40", "65508", true},
+		{"three gigabytes for one junk packet", "1", "3000000000", "3000000000", true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1243,6 +1251,66 @@ func TestProfileValidate_AmneziaWGJunk(t *testing.T) {
 				t.Errorf("jc/jmin/jmax = %q/%q/%q: unexpected error: %v", c.jc, c.jmin, c.jmax, err)
 			}
 		})
+	}
+}
+
+// The lengths in I1-I5 go to the fork as written, and it allocates the packet
+// for their sum at the first handshake: a negative one panics xray, a huge one
+// takes the router's memory. The rest of the notation is the fork's to refuse.
+func TestProfileValidate_AmneziaWGSignaturePackets(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		spec    string
+		wantErr bool
+	}{
+		{"none", "", false},
+		{"bytes, a timestamp and random fill", "<b 0x084481800001000300000000><t><r 16><rc 8><rd 4>", false},
+		{"text around the tags", "  <r 10> and <rd 2>", false},
+		{"a tag the fork does not know is the fork's to refuse", "<zz 5>", false},
+		{"a negative length", "<r -1>", true},
+		{"a negative length after a good tag", "<b 0xdead><rc -4>", true},
+		{"a length that is not a number", "<rd ten>", true},
+		{"a length that is missing", "<r>", true},
+		{"two gigabytes of random bytes", "<r 2000000000>", true},
+		{"lengths that only together pass a datagram", "<r 40000><rc 40000>", true},
+		{"lengths that overflow an int when added", "<r 9223372036854775807><r 9223372036854775807>", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			for i, set := range []func(*AmneziaWGParams, string){
+				func(a *AmneziaWGParams, v string) { a.I1 = v },
+				func(a *AmneziaWGParams, v string) { a.I5 = v },
+			} {
+				p := validAWGProfile()
+				set(p.AWG, c.spec)
+				if err := p.Validate(); (err != nil) != c.wantErr {
+					t.Errorf("setter %d, %q: error = %v, want an error: %v", i, c.spec, err, c.wantErr)
+				}
+			}
+		})
+	}
+}
+
+// Each AmneziaWG setting is one line of the fork's UAPI: a line break in a value
+// would end it and start a command of its own.
+func TestProfileValidate_AmneziaWGLineBreaks(t *testing.T) {
+	p := validAWGProfile()
+	for key := range p.AWG.tunables() {
+		if key == "" {
+			t.Fatal("a setting without a key")
+		}
+	}
+	for name, set := range map[string]func(*AmneziaWGParams, string){
+		"h1":             func(a *AmneziaWGParams, v string) { a.H1 = v },
+		"i3":             func(a *AmneziaWGParams, v string) { a.I3 = v },
+		"randomTrailers": func(a *AmneziaWGParams, v string) { a.RandomTrailers = v },
+	} {
+		for _, v := range []string{"1\nprivate_key=00", "1\r", "\n"} {
+			p := validAWGProfile()
+			set(p.AWG, v)
+			if err := p.Validate(); err == nil || !strings.Contains(err.Error(), name) {
+				t.Errorf("%s = %q: error = %v, want one that names it", name, v, err)
+			}
+		}
 	}
 }
 

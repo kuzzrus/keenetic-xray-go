@@ -205,7 +205,9 @@ func installTight(ctx context.Context, opts Options, dest string, a *asset, need
 	if haveOld {
 		// An unpacked core is tried only once it is on flash, where the old one was.
 		if a.unpacked && opts.BeforeRemoval != nil {
-			opts.BeforeRemoval()
+			if err := opts.BeforeRemoval(); err != nil {
+				return fmt.Errorf("checking the installed core before removal: %w", err)
+			}
 		}
 		// Out of time: the check of the new core would not really run, and with the
 		// old one gone nothing would be left to tell. Keep the one that is there.

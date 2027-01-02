@@ -144,6 +144,9 @@ func CoreTooBig(err error) error {
 // flash has no room for it, or there was not enough RAM to start it. nil for any
 // other error.
 func CoreTrouble(err error) error {
+	if errors.Is(err, xraycore.ErrCheckInconclusive) {
+		return fmt.Errorf("не удалось проверить совместимость ядра, повторите попытку: %w", err)
+	}
 	var noMemory *xraycore.NoMemoryError
 	if !errors.As(err, &noMemory) {
 		return CoreTooBig(err)

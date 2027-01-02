@@ -2,11 +2,20 @@ package xrayctl
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"strings"
 )
+
+// ConfigRejection is Xray's explicit configuration error (main/run.go).
+// A timeout, a signal or a failure to start or write the test file says
+// nothing about whether this core understands the config.
+type ConfigRejection struct{ Err error }
+
+func (e *ConfigRejection) Error() string { return e.Err.Error() }
+func (e *ConfigRejection) Unwrap() error { return e.Err }
 
 // ValidateConfig runs `<binary> run -test -c <configPath>`: xray builds the
 // whole instance from the config -- every inbound and outbound handler --
@@ -28,7 +37,12 @@ func ValidateConfig(ctx context.Context, binary, configPath string, env []string
 	if ctx.Err() != nil {
 		return fmt.Errorf("xray -test: %w", ctx.Err())
 	}
-	return fmt.Errorf("xray -test: %v: %s", err, tailLines(string(out), 3))
+	reason := fmt.Errorf("xray -test: %w: %s", err, tailLines(string(out), 3))
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == 23 {
+		return &ConfigRejection{Err: reason}
+	}
+	return reason
 }
 
 // ValidateConfigData is ValidateConfig for a config that is not on disk: it is

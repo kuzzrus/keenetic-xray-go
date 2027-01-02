@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/config"
+	"github.com/kuzzrus/keenetic-xray-go/internal/xraycore"
 	"github.com/kuzzrus/keenetic-xray-go/internal/xrayctl"
 )
 
@@ -35,7 +38,7 @@ func (f *fakeCores) install(t *testing.T) {
 		server := cfg.Outbounds[0].Settings.Address
 		f.asked = append(f.asked, bin+" "+server)
 		if slices.Contains(f.refuses[bin], server) {
-			return errors.New("no such feature")
+			return &xrayctl.ConfigRejection{Err: errors.New("no such feature")}
 		}
 		return nil
 	}
@@ -123,7 +126,9 @@ func TestCoreAccepts_RemembersWhatTheInstalledCoreSaid(t *testing.T) {
 			f := &fakeCores{refuses: map[string][]string{"new": {"one.invalid"}, "old": c.oldSaidNo}}
 			f.install(t)
 			check := CoreAccepts(context.Background(), twoSlots(), "old")
-			check.Remember()
+			if err := check.Remember(); err != nil {
+				t.Fatal(err)
+			}
 			f.refuses["old"] = []string{"one.invalid", "two.invalid"} // removed to make room
 			if got := errText(check.Accepts("new")); got != c.wantErr {
 				t.Errorf("error = %q, want %q", got, c.wantErr)
@@ -134,6 +139,62 @@ func TestCoreAccepts_RemembersWhatTheInstalledCoreSaid(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCoreAccepts_InconclusiveCheck(t *testing.T) {
+	orig := validateCore
+	t.Cleanup(func() { validateCore = orig })
+	for _, cached := range []bool{false, true} {
+		for _, failing := range []string{"old", "new"} {
+			for _, cause := range []error{context.DeadlineExceeded, context.Canceled, os.ErrPermission, errors.New("temporary file failed")} {
+				validateCore = func(_ context.Context, bin string, _ []byte, _ []string) error {
+					if bin == failing {
+						return cause
+					}
+					return &xrayctl.ConfigRejection{Err: errors.New("unsupported")}
+				}
+				check := CoreAccepts(context.Background(), twoSlots(), "old")
+				if cached {
+					err := check.Remember()
+					if failing == "old" {
+						if !errors.Is(err, cause) || !errors.Is(err, xraycore.ErrCheckInconclusive) {
+							t.Fatalf("before removal: got %v, want %v", err, cause)
+						}
+						continue
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				err := check.Accepts("new")
+				if !errors.Is(err, cause) || !errors.Is(err, xraycore.ErrCheckInconclusive) {
+					t.Fatalf("cached=%v, failed=%s: got %v, want %v", cached, failing, err, cause)
+				}
+			}
+		}
+	}
+}
+
+func TestCoreAccepts_AbsentCoreOnlyOnFreshInstall(t *testing.T) {
+	orig := validateCore
+	t.Cleanup(func() { validateCore = orig })
+	old := filepath.Join(t.TempDir(), "xray")
+	validateCore = func(_ context.Context, bin string, _ []byte, _ []string) error {
+		if bin == old {
+			return os.ErrNotExist
+		}
+		return &xrayctl.ConfigRejection{Err: errors.New("unsupported")}
+	}
+	check := CoreAccepts(context.Background(), twoSlots(), old)
+	if err := check.Accepts("new"); err != nil {
+		t.Fatalf("fresh install failed: %v", err)
+	}
+	if err := os.WriteFile(old, []byte("old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := check.Accepts("new"); !errors.Is(err, xraycore.ErrCheckInconclusive) {
+		t.Fatalf("the old core exists, only a test file was missing: %v", err)
 	}
 }
 

@@ -1,11 +1,16 @@
 package xraycore
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/kuzzrus/keenetic-xray-go/internal/updatecheck"
 )
+
+// ErrCheckInconclusive stops replacement without labelling the requested
+// build incompatible. A later retry with the same build may succeed.
+var ErrCheckInconclusive = errors.New("could not verify xray-core compatibility")
 
 // ConfigRefusedError says a downloaded core runs but refuses the config this
 // build of keenetic-xray writes, while the installed core accepts it. Nothing
@@ -27,6 +32,9 @@ func checkAccepts(opts Options, name, path string) error {
 		return nil
 	}
 	if err := opts.Accepts(path); err != nil {
+		if errors.Is(err, ErrCheckInconclusive) {
+			return err
+		}
 		return &ConfigRefusedError{Core: name, Err: err}
 	}
 	return nil

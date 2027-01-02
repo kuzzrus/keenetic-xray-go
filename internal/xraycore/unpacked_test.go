@@ -224,7 +224,7 @@ func TestInstallTight_TheInstalledCoreIsAskedBeforeItGoes(t *testing.T) {
 	base, _ := bothForms(t, packedCore, "RAW")
 	opts := e.opts(base)
 	var there []string
-	opts.BeforeRemoval = func() { there = append(there, e.read()) }
+	opts.BeforeRemoval = func() error { there = append(there, e.read()); return nil }
 	opts.Accepts = func(string) error {
 		if len(there) == 0 {
 			t.Error("the new core was asked before the installed one could be")
@@ -245,6 +245,46 @@ func TestInstallTight_TheInstalledCoreIsAskedBeforeItGoes(t *testing.T) {
 	e.noLeftovers()
 }
 
+func TestInstallTight_InconclusiveCheckKeepsOldCore(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		e := newTightEnv(t, false)
+		e.flash, e.lowRAM = flashHeadroom, true
+		old := "UPX! " + programLike(9)
+		if err := os.WriteFile(e.dest, []byte(old), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(e.dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base, _ := bothForms(t, packedCore, "RAW")
+		opts := e.opts(base)
+		timeout := fmt.Errorf("%w: %w", ErrCheckInconclusive, context.DeadlineExceeded)
+		opts.BeforeRemoval = func() error {
+			if before {
+				return timeout
+			}
+			return nil
+		}
+		opts.Accepts = func(string) error {
+			if before {
+				t.Fatal("old core removed despite inconclusive check")
+			}
+			return timeout
+		}
+		_, err = Ensure(context.Background(), opts)
+		var refused *ConfigRefusedError
+		if !errors.Is(err, context.DeadlineExceeded) || errors.As(err, &refused) {
+			t.Fatalf("before=%v: got %v, want an inconclusive check", before, err)
+		}
+		now, err := os.Stat(e.dest)
+		if err != nil || e.read() != old || (before && !os.SameFile(info, now)) {
+			t.Fatalf("before=%v: old core lost or unnecessarily replaced: %v", before, err)
+		}
+		e.noLeftovers()
+	}
+}
+
 // Out of time, nothing can be found out about the new core once the old one is
 // gone: the old one stays, as it does where the flash has room for both.
 func TestInstallTight_OutOfTimeKeepsTheInstalledCore(t *testing.T) {
@@ -258,7 +298,7 @@ func TestInstallTight_OutOfTimeKeepsTheInstalledCore(t *testing.T) {
 		base, _ := bothForms(t, packedCore, "RAW")
 		ctx, cancel := context.WithCancel(context.Background())
 		opts := e.opts(base)
-		opts.BeforeRemoval = cancel                                // asking the old core took what was left
+		opts.BeforeRemoval = func() error { cancel(); return nil } // asking the old core took what was left
 		opts.Accepts = func(string) error { cancel(); return nil } // or asking the new one did
 		_, err := Ensure(ctx, opts)
 		if err == nil || !strings.Contains(err.Error(), "ran out of time") {

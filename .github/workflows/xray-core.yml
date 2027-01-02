@@ -156,7 +156,10 @@ jobs:
           git apply --verbose "$patch"
           sudo apt-get update -qq
           sudo apt-get install -y -qq protobuf-compiler
-          go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+          # The version upstream pins in its own go.mod (and go.sum), not whatever
+          # is latest on the day of the build: the generated code goes into a
+          # binary that is published.
+          go install google.golang.org/protobuf/cmd/protoc-gen-go
           gobin="$(go env GOPATH)/bin"
           export PATH="$PATH:$gobin"
           protoc --go_out=. --go_opt=paths=source_relative -I. proxy/wireguard/config.proto
